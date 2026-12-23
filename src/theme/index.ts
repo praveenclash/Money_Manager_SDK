@@ -209,7 +209,7 @@ export function buildTheme(dark: boolean, accent: AccentKey, partial: Partial<Lo
   const tabBar: BarColors =
     look.footerStyle === 'accent'
       ? { colors: accentGradient, ...onColor(accentGradient[1]) }
-      : look.footerStyle === 'dark'
+      : look.footerStyle === 'dark' && dark // in light mode a black bar looks wrong: use glass
         ? { colors: ['#0B0F19', '#111827', '#1F2937'], ...onColor('#111827') }
         : look.footerStyle === 'custom'
           ? { colors: shades(footCustom), ...onColor(footCustom) }

@@ -160,6 +160,7 @@ export function ThemePicker() {
 
       <T v="small">Footer (bottom tab bar)</T>
       <Segmented value={s.footerStyle} onChange={(v) => s.set(db, 'footerStyle', v)} options={FOOTER_OPTIONS} />
+      {s.footerStyle === 'dark' && !t.dark ? <T v="tiny">Dark bar shows in dark mode; light mode uses glass.</T> : null}
       {s.footerStyle === 'custom' ? <Swatches value={s.footerColor} onChange={(c) => s.set(db, 'footerColor', c)} t={t} onMore={() => setPick('footer')} /> : null}
 
       <FontPicker />

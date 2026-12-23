@@ -2,13 +2,21 @@ import React, { useEffect, useState } from 'react';
 import { Animated, Pressable, StyleSheet, View, type LayoutChangeEvent } from 'react-native';
 import { router, type Tabs } from 'expo-router';
 import { LinearGradient } from 'expo-linear-gradient';
-import { useTheme } from '@/theme';
+import { useTheme, withAlpha } from '@/theme';
 import { GlassSurface, Icon, tapFeedback } from './ui';
 
 type TabBarProps = Parameters<NonNullable<React.ComponentProps<typeof Tabs>['tabBar']>>[0];
 
 /** Size of the round "+" button. */
 const FAB = 58;
+/** Icon row height; the bar adds 5 padding + border around it (~62dp). */
+const BAR_H = 50;
+const PAD = 5;
+const RADIUS = BAR_H / 2 + PAD;
+/** Gap between the active pill and its tab slot edges. */
+const PILL_INSET = 8;
+/** Extra side gap so the bar is a short centred pill; the "+" stays at the screen edge. */
+const BAR_INSET = 22;
 
 /** Icon-only tabs: solid glyphs that read on their own (label stays for screen readers). */
 const ICONS: Record<string, string> = {
@@ -28,16 +36,16 @@ export function GlassTabBar({ state, descriptors, navigateToTab, insets }: TabBa
   const [width, setWidth] = useState(0);
   const [x] = useState(() => new Animated.Value(0));
   const count = state.routes.length;
-  const tabW = width > 0 ? (width - 12) / count : 0;
+  const tabW = width > 0 ? width / count : 0;
 
   useEffect(() => {
     Animated.spring(x, { toValue: state.index * tabW, useNativeDriver: true, damping: 17, stiffness: 200, mass: 0.9 }).start();
   }, [state.index, tabW, x]);
 
   const tabs = (
-    <View style={{ flexDirection: 'row', height: 56 }} onLayout={(e: LayoutChangeEvent) => setWidth(e.nativeEvent.layout.width + 12)}>
+    <View style={{ flexDirection: 'row', height: BAR_H }} onLayout={(e: LayoutChangeEvent) => setWidth(e.nativeEvent.layout.width)}>
           {tabW > 0 ? (
-            <Animated.View pointerEvents="none" style={{ position: 'absolute', top: 0, bottom: 0, width: tabW, borderRadius: 28, backgroundColor: bar.pill, transform: [{ translateX: x }] }} />
+            <Animated.View pointerEvents="none" style={{ position: 'absolute', top: 0, bottom: 0, left: PILL_INSET, width: tabW - PILL_INSET * 2, borderRadius: BAR_H / 2, backgroundColor: bar.pill, transform: [{ translateX: x }] }} />
           ) : null}
           {state.routes.map((route, i) => {
             const focused = i === state.index;
@@ -55,9 +63,9 @@ export function GlassTabBar({ state, descriptors, navigateToTab, insets }: TabBa
                   tapFeedback();
                   if (!focused) navigateToTab(route.key);
                 }}
-                style={({ pressed }) => ({ flex: 1, alignItems: 'center', justifyContent: 'center', transform: [{ scale: pressed ? 0.88 : focused ? 1.08 : 1 }] })}
+                style={({ pressed }) => ({ flex: 1, alignItems: 'center', justifyContent: 'center', transform: [{ scale: pressed ? 0.88 : 1 }] })}
               >
-                <Icon name={icon} size={28} color={color} />
+                <Icon name={icon} size={27} color={color} />
               </Pressable>
             );
           })}
@@ -89,17 +97,25 @@ export function GlassTabBar({ state, descriptors, navigateToTab, insets }: TabBa
   );
 
   return (
-    <View pointerEvents="box-none" style={{ position: 'absolute', left: 0, right: 0, bottom: Math.max(insets.bottom, 10) + 6, paddingHorizontal: 16, gap: 12 }}>
+    <View pointerEvents="box-none" style={{ position: 'absolute', left: 0, right: 0, bottom: Math.max(insets.bottom, 8) + 14, paddingHorizontal: 14, gap: 12 }}>
       {/* "+" floats above the bar, bottom-right */}
       {add}
-      <View style={[styles.shadow, { shadowColor: t.shadow, shadowOpacity: t.dark ? 0.5 : 0.16, elevation: bar.colors ? 10 : 0, borderRadius: 34 }]}>
+      <View style={[styles.shadow, { shadowColor: t.shadow, shadowOpacity: t.dark ? 0.5 : 0.16, elevation: bar.colors ? 10 : 0, borderRadius: RADIUS, marginHorizontal: BAR_INSET }]}>
         {bar.colors ? (
-          <LinearGradient colors={bar.colors} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={{ borderRadius: 34, padding: 6, overflow: 'hidden', borderWidth: StyleSheet.hairlineWidth * 2, borderColor: 'rgba(255,255,255,0.25)' }}>
+          <LinearGradient colors={bar.colors} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={{ borderRadius: RADIUS, padding: PAD, overflow: 'hidden', borderWidth: StyleSheet.hairlineWidth * 2, borderColor: 'rgba(255,255,255,0.25)' }}>
             <LinearGradient pointerEvents="none" colors={['rgba(255,255,255,0.22)', 'rgba(255,255,255,0)']} start={{ x: 0, y: 0 }} end={{ x: 0, y: 0.7 }} style={StyleSheet.absoluteFill} />
             {tabs}
           </LinearGradient>
         ) : (
-          <GlassSurface strong radius={34} style={{ padding: 6 }}>
+          // Frosted glass: mostly opaque so page text behind can't be read, with a soft theme tint and sheen.
+          <GlassSurface strong radius={RADIUS} style={{ padding: PAD, backgroundColor: withAlpha(t.card, t.dark ? 0.88 : 0.9) }}>
+            <LinearGradient
+              pointerEvents="none"
+              colors={[withAlpha(t.primary, t.dark ? 0.1 : 0.07), withAlpha(t.primary, 0)]}
+              start={{ x: 0, y: 0 }}
+              end={{ x: 1, y: 1 }}
+              style={StyleSheet.absoluteFill}
+            />
             {tabs}
           </GlassSurface>
         )}
