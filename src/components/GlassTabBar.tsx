@@ -1,0 +1,114 @@
+import React, { useEffect, useState } from 'react';
+import { Animated, Pressable, StyleSheet, View, type LayoutChangeEvent } from 'react-native';
+import { Text } from './AppText';
+import { router, type Tabs } from 'expo-router';
+import { LinearGradient } from 'expo-linear-gradient';
+import { useTheme } from '@/theme';
+import { GlassSurface, Icon, tapFeedback } from './ui';
+
+type TabBarProps = Parameters<NonNullable<React.ComponentProps<typeof Tabs>['tabBar']>>[0];
+
+/** Size of the round "+" button. */
+const FAB = 58;
+
+const ICONS: Record<string, [active: string, inactive: string]> = {
+  index: ['home', 'home-outline'],
+  transactions: ['receipt-text', 'receipt-text-outline'],
+  reports: ['chart-box', 'chart-box-outline'],
+  more: ['view-grid', 'view-grid-outline'],
+};
+
+/**
+ * Floating glass pill tab bar (iOS 26 style): a sliding pill marks the active
+ * tab, and a round gradient "+" button floating above it (bottom-right) adds a transaction.
+ */
+export function GlassTabBar({ state, descriptors, navigateToTab, insets }: TabBarProps) {
+  const t = useTheme();
+  const bar = t.tabBar;
+  const [width, setWidth] = useState(0);
+  const [x] = useState(() => new Animated.Value(0));
+  const count = state.routes.length;
+  const tabW = width > 0 ? (width - 12) / count : 0;
+
+  useEffect(() => {
+    Animated.spring(x, { toValue: state.index * tabW, useNativeDriver: true, damping: 17, stiffness: 200, mass: 0.9 }).start();
+  }, [state.index, tabW, x]);
+
+  const tabs = (
+    <View style={{ flexDirection: 'row', height: 56 }} onLayout={(e: LayoutChangeEvent) => setWidth(e.nativeEvent.layout.width + 12)}>
+          {tabW > 0 ? (
+            <Animated.View pointerEvents="none" style={{ position: 'absolute', top: 0, bottom: 0, width: tabW, borderRadius: 28, backgroundColor: bar.pill, transform: [{ translateX: x }] }} />
+          ) : null}
+          {state.routes.map((route, i) => {
+            const focused = i === state.index;
+            const opts = descriptors[route.key]?.options ?? {};
+            const label = typeof opts.title === 'string' ? opts.title : route.name;
+            const [on, off] = ICONS[route.name] ?? ['circle', 'circle-outline'];
+            const color = focused ? bar.fg : bar.fgMuted;
+            return (
+              <Pressable
+                key={route.key}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: focused }}
+                accessibilityLabel={label}
+                onPress={() => {
+                  tapFeedback();
+                  if (!focused) navigateToTab(route.key);
+                }}
+                style={({ pressed }) => ({ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 2, transform: [{ scale: pressed ? 0.9 : 1 }] })}
+              >
+                <Icon name={focused ? on : off} size={24} color={color} />
+                <Text style={{ fontSize: 11, fontWeight: focused ? '700' : '600', color }}>{label}</Text>
+              </Pressable>
+            );
+          })}
+        </View>
+  );
+
+  const add = (
+    <Pressable
+      accessibilityLabel="Add transaction"
+      onPress={() => {
+        tapFeedback();
+        router.push('/transaction/new');
+      }}
+      style={({ pressed }) => [
+        styles.shadow,
+        { alignSelf: 'flex-end', marginRight: 4, borderRadius: FAB / 2, elevation: 10, shadowColor: t.primary, shadowOpacity: 0.45, transform: [{ scale: pressed ? 0.9 : 1 }] },
+      ]}
+    >
+      <LinearGradient
+        colors={t.gradient}
+        start={{ x: 0, y: 0 }}
+        end={{ x: 1, y: 1 }}
+        style={{ width: FAB, height: FAB, borderRadius: FAB / 2, alignItems: 'center', justifyContent: 'center', overflow: 'hidden', borderWidth: 1, borderColor: 'rgba(255,255,255,0.4)' }}
+      >
+        <LinearGradient pointerEvents="none" colors={['rgba(255,255,255,0.35)', 'rgba(255,255,255,0)']} start={{ x: 0, y: 0 }} end={{ x: 0, y: 0.7 }} style={StyleSheet.absoluteFill} />
+        <Icon name="plus" size={30} color="#fff" />
+      </LinearGradient>
+    </Pressable>
+  );
+
+  return (
+    <View pointerEvents="box-none" style={{ position: 'absolute', left: 0, right: 0, bottom: Math.max(insets.bottom, 10) + 6, paddingHorizontal: 16, gap: 12 }}>
+      {/* "+" floats above the bar, bottom-right */}
+      {add}
+      <View style={[styles.shadow, { shadowColor: t.shadow, shadowOpacity: t.dark ? 0.5 : 0.16, elevation: bar.colors ? 10 : 0, borderRadius: 34 }]}>
+        {bar.colors ? (
+          <LinearGradient colors={bar.colors} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={{ borderRadius: 34, padding: 6, overflow: 'hidden', borderWidth: StyleSheet.hairlineWidth * 2, borderColor: 'rgba(255,255,255,0.25)' }}>
+            <LinearGradient pointerEvents="none" colors={['rgba(255,255,255,0.22)', 'rgba(255,255,255,0)']} start={{ x: 0, y: 0 }} end={{ x: 0, y: 0.7 }} style={StyleSheet.absoluteFill} />
+            {tabs}
+          </LinearGradient>
+        ) : (
+          <GlassSurface strong radius={34} style={{ padding: 6 }}>
+            {tabs}
+          </GlassSurface>
+        )}
+      </View>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  shadow: { shadowRadius: 20, shadowOffset: { width: 0, height: 10 } },
+});

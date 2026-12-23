@@ -1,0 +1,132 @@
+export type TxnType = 'expense' | 'income' | 'transfer';
+export type TxnSource = 'manual' | 'sms' | 'recurring' | 'sheet';
+export type PaymentMode = 'upi' | 'card' | 'netbanking' | 'cash' | 'other';
+export type AccountType = 'bank' | 'cash' | 'card' | 'wallet';
+export type CategoryType = 'expense' | 'income';
+export type Frequency = 'daily' | 'weekly' | 'monthly' | 'yearly';
+export type SmsStatus = 'pending' | 'imported' | 'ignored' | 'upcoming' | 'dismissed';
+
+export type Account = {
+  id: string;
+  name: string;
+  type: AccountType;
+  last4: string | null;
+  bank: string | null;
+  opening_balance: number;
+  color: string;
+  icon: string;
+  archived: number;
+  sms_balance: number | null;
+  sms_balance_at: number | null;
+  created_at: number;
+  sort: number;
+};
+
+export type Goal = {
+  id: string;
+  name: string;
+  target: number;
+  saved: number;
+  icon: string;
+  color: string;
+  deadline: number | null;
+  note: string | null;
+  archived: number;
+  created_at: number;
+};
+
+export type AccountWithBalance = Account & { balance: number };
+
+export type Category = {
+  id: string;
+  name: string;
+  type: CategoryType;
+  icon: string;
+  color: string;
+  sort: number;
+  archived: number;
+  /** Set for a sub-category (e.g. Bike EMI under EMI & Loans). */
+  parent_id: string | null;
+};
+
+export type Transaction = {
+  id: string;
+  type: TxnType;
+  amount: number;
+  category_id: string | null;
+  account_id: string | null;
+  to_account_id: string | null;
+  date: number;
+  note: string | null;
+  merchant: string | null;
+  payment_mode: PaymentMode;
+  source: TxnSource;
+  sms_hash: string | null;
+  tags: string | null;
+  created_at: number;
+  updated_at: number;
+};
+
+/** Transaction joined with its category / account for lists. */
+export type TxnView = Transaction & {
+  category_name: string | null;
+  category_icon: string | null;
+  category_color: string | null;
+  account_name: string | null;
+  to_account_name: string | null;
+};
+
+export type Budget = {
+  id: string;
+  category_id: string | null; // null = overall monthly budget
+  amount: number;
+  created_at: number;
+};
+
+export type BudgetView = Budget & {
+  category_name: string | null;
+  category_icon: string | null;
+  category_color: string | null;
+  spent: number;
+};
+
+export type Recurring = {
+  id: string;
+  title: string;
+  amount: number;
+  type: 'expense' | 'income';
+  category_id: string | null;
+  account_id: string | null;
+  frequency: Frequency;
+  next_date: number;
+  remind_days_before: number;
+  auto_add: number;
+  active: number;
+  notification_id: string | null;
+  created_at: number;
+};
+
+export type SmsMessage = {
+  id: string; // hash of sender + body
+  sms_id: string | null;
+  address: string;
+  body: string;
+  date: number;
+  status: SmsStatus;
+  parsed: string | null; // JSON of SmsDraft / upcoming info
+  txn_id: string | null;
+  created_at: number;
+};
+
+export type MerchantRule = {
+  id: string;
+  pattern: string;
+  category_id: string;
+  created_at: number;
+};
+
+export type MerchantRuleView = MerchantRule & {
+  category_name: string | null;
+  category_icon: string | null;
+  category_color: string | null;
+};

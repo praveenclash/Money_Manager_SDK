@@ -1,0 +1,264 @@
+import React, { useMemo, useState } from 'react';
+import { Alert, SectionList, StyleSheet, View } from 'react-native';
+import { Text } from '@/components/AppText';
+import { router } from 'expo-router';
+import { useSQLiteContext } from 'expo-sqlite';
+import dayjs from 'dayjs';
+import { useTheme } from '@/theme';
+import { useSettings } from '@/store/settings';
+import { useDbQuery } from '@/hooks/useDbQuery';
+import { deleteTxn, duplicateTxn, listAccounts, listCategories, listTxns, type TxnFilter } from '@/db/repo';
+import type { TxnSource, TxnType, TxnView } from '@/db/types';
+import { dayLabel, monthPeriod, periodSlug } from '@/lib/format';
+import { exportTransactionsCsv } from '@/lib/csv';
+import { Backdrop, Chip, ChipRow, contentColumn, EmptyState, TAB_BAR_SPACE, GradientHeader, HeaderIconButton, Icon, Input, Sheet, T, toast, Button } from '@/components/ui';
+import { TxnRow, useMoney } from '@/components/finance';
+import { PeriodPicker } from '@/components/PeriodPicker';
+import { usePullRefresh } from '@/components/PullRefresh';
+import { SwipeRow } from '@/components/SwipeRow';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+
+type Range = 'month' | 'all';
+
+export default function Transactions() {
+  const t = useTheme();
+  const db = useSQLiteContext();
+  const { fmt } = useMoney();
+  const startDay = useSettings((s) => s.monthStartDay);
+  const [period, setPeriod] = useState(() => monthPeriod(dayjs(), startDay));
+  const [range, setRange] = useState<Range>('month');
+  const [type, setType] = useState<TxnType | 'all'>('all');
+  const [source, setSource] = useState<TxnSource | undefined>();
+  const [categoryId, setCategoryId] = useState<string | undefined>();
+  const [accountId, setAccountId] = useState<string | undefined>();
+  const [search, setSearch] = useState('');
+  const [filtersOpen, setFiltersOpen] = useState(false);
+
+  const filter: TxnFilter = {
+    from: range === 'month' ? period.from : undefined,
+    to: range === 'month' ? period.to : undefined,
+    type,
+    source,
+    categoryId,
+    accountId,
+    search,
+  };
+
+  const { data } = useDbQuery(
+    async (db) => {
+      const [rows, cats, accs] = await Promise.all([listTxns(db, filter), listCategories(db), listAccounts(db)]);
+      return { rows, cats, accs };
+    },
+    [JSON.stringify(filter)],
+    { rows: [] as TxnView[], cats: [], accs: [] },
+  );
+
+  const sections = useMemo(() => {
+    const map = new Map<string, TxnView[]>();
+    for (const r of data.rows) {
+      const k = dayjs(r.date).format('YYYY-MM-DD');
+      if (!map.has(k)) map.set(k, []);
+      map.get(k)!.push(r);
+    }
+    return Array.from(map.entries()).map(([k, rows]) => ({
+      key: k,
+      title: dayLabel(rows[0].date),
+      net: rows.reduce((s, r) => s + (r.type === 'income' ? r.amount : r.type === 'expense' ? -r.amount : 0), 0),
+      data: rows,
+    }));
+  }, [data.rows]);
+
+  const totals = useMemo(() => {
+    let inc = 0;
+    let exp = 0;
+    for (const r of data.rows) {
+      if (r.type === 'income') inc += r.amount;
+      else if (r.type === 'expense') exp += r.amount;
+    }
+    return { inc, exp };
+  }, [data.rows]);
+
+  const activeFilters = [source, categoryId, accountId].filter(Boolean).length;
+
+  const onLong = (x: TxnView) =>
+    Alert.alert(x.merchant || x.category_name || 'Transaction', fmt(x.amount), [
+      { text: 'Edit', onPress: () => edit(x) },
+      {
+        text: 'Duplicate',
+        onPress: async () => {
+          await duplicateTxn(db, x.id);
+          toast('Duplicated for today');
+        },
+      },
+      { text: 'Delete', style: 'destructive', onPress: () => remove(x) },
+      { text: 'Cancel', style: 'cancel' },
+    ]);
+
+  const edit = (x: TxnView) => router.push({ pathname: '/transaction/[id]', params: { id: x.id } });
+
+  /** Always asks first: a swipe alone never deletes. */
+  const confirmDelete = (x: TxnView) =>
+    Alert.alert('Delete this transaction?', `${x.merchant || x.category_name || 'Transaction'} · ${fmt(x.amount)}${x.source === 'sms' ? '\nThis bank SMS will not be imported again.' : ''}`, [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Delete', style: 'destructive', onPress: () => remove(x) },
+    ]);
+
+  const remove = async (x: TxnView) => {
+    await deleteTxn(db, x.id);
+    toast('Deleted');
+  };
+
+  const swipeTipSeen = useSettings((x) => x.swipeTipSeen);
+  const setSetting = useSettings((x) => x.set);
+
+  const onExport = async () => {
+    try {
+      const n = await exportTransactionsCsv(db, filter, range === 'month' ? periodSlug(period) : 'all');
+      toast(`Exported ${n} rows`);
+    } catch (e) {
+      toast(`Export failed: ${(e as Error).message}`, 'error');
+    }
+  };
+
+  const insets = useSafeAreaInsets();
+  const pull = usePullRefresh(insets.top + 8);
+
+  return (
+    <View style={{ flex: 1, backgroundColor: t.bg }}>
+      <Backdrop />
+      <GradientHeader
+        title="Activity"
+        subtitle={`${data.rows.length} transactions`}
+        right={
+          <View style={{ flexDirection: 'row', gap: 8 }}>
+            <HeaderIconButton icon="file-delimited-outline" onPress={onExport} />
+            <HeaderIconButton icon="filter-variant" badge={activeFilters || undefined} onPress={() => setFiltersOpen(true)} />
+          </View>
+        }
+      >
+        {range === 'month' ? (
+          <PeriodPicker period={period} onChange={setPeriod} light />
+        ) : null}
+        <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
+          <View style={{ flex: 1, minWidth: 0, backgroundColor: 'rgba(255,255,255,0.16)', borderRadius: 16, padding: 10 }}>
+            <Text style={{ color: 'rgba(255,255,255,0.8)', fontSize: 11.5 }}>In</Text>
+            <Text style={{ color: '#fff', fontWeight: '800', fontSize: 16 }} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.6}>{fmt(totals.inc)}</Text>
+          </View>
+          <View style={{ flex: 1, minWidth: 0, backgroundColor: 'rgba(255,255,255,0.16)', borderRadius: 16, padding: 10 }}>
+            <Text style={{ color: 'rgba(255,255,255,0.8)', fontSize: 11.5 }}>Out</Text>
+            <Text style={{ color: '#fff', fontWeight: '800', fontSize: 16 }} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.6}>{fmt(totals.exp)}</Text>
+          </View>
+          <View style={{ flex: 1, minWidth: 0, backgroundColor: 'rgba(255,255,255,0.16)', borderRadius: 16, padding: 10 }}>
+            <Text style={{ color: 'rgba(255,255,255,0.8)', fontSize: 11.5 }}>Net</Text>
+            <Text style={{ color: '#fff', fontWeight: '800', fontSize: 16 }} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.6}>{fmt(totals.inc - totals.exp, { sign: true })}</Text>
+          </View>
+        </View>
+      </GradientHeader>
+
+      <View style={[contentColumn, { paddingHorizontal: 16, paddingTop: 12, gap: 10 }]}>
+        <Input icon="magnify" placeholder="Search merchant, note, category, amount" value={search} onChangeText={setSearch} returnKeyType="search" />
+        <ChipRow>
+          <Chip label={range === 'month' ? 'This period' : 'All time'} icon="calendar-range" selected onPress={() => setRange(range === 'month' ? 'all' : 'month')} />
+          {(['all', 'expense', 'income', 'transfer'] as const).map((k) => (
+            <Chip
+              key={k}
+              label={k === 'all' ? 'All' : k[0].toUpperCase() + k.slice(1)}
+              selected={type === k}
+              color={k === 'income' ? t.income : k === 'expense' ? t.expense : k === 'transfer' ? t.transfer : undefined}
+              onPress={() => setType(k)}
+            />
+          ))}
+          <Chip label="From SMS" icon="message-processing-outline" selected={source === 'sms'} onPress={() => setSource(source === 'sms' ? undefined : 'sms')} />
+        </ChipRow>
+      </View>
+
+      <SectionList
+        sections={sections}
+        keyExtractor={(x) => x.id}
+        style={{ flex: 1 }}
+        contentContainerStyle={[contentColumn, { paddingHorizontal: 16, paddingBottom: TAB_BAR_SPACE }]}
+        stickySectionHeadersEnabled={false}
+        refreshControl={pull.control}
+        renderSectionHeader={({ section }) => (
+          <View style={{ flexDirection: 'row', justifyContent: 'space-between', paddingTop: 14, paddingBottom: 4 }}>
+            <T v="small" style={{ fontWeight: '700' }}>
+              {section.title}
+            </T>
+            <T v="small" color={section.net >= 0 ? t.income : t.expense}>
+              {fmt(section.net, { sign: true })}
+            </T>
+          </View>
+        )}
+        ListHeaderComponent={
+          !swipeTipSeen && data.rows.length ? (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingTop: 10 }}>
+              <Icon name="gesture-swipe-left" size={16} color={t.textMuted} />
+              <T v="tiny" style={{ flex: 1 }}>
+                Tip: swipe a transaction left to edit or delete it
+              </T>
+            </View>
+          ) : undefined
+        }
+        renderItem={({ item }) => (
+          <SwipeRow
+            style={{ marginBottom: 8 }}
+            onOpen={() => {
+              if (!swipeTipSeen) setSetting(db, 'swipeTipSeen', true);
+            }}
+            actions={[
+              { key: 'edit', label: 'Edit', icon: 'pencil-outline', color: t.primary, onPress: () => edit(item) },
+              { key: 'delete', label: 'Delete', icon: 'trash-can-outline', color: t.expense, onPress: () => confirmDelete(item) },
+            ]}
+          >
+            {(guard) => (
+              <View style={{ backgroundColor: t.card, borderRadius: 18, paddingHorizontal: 12, borderWidth: StyleSheet.hairlineWidth * 2, borderColor: t.glassBorder }}>
+                <TxnRow t={item} onPress={guard(() => edit(item))} onLongPress={guard(() => onLong(item))} />
+              </View>
+            )}
+          </SwipeRow>
+        )}
+        ListEmptyComponent={
+          <EmptyState icon="text-search" title="Nothing here" subtitle={search ? 'No match for your search.' : 'No transactions in this period.'} action="Add transaction" onAction={() => router.push('/transaction/new')} />
+        }
+      />
+
+      <Sheet visible={filtersOpen} onClose={() => setFiltersOpen(false)} title="Filters">
+        <T v="label">Category</T>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+          <Chip label="Any" selected={!categoryId} onPress={() => setCategoryId(undefined)} />
+          {data.cats.map((c) => (
+            <Chip key={c.id} label={c.name} icon={c.icon} color={c.color} selected={categoryId === c.id} onPress={() => setCategoryId(c.id)} />
+          ))}
+        </View>
+        <T v="label">Account</T>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+          <Chip label="Any" selected={!accountId} onPress={() => setAccountId(undefined)} />
+          {data.accs.map((a) => (
+            <Chip key={a.id} label={a.name} icon={a.icon} color={a.color} selected={accountId === a.id} onPress={() => setAccountId(a.id)} />
+          ))}
+        </View>
+        <T v="label">Source</T>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+          {([undefined, 'manual', 'sms', 'recurring'] as const).map((s) => (
+            <Chip key={s ?? 'any'} label={s ? s[0].toUpperCase() + s.slice(1) : 'Any'} selected={source === s} onPress={() => setSource(s)} />
+          ))}
+        </View>
+        <View style={{ flexDirection: 'row', gap: 10 }}>
+          <Button
+            title="Clear"
+            variant="secondary"
+            style={{ flex: 1 }}
+            onPress={() => {
+              setCategoryId(undefined);
+              setAccountId(undefined);
+              setSource(undefined);
+              setType('all');
+            }}
+          />
+          <Button title="Apply" style={{ flex: 1 }} onPress={() => setFiltersOpen(false)} />
+        </View>
+      </Sheet>
+      {pull.bubble}
+    </View>
+  );
+}

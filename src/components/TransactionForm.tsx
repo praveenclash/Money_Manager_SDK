@@ -1,0 +1,392 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Alert, Pressable, ScrollView, View, type ScrollViewInstance } from 'react-native';
+import { TextInput } from './AppText';
+import { router } from 'expo-router';
+import { useSQLiteContext } from 'expo-sqlite';
+import dayjs from 'dayjs';
+import * as Haptics from 'expo-haptics';
+import { useTheme } from '@/theme';
+import { useDbQuery } from '@/hooks/useDbQuery';
+import { deleteTxn, findSmsTwins, getTxn, listAccounts, listCategories, normMerchant, recategorizeMerchant, saveCategory, saveTxn, upsertRule } from '@/db/repo';
+import type { PaymentMode, Transaction, TxnType } from '@/db/types';
+import { PAYMENT_MODES } from '@/lib/format';
+import { evalAmount } from '@/lib/calc';
+import { checkBudgetAlerts } from '@/lib/notify';
+import { Button, Card, Chip, ChipRow, Input, Screen, Segmented, Sheet, SwitchRow, T, toast } from './ui';
+import { CategoryGrid, DateTimeField, useMoney } from './finance';
+
+export function TransactionForm({ id, initialType }: { id?: string; initialType?: TxnType }) {
+  const t = useTheme();
+  const db = useSQLiteContext();
+  const { currency, fmt } = useMoney();
+
+  const [loaded, setLoaded] = useState(!id);
+  const [original, setOriginal] = useState<Transaction | null>(null);
+  const [type, setType] = useState<TxnType>(initialType ?? 'expense');
+  const [amountText, setAmountText] = useState('');
+  const [categorySel, setCategoryId] = useState<string | null>(null);
+  const [accountSel, setAccountId] = useState<string | null>(null);
+  const [toAccountId, setToAccountId] = useState<string | null>(null);
+  const [date, setDate] = useState(() => Date.now());
+  const [merchant, setMerchant] = useState('');
+  const [note, setNote] = useState('');
+  const [tags, setTags] = useState('');
+  const [mode, setMode] = useState<PaymentMode>('upi');
+  const [remember, setRemember] = useState(true);
+  const [smsBody, setSmsBody] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  // set synchronously: a fast double tap on Save must not add the entry twice
+  const busy = useRef(false);
+  // Leave the form. Opened from a link / after a reload there is nothing to go back to: go Home
+  // instead of staying on a filled form (where Save again would add a duplicate).
+  const close = () => (router.canGoBack() ? router.back() : router.replace('/'));
+
+  const { data } = useDbQuery(
+    async (db) => {
+      const [cats, accs, merchants] = await Promise.all([
+        listCategories(db),
+        listAccounts(db),
+        db.getAllAsync<{ merchant: string; category_id: string | null }>(
+          `SELECT merchant, category_id FROM transactions WHERE merchant IS NOT NULL AND merchant != ''
+           GROUP BY lower(merchant) ORDER BY MAX(date) DESC LIMIT 40`,
+        ),
+      ]);
+      return { cats, accs, merchants };
+    },
+    [],
+    null,
+  );
+
+  // load existing
+  useEffect(() => {
+    if (!id) return;
+    (async () => {
+      const x = await getTxn(db, id);
+      if (!x) {
+        toast('Transaction not found', 'error');
+        if (router.canGoBack()) router.back();
+        else router.replace('/');
+        return;
+      }
+      setOriginal(x);
+      setType(x.type);
+      setAmountText(String(x.amount));
+      setCategoryId(x.category_id);
+      setAccountId(x.account_id);
+      setToAccountId(x.to_account_id);
+      setDate(x.date);
+      setMerchant(x.merchant ?? '');
+      setNote(x.note ?? '');
+      setTags(x.tags ?? '');
+      setMode(x.payment_mode);
+      if (x.sms_hash) {
+        const s = await db.getFirstAsync<{ body: string }>('SELECT body FROM sms_messages WHERE id = ?', [x.sms_hash]);
+        setSmsBody(s?.body ?? null);
+      }
+      setLoaded(true);
+    })();
+  }, [db, id]);
+
+  // Derived selections: a new transaction defaults to the first account, and a
+  // category that does not fit the chosen type (expense ↔ income) is dropped.
+  const accountId = accountSel ?? (id ? null : (data?.accs[0]?.id ?? null));
+  const cats = useMemo(() => (data?.cats ?? []).filter((c) => c.type === (type === 'income' ? 'income' : 'expense')), [data, type]);
+  const categoryId = categorySel && cats.some((c) => c.id === categorySel) ? categorySel : null;
+  // Main categories in the grid; a picked sub-category lights up its parent and shows as a chip below.
+  const mainCats = useMemo(() => cats.filter((c) => !c.parent_id || !cats.some((p) => p.id === c.parent_id)), [cats]);
+  const picked = cats.find((c) => c.id === categoryId);
+  const gridValue = picked?.parent_id && mainCats.some((c) => c.id === picked.parent_id) ? picked.parent_id : categoryId;
+  const subCats = useMemo(() => cats.filter((c) => gridValue && c.parent_id === gridValue), [cats, gridValue]);
+  const parentName = mainCats.find((c) => c.id === gridValue)?.name;
+
+  // "+ Add" under the category grid: a new sub-category of the picked one, chosen right away.
+  const [subDraft, setSubDraft] = useState<string | null>(null);
+  const subRowRef = useRef<ScrollViewInstance>(null);
+  const subChipX = useRef(new Map<string, number>());
+  // Keep the picked option in view (e.g. one just added with + Add lands at the end of the row).
+  useEffect(() => {
+    if (!categoryId || !subCats.some((c) => c.id === categoryId)) return;
+    // wait a frame so a just-added chip has been laid out
+    const id = setTimeout(() => {
+      const x = subChipX.current.get(categoryId);
+      if (x != null) subRowRef.current?.scrollTo({ x: Math.max(0, x - 24), animated: true });
+    }, 60);
+    return () => clearTimeout(id);
+  }, [categoryId, subCats]);
+  const addSub = async () => {
+    const parent = mainCats.find((c) => c.id === gridValue);
+    const name = (subDraft ?? '').trim();
+    if (!parent || !name) return toast('Type a name', 'error');
+    const same = cats.find((c) => c.name.toLowerCase() === name.toLowerCase());
+    if (same) {
+      // already there: just pick it (if it is not a main category of another branch)
+      if (same.parent_id === parent.id || same.id === parent.id) setCategoryId(same.id);
+      setSubDraft(null);
+      return toast(same.parent_id === parent.id ? `${same.name} is already there, picked it` : `${same.name} already exists`, same.parent_id === parent.id ? 'success' : 'error');
+    }
+    const newId = await saveCategory(db, { name, type: parent.type, icon: parent.icon, color: parent.color, parent_id: parent.id });
+    setCategoryId(newId);
+    setSubDraft(null);
+    toast(`Added ${name} to ${parent.name}`);
+  };
+
+  const amount = evalAmount(amountText);
+  const isExpr = /[+\-*/x]/i.test(amountText.replace(/^-/, ''));
+  const merchantSuggestions = useMemo(() => {
+    const q = merchant.trim().toLowerCase();
+    const list = data?.merchants ?? [];
+    return (q ? list.filter((m) => m.merchant.toLowerCase().includes(q) && m.merchant.toLowerCase() !== q) : list).slice(0, 8);
+  }, [merchant, data]);
+
+  const categoryChangedForMerchant = !!original && !!merchant.trim() && original.category_id !== categoryId && type === 'expense';
+
+  const save = async (another = false, checked = false) => {
+    if (busy.current) return;
+    if (!amount || amount <= 0) return toast('Enter a valid amount', 'error');
+    if (type !== 'transfer' && !categoryId) return toast('Pick a category', 'error');
+    if (type === 'transfer' && (!accountId || !toAccountId || accountId === toAccountId)) return toast('Pick two different accounts', 'error');
+    // A new entry that a bank SMS already added? Ask before adding it twice.
+    if (!id && !checked && type !== 'transfer' && mode !== 'cash') {
+      const twins = await findSmsTwins(db, { type, amount, date });
+      const twin = twins[0];
+      if (twin) {
+        Alert.alert(
+          'Already added from SMS?',
+          `A bank SMS already added ${fmt(amount)}${twin.merchant ? ` · ${twin.merchant}` : ''} on ${dayjs(twin.date).format('D MMM, h:mm A')}. Add this one too?`,
+          [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Open that entry', onPress: () => router.replace({ pathname: '/transaction/[id]', params: { id: twin.id } }) },
+            { text: 'Add anyway', onPress: () => save(another, true) },
+          ],
+        );
+        return;
+      }
+    }
+    busy.current = true;
+    setSaving(true);
+    try {
+      await saveTxn(db, {
+        id,
+        type,
+        amount,
+        category_id: categoryId,
+        account_id: accountId,
+        to_account_id: toAccountId,
+        date,
+        merchant,
+        note,
+        tags,
+        payment_mode: type === 'transfer' ? 'netbanking' : mode,
+        source: original?.source ?? 'manual',
+        sms_hash: original?.sms_hash ?? null,
+      });
+      if (type !== 'transfer' && merchant.trim() && categoryId && (remember || categoryChangedForMerchant)) {
+        if (remember) {
+          await upsertRule(db, merchant, categoryId);
+          if (categoryChangedForMerchant) {
+            const n = await recategorizeMerchant(db, merchant, categoryId);
+            if (n > 1) toast(`Updated ${n} past "${merchant.trim()}" transactions`, 'info');
+          }
+        }
+      }
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      checkBudgetAlerts(db).catch(() => {});
+      toast(id ? 'Saved' : `${type === 'income' ? 'Income' : type === 'transfer' ? 'Transfer' : 'Expense'} of ${fmt(amount)} added`);
+      if (another) {
+        setAmountText('');
+        setMerchant('');
+        setNote('');
+        setTags('');
+      } else close();
+    } catch (e) {
+      toast(`Could not save: ${(e as Error).message}`, 'error');
+    } finally {
+      busy.current = false;
+      setSaving(false);
+    }
+  };
+
+  const remove = () =>
+    Alert.alert('Delete transaction?', 'This cannot be undone.', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Delete',
+        style: 'destructive',
+        onPress: async () => {
+          if (!id) return;
+          await deleteTxn(db, id);
+          toast('Deleted');
+          close();
+        },
+      },
+    ]);
+
+  if (!loaded || !data) return <Screen>{null}</Screen>;
+
+  const typeColor = type === 'income' ? t.income : type === 'transfer' ? t.transfer : t.expense;
+
+  return (
+    <Screen>
+      <Segmented
+        value={type}
+        onChange={setType}
+        options={[
+          { key: 'expense', label: 'Expense', color: t.expense },
+          { key: 'income', label: 'Income', color: t.income },
+          { key: 'transfer', label: 'Transfer', color: t.transfer },
+        ]}
+      />
+
+      <Card style={{ alignItems: 'center', gap: 4 }}>
+        <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+          <T v="hero" color={typeColor}>
+            {currency}
+          </T>
+          <TextInput
+            value={amountText}
+            onChangeText={setAmountText}
+            placeholder="0"
+            placeholderTextColor={t.textFaint}
+            keyboardType={isExpr ? 'default' : 'decimal-pad'}
+            autoFocus={!id}
+            style={{ fontSize: 40, fontWeight: '800', color: typeColor, minWidth: 80, textAlign: 'center', paddingVertical: 4 }}
+          />
+        </View>
+        {isExpr ? <T v="small">= {amount != null ? fmt(amount, { decimals: true }) : 'invalid'}</T> : <T v="tiny">Tip: type 120+45 to add up</T>}
+        <ChipRow>
+          {['+', '-', '*', '/'].map((op) => (
+            <Chip key={op} label={op === '*' ? '×' : op === '/' ? '÷' : op} onPress={() => setAmountText((s) => s + op)} />
+          ))}
+          {[50, 100, 500, 1000].map((v) => (
+            <Chip key={v} label={`+${v}`} onPress={() => setAmountText((s) => String((evalAmount(s) ?? 0) + v))} />
+          ))}
+        </ChipRow>
+      </Card>
+
+      {type !== 'transfer' ? (
+        <Card style={{ gap: 10 }}>
+          <T v="h2">Category</T>
+          <CategoryGrid categories={mainCats} value={gridValue} onChange={setCategoryId} />
+          {gridValue ? (
+            <View style={{ gap: 6 }}>
+              <T v="small">{subCats.length ? `Which ${parentName ?? 'one'}? (optional)` : `Add a type for ${parentName ?? 'this'} (optional)`}</T>
+              {/* one sideways row: + Add first so it is always in view, and the row scrolls to the picked option */}
+              <ScrollView
+                ref={subRowRef}
+                horizontal
+                nestedScrollEnabled
+                showsHorizontalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
+                style={{ flexGrow: 0 }}
+                contentContainerStyle={{ gap: 8, paddingVertical: 2, paddingRight: 16 }}
+              >
+                <Chip key="add" label="Add" icon="plus" onPress={() => setSubDraft('')} />
+                {subCats.map((c) => (
+                  <View key={c.id} onLayout={(e) => subChipX.current.set(c.id, e.nativeEvent.layout.x)}>
+                    <Chip label={c.name} icon={c.icon} selected={categoryId === c.id} onPress={() => setCategoryId(categoryId === c.id ? c.parent_id : c.id)} />
+                  </View>
+                ))}
+              </ScrollView>
+            </View>
+          ) : null}
+          <Sheet visible={subDraft != null} onClose={() => setSubDraft(null)} title={`New option in ${parentName ?? 'category'}`}>
+            <Input
+              label="Name"
+              icon="tag-plus-outline"
+              placeholder={subCats[0] ? `e.g. ${subCats[0].name}` : 'e.g. Bike EMI'}
+              value={subDraft ?? ''}
+              onChangeText={setSubDraft}
+              autoFocus
+              returnKeyType="done"
+              onSubmitEditing={addSub}
+            />
+            <T v="tiny">It is saved under {parentName ?? 'this category'} and picked for this entry. Manage it later in Categories.</T>
+            <Button title="Add & pick" icon="check" onPress={addSub} />
+          </Sheet>
+        </Card>
+      ) : null}
+
+      <Card style={{ gap: 10 }}>
+        <T v="h2">{type === 'transfer' ? 'From account' : 'Account'}</T>
+        <ChipRow>
+          {data.accs.map((a) => (
+            <Chip key={a.id} label={a.name} icon={a.icon} color={a.color} selected={accountId === a.id} onPress={() => setAccountId(a.id)} />
+          ))}
+          <Chip label="New" icon="plus" onPress={() => router.push('/accounts')} />
+        </ChipRow>
+        {type === 'transfer' ? (
+          <>
+            <T v="h2">To account</T>
+            <ChipRow>
+              {data.accs
+                .filter((a) => a.id !== accountId)
+                .map((a) => (
+                  <Chip key={a.id} label={a.name} icon={a.icon} color={a.color} selected={toAccountId === a.id} onPress={() => setToAccountId(a.id)} />
+                ))}
+            </ChipRow>
+          </>
+        ) : (
+          <>
+            <T v="h2">Paid via</T>
+            <ChipRow>
+              {PAYMENT_MODES.map((m) => (
+                <Chip key={m.key} label={m.label} icon={m.icon} selected={mode === m.key} onPress={() => setMode(m.key)} />
+              ))}
+            </ChipRow>
+          </>
+        )}
+      </Card>
+
+      <Card style={{ gap: 12 }}>
+        <DateTimeField value={date} onChange={setDate} />
+        {type !== 'transfer' ? (
+          <>
+            <Input label={type === 'income' ? 'From (payer)' : 'Merchant / payee'} icon="store-outline" placeholder="e.g. Swiggy, Raju Tea Stall" value={merchant} onChangeText={setMerchant} />
+            {merchantSuggestions.length ? (
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }} keyboardShouldPersistTaps="handled">
+                {merchantSuggestions.map((m) => (
+                  <Chip
+                    key={m.merchant}
+                    label={m.merchant}
+                    icon="history"
+                    onPress={() => {
+                      setMerchant(m.merchant);
+                      if (m.category_id && cats.some((c) => c.id === m.category_id)) setCategoryId(m.category_id);
+                    }}
+                  />
+                ))}
+              </ScrollView>
+            ) : null}
+          </>
+        ) : null}
+        <Input label="Note" icon="note-text-outline" placeholder="Optional" value={note} onChangeText={setNote} multiline />
+        <Input label="Tags" icon="tag-outline" placeholder="trip, office (comma separated)" value={tags} onChangeText={setTags} />
+        {type !== 'transfer' && merchant.trim() ? (
+          <SwitchRow
+            icon="brain"
+            title="Remember category for this merchant"
+            subtitle={`Future "${normMerchant(merchant)}" SMS will use this category${categoryChangedForMerchant ? ' and past ones are updated' : ''}`}
+            value={remember}
+            onChange={setRemember}
+          />
+        ) : null}
+      </Card>
+
+      {smsBody ? (
+        <Card style={{ gap: 6 }}>
+          <T v="label">Original SMS</T>
+          <T v="small">{smsBody}</T>
+        </Card>
+      ) : null}
+
+      <Button title={id ? 'Save changes' : 'Save'} icon="check" variant="gradient" loading={saving} onPress={() => save(false)} />
+      {!id ? <Button title="Save & add another" variant="secondary" onPress={() => save(true)} /> : null}
+      {id ? <Button title="Delete" icon="trash-can-outline" variant="danger" onPress={remove} /> : null}
+      <Pressable onPress={close} style={{ alignItems: 'center', padding: 8 }}>
+        <T v="label" color={t.textMuted}>
+          Cancel
+        </T>
+      </Pressable>
+    </Screen>
+  );
+}

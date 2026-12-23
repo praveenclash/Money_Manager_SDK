@@ -1,0 +1,609 @@
+// Integration tests for the data layer, CSV / Google Sheets import and the theme.
+// Run: npm run test:app   (node --import ./scripts/register-ts.mjs scripts/test-app.ts)
+import { existsSync } from 'node:fs';
+import dayjs from 'dayjs';
+import { openTestDb } from './shims/test-db.ts';
+import { DEFAULT_EXPENSE_CATEGORIES, DEFAULT_INCOME_CATEGORIES, DEFAULT_SUBCATEGORIES, migrateDb, SCHEMA_V1, seedDefaults } from '../src/db/schema.ts';
+import {
+  addToGoal,
+  deleteAccountWith,
+  deleteCategoryWith,
+  deleteGoal,
+  deleteTxn,
+  exportAll,
+  importAll,
+  listAccounts,
+  listCategories,
+  listGoals,
+  listTxns,
+  saveAccount,
+  saveCategory,
+  saveGoal,
+  saveOrder,
+  saveTxn,
+  getTxn,
+  listSms,
+  findSmsTwins,
+  upsertRule,
+  normMerchant,
+  saveBudget,
+  listBudgets,
+  usageCounts,
+  summary,
+  categoryTotals,
+  dailyTotals,
+  monthlyTotals,
+  saveRecurring,
+} from '../src/db/repo.ts';
+import { importTransactionRows, importTransactionsCsvText, parseCsv, toCsv, transactionTable } from '../src/lib/csv.ts';
+import { processDueRecurring } from '../src/lib/recurring.ts';
+import { compactMoney, formatMoney, roundMoney } from '../src/lib/format.ts';
+import { sheetCsvUrl, sheetLinkKind, syncSheet, sheetSyncDue } from '../src/lib/sheets.ts';
+import { useSettings } from '../src/store/settings.ts';
+import { ACCENTS, buildTheme, luminance, mix, type AccentKey, type BarStyle, type BodyStyle, type FooterStyle } from '../src/theme/index.ts';
+import { evalAmount } from '../src/lib/calc.ts';
+import { guessCategory } from '../src/lib/categorize.ts';
+import { notifySmsImport } from '../src/lib/notify.ts';
+import { acceptAllPending, acceptPendingSms, linkPendingSms, processSmsBatch, type ImportResult, type SmsDraft } from '../src/lib/smsImport.ts';
+// @ts-expect-error plain JS shim
+import { sent, setPermission } from './shims/expo-notifications.mjs';
+
+type DB = Parameters<typeof migrateDb>[0];
+let failed = 0;
+let passed = 0;
+const eq = (name: string, got: unknown, want: unknown) => {
+  const ok = JSON.stringify(got) === JSON.stringify(want);
+  if (ok) passed++;
+  else failed++;
+  if (!ok) console.log(`FAIL ${name}\n     got  ${JSON.stringify(got)}\n     want ${JSON.stringify(want)}`);
+};
+const ok = (name: string, cond: boolean) => eq(name, cond, true);
+const section = (s: string) => console.log(`\n# ${s}`);
+const assertRejects = async (name: string, fn: () => Promise<unknown>) => {
+  try {
+    await fn();
+    eq(name, 'resolved', 'rejected');
+  } catch {
+    eq(name, 'rejected', 'rejected');
+  }
+};
+
+const emptyRes = (): ImportResult => ({ scanned: 0, added: 0, pending: 0, upcoming: 0, ignored: 0, duplicates: 0, matched: 0, addedTxns: [], matchedTxns: [] });
+
+async function freshDb() {
+  const db = openTestDb() as unknown as DB;
+  await migrateDb(db);
+  await useSettings.getState().load(db);
+  return db;
+}
+
+async function main() {
+  section('migration');
+  {
+    const db = await freshDb();
+    const subTotal = Object.values(DEFAULT_SUBCATEGORIES).reduce((n, l) => n + l.length, 0);
+    eq('fresh db is v4', (await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 4);
+    eq(`default categories seeded (27 + ${subTotal} sub-categories)`, (await listCategories(db)).length, 27 + subTotal);
+    eq('cash account seeded', (await listAccounts(db)).map((a) => a.name), ['Cash']);
+    ok('goals table exists', !!(await db.getFirstAsync("SELECT 1 FROM sqlite_master WHERE name='goals'")));
+
+    const old = openTestDb() as unknown as DB;
+    await old.execAsync(SCHEMA_V1);
+    await seedDefaults(old);
+    await old.execAsync('PRAGMA user_version = 1');
+    await migrateDb(old);
+    eq('v1 → v4 upgrade', (await old.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 4);
+    eq('upgrade adds EMI types under EMI & Loans', (await old.getFirstAsync<{ n: number }>("SELECT COUNT(*) n FROM categories c JOIN categories p ON p.id = c.parent_id WHERE p.name = 'EMI & Loans'"))?.n, 9);
+    eq('accounts.sort added on upgrade', (await listAccounts(old))[0].sort, 0);
+    await migrateDb(old);
+    ok('migrate twice is safe', true);
+
+    // a v3 user: had only EMI types and deleted Bike EMI
+    const v3 = await freshDb();
+    await v3.runAsync("DELETE FROM categories WHERE parent_id IS NOT NULL AND parent_id <> (SELECT id FROM categories WHERE name = 'EMI & Loans')");
+    await v3.runAsync("DELETE FROM categories WHERE name = 'Bike EMI'");
+    await v3.execAsync('PRAGMA user_version = 3');
+    await migrateDb(v3);
+    const after = await listCategories(v3);
+    const kids = (p: string) => after.filter((c) => c.parent_id === after.find((x) => x.name === p && !x.parent_id)?.id).map((c) => c.name);
+    eq('v3 → v4 adds options to other categories', kids('Food & Dining'), ['Restaurant', 'Food Delivery', 'Bakery & Sweets', 'Street Food']);
+    ok('…income ones too', kids('Salary').length >= 3);
+    ok('…but does not bring back a deleted EMI type', !after.some((c) => c.name === 'Bike EMI'));
+    eq('…sub-categories take the parent colour', after.find((c) => c.name === 'Petrol')?.color, after.find((c) => c.name === 'Fuel')?.color);
+  }
+
+  section('sub-categories for every category');
+  {
+    const db = await freshDb();
+    const all = await listCategories(db);
+    for (const [name, , ] of [...DEFAULT_EXPENSE_CATEGORIES, ...DEFAULT_INCOME_CATEGORIES]) {
+      const p = all.find((c) => c.name === name && !c.parent_id);
+      const n = all.filter((c) => c.parent_id === p?.id).length;
+      if (n < 3) ok(`${name} has at least 3 options (has ${n})`, false);
+    }
+    ok('every default category has at least 3 options', [...DEFAULT_EXPENSE_CATEGORIES, ...DEFAULT_INCOME_CATEGORIES].every(([name]) => all.filter((c) => c.parent_id === all.find((x) => x.name === name && !x.parent_id)?.id).length >= 3));
+    const names = all.map((c) => `${c.type}:${c.name.toLowerCase()}`);
+    eq('no duplicate names', names.length - new Set(names).size, 0);
+    const own = await saveCategory(db, { name: 'Tiffin', type: 'expense', parent_id: all.find((c) => c.name === 'Food & Dining')!.id });
+    eq('user adds an option (+ Add)', (await listCategories(db)).find((c) => c.id === own)?.parent_id, all.find((c) => c.name === 'Food & Dining')!.id);
+  }
+
+  section('sub-categories (EMI types)');
+  {
+    const db = await freshDb();
+    const all = await listCategories(db, 'expense');
+    const emiCat = all.find((c) => c.name === 'EMI & Loans')!;
+    const bike = all.find((c) => c.name === 'Bike EMI')!;
+    const mobile = all.find((c) => c.name === 'Mobile EMI')!;
+    eq('Bike / Mobile EMI sit under EMI & Loans', [bike.parent_id, mobile.parent_id], [emiCat.id, emiCat.id]);
+    await saveBudget(db, emiCat.id, 10000);
+    const now = Date.now();
+    await saveTxn(db, { type: 'expense', amount: 2500, category_id: bike.id, date: now });
+    await saveTxn(db, { type: 'expense', amount: 1500, category_id: mobile.id, date: now });
+    await saveTxn(db, { type: 'expense', amount: 300, category_id: emiCat.id, date: now });
+    const b = (await listBudgets(db, now - 1000, now + 1000)).find((x) => x.category_id === emiCat.id);
+    eq('EMI & Loans budget counts its sub-categories', b?.spent, 4300);
+    await saveCategory(db, { id: bike.id, name: 'Bike EMI (Pulsar)', type: 'expense', icon: bike.icon, color: bike.color });
+    eq('rename keeps the parent', (await listCategories(db, 'expense')).find((c) => c.id === bike.id)?.parent_id, emiCat.id);
+    const own = await saveCategory(db, { name: 'Laptop EMI', type: 'expense', parent_id: emiCat.id });
+    eq('user can add their own EMI type', (await listCategories(db, 'expense')).find((c) => c.id === own)?.parent_id, emiCat.id);
+    await saveCategory(db, { id: own, name: 'Laptop EMI', type: 'expense', parent_id: null });
+    eq('…and make it a main category', (await listCategories(db, 'expense')).find((c) => c.id === own)?.parent_id, null);
+    await deleteCategoryWith(db, emiCat.id, { kind: 'detach' });
+    const after = await listCategories(db, 'expense');
+    ok('deleting the parent keeps its sub-categories as main ones', after.some((c) => c.id === mobile.id && c.parent_id === null));
+    eq('their transactions keep their EMI type', (await db.getFirstAsync<{ n: number }>('SELECT COUNT(*) n FROM transactions WHERE category_id = ?', [mobile.id]))?.n, 1);
+
+    const db2 = await freshDb();
+    const cats = await listCategories(db2);
+    const name = async (body: string) => {
+      const id = await guessCategory(db2, cats, 'expense', undefined, body);
+      return cats.find((c) => c.id === id)?.name;
+    };
+    eq('SMS: two wheeler loan EMI → Bike EMI', await name('Your two wheeler loan EMI of Rs 2,500 is debited from a/c XX27'), 'Bike EMI');
+    eq('SMS: EMI for mobile → Mobile EMI', await name('EMI of Rs 1,499 for your mobile purchase on Bajaj Finserv is due'), 'Mobile EMI');
+    eq('SMS: home loan instalment → Home Loan', await name('Home loan instalment Rs 18,000 debited. PNB Housing'), 'Home Loan');
+    eq('SMS: plain EMI (no kind) → EMI & Loans', await name('Rs 999 debited from Ac XX27 towards EMI'), 'EMI & Loans');
+    eq('SMS: airtel recharge is not an EMI', await name('Rs 299 recharge on your Airtel mobile successful'), 'Mobile & DTH');
+  }
+
+  section('accounts: delete / move / reorder');
+  {
+    const db = await freshDb();
+    const cash = (await listAccounts(db))[0].id;
+    const a = await saveAccount(db, { name: 'IOB', type: 'bank', opening_balance: 1000 });
+    const b = await saveAccount(db, { name: 'HDFC', type: 'bank', opening_balance: 500 });
+    await saveTxn(db, { type: 'expense', amount: 200, account_id: a, date: Date.now() });
+    await saveTxn(db, { type: 'income', amount: 300, account_id: a, date: Date.now() });
+    await saveTxn(db, { type: 'transfer', amount: 100, account_id: a, to_account_id: b, date: Date.now() });
+    const usage = await usageCounts(db);
+    eq('usage counts transfers on both sides', [usage.accounts.get(a), usage.accounts.get(b)], [3, 1]);
+    const bal = async (id: string) => (await listAccounts(db, true)).find((x) => x.id === id)?.balance;
+    eq('IOB balance 1000-200+300-100', await bal(a), 1000);
+    eq('HDFC balance 500+100', await bal(b), 600);
+
+    await deleteAccountWith(db, a, { kind: 'move', to: b });
+    eq('moved account deleted', (await listAccounts(db, true)).some((x) => x.id === a), false);
+    eq('self-transfer removed after move', (await listTxns(db, {})).filter((x) => x.type === 'transfer').length, 0);
+    eq('moved txns now on HDFC', (await listTxns(db, {})).every((x) => x.account_id === b), true);
+    eq('HDFC balance after merge (500-200+300)', await bal(b), 600);
+
+    const c = await saveAccount(db, { name: 'Card', type: 'card' });
+    await saveTxn(db, { type: 'expense', amount: 50, account_id: c, date: Date.now() });
+    await deleteAccountWith(db, c, { kind: 'detach' });
+    eq('detach keeps txn without account', (await listTxns(db, {})).filter((x) => x.amount === 50).map((x) => x.account_id), [null]);
+
+    const w = await saveAccount(db, { name: 'Wallet', type: 'wallet' });
+    await saveTxn(db, { type: 'expense', amount: 77, account_id: w, date: Date.now() });
+    await deleteAccountWith(db, w, { kind: 'deleteTxns' });
+    eq('deleteTxns removes its txns', (await listTxns(db, {})).some((x) => x.amount === 77), false);
+
+    await saveOrder(db, 'accounts', [b, cash]);
+    eq('reorder accounts', (await listAccounts(db)).map((x) => x.name), ['HDFC', 'Cash']);
+  }
+
+  section('categories: delete / move / archive');
+  {
+    const db = await freshDb();
+    const cats = await listCategories(db, 'expense');
+    const food = cats.find((c) => c.name.startsWith('Food'))!;
+    const others = cats.find((c) => c.name === 'Others')!;
+    const pet = await saveCategory(db, { name: 'Pets', type: 'expense', icon: 'paw', color: '#CA8A04' });
+    await saveTxn(db, { type: 'expense', amount: 120, category_id: pet, date: Date.now() });
+    await saveTxn(db, { type: 'expense', amount: 80, category_id: pet, date: Date.now() });
+    await upsertRule(db, 'PETSHOP', pet);
+    await upsertRule(db, 'SWIGGY', food.id);
+    await saveBudget(db, pet, 1000);
+    eq('usage total', (await usageCounts(db)).categories.get(pet), { n: 2, total: 200 });
+
+    await deleteCategoryWith(db, pet, { kind: 'move', to: others.id });
+    eq('category gone', (await listCategories(db, 'expense', true)).some((c) => c.id === pet), false);
+    eq('txns moved to Others', (await listTxns(db, {})).every((x) => x.category_id === others.id), true);
+    eq('rule moved', (await db.getFirstAsync<{ category_id: string }>("SELECT category_id FROM merchant_rules WHERE pattern = ?", [normMerchant('PETSHOP')]))?.category_id, others.id);
+    eq('budget removed', (await db.getFirstAsync<{ n: number }>('SELECT COUNT(*) n FROM budgets'))?.n, 0);
+
+    const toy = await saveCategory(db, { name: 'Toys', type: 'expense' });
+    await saveTxn(db, { type: 'expense', amount: 9, category_id: toy, date: Date.now() });
+    await deleteCategoryWith(db, toy, { kind: 'detach' });
+    eq('detach → uncategorised', (await listTxns(db, {})).find((x) => x.amount === 9)?.category_id, null);
+
+    const gym = await saveCategory(db, { name: 'Gym', type: 'expense' });
+    await saveTxn(db, { type: 'expense', amount: 11, category_id: gym, date: Date.now() });
+    await deleteCategoryWith(db, gym, { kind: 'deleteTxns' });
+    eq('deleteTxns removes them', (await listTxns(db, {})).some((x) => x.amount === 11), false);
+  }
+
+  section('goals');
+  {
+    const db = await freshDb();
+    const g = await saveGoal(db, { name: 'Phone', target: 30000, saved: 1000 });
+    await addToGoal(db, g, 4000);
+    eq('add money', (await listGoals(db))[0].saved, 5000);
+    await addToGoal(db, g, -999999);
+    eq('take out never below 0', (await listGoals(db))[0].saved, 0);
+    await saveGoal(db, { ...(await listGoals(db))[0], archived: 1 });
+    eq('archived hidden by default', (await listGoals(db)).length, 0);
+    eq('archived listed with flag', (await listGoals(db, true)).length, 1);
+    await deleteGoal(db, g);
+    eq('delete goal', (await listGoals(db, true)).length, 0);
+  }
+
+  section('sheet rows: dedupe + tombstones');
+  {
+    const db = await freshDb();
+    const rows = parseCsv('Date,Type,Amount,Category,Account,Merchant,Note\n2026-12-20,expense,250,Food & Dining,Cash,Swiggy,\n2026-12-21,income,5000,Salary,Cash,,Dec\n2026-12-22,expense,abc,Food & Dining,Cash,Bad,');
+    const r1 = await importTransactionRows(db, rows, { idPrefix: 'sheet-', source: 'sheet' });
+    eq('first import', [r1.added, r1.existing, r1.skipped], [2, 0, 1]);
+    const r2 = await importTransactionRows(db, rows, { idPrefix: 'sheet-', source: 'sheet' });
+    eq('second import adds nothing', [r2.added, r2.existing], [0, 2]);
+    const swiggy = (await listTxns(db, {})).find((x) => x.merchant === 'Swiggy')!;
+    eq('source is sheet', swiggy.source, 'sheet');
+    await deleteTxn(db, swiggy.id);
+    const r3 = await importTransactionRows(db, rows, { idPrefix: 'sheet-', source: 'sheet' });
+    eq('deleted row is not re-added', [r3.added, r3.existing], [0, 2]);
+    eq('category matched existing', (await listTxns(db, {})).find((x) => x.amount === 5000)?.category_name, 'Salary');
+  }
+
+  section('google sheets link + sync (mocked network)');
+  {
+    eq('script link', sheetLinkKind('https://script.google.com/macros/s/AKfy_123-x/exec'), 'script');
+    eq('sheet link', sheetLinkKind('https://docs.google.com/spreadsheets/d/1AbC-d_E/edit#gid=42'), 'sheet');
+    eq('other link', sheetLinkKind('https://example.com'), 'invalid');
+    eq('empty', sheetLinkKind('  '), 'empty');
+    eq('csv url keeps gid', sheetCsvUrl('https://docs.google.com/spreadsheets/d/1AbC-d_E/edit#gid=42'), 'https://docs.google.com/spreadsheets/d/1AbC-d_E/export?format=csv&gid=42');
+
+    const db = await freshDb();
+    await saveTxn(db, { type: 'expense', amount: 99, date: Date.now(), merchant: 'Tea' });
+    const sent: unknown[] = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string, init?: { method?: string; body?: string }) => {
+      if (init?.method === 'POST') {
+        sent.push(JSON.parse(init.body!));
+        return new Response(JSON.stringify({ ok: true }));
+      }
+      if (String(url).includes('script.google.com'))
+        return new Response(JSON.stringify({ ok: true, rows: [['Date', 'Type', 'Amount', 'Merchant'], ['2026-12-23T10:30:00.000Z', 'expense', '40', 'Auto']] }));
+      return new Response('Date,Amount,Merchant\n23/12/2026,15,Juice\n');
+    }) as typeof fetch;
+    try {
+      await useSettings.getState().set(db, 'sheetUrl', 'https://script.google.com/macros/s/AKfy/exec');
+      await useSettings.getState().set(db, 'sheetSecret', 's3');
+      const r = await syncSheet(db);
+      eq('script: sent + pulled', [r.sent, r.added], [true, 1]);
+      const body = sent[0] as { secret: string; sheets: Record<string, unknown[][]> };
+      eq('secret sent', body.secret, 's3');
+      eq('tabs sent', Object.keys(body.sheets), ['Transactions', 'Monthly', 'Accounts', 'Categories', 'Updated']);
+      eq('transactions tab has header + row', body.sheets.Transactions.length, 2);
+      eq('ISO date from sheet parsed', (await listTxns(db, {})).some((x) => x.merchant === 'Auto'), true);
+      eq('script: second sync adds nothing', (await syncSheet(db)).added, 0);
+
+      await useSettings.getState().set(db, 'sheetUrl', 'https://docs.google.com/spreadsheets/d/XYZ/edit#gid=0');
+      const r2 = await syncSheet(db);
+      eq('sheet link: read only, pulled', [r2.sent, r2.added], [false, 1]);
+
+      await useSettings.getState().set(db, 'sheetIntervalMin', 30);
+      await useSettings.getState().set(db, 'sheetLastSync', Date.now() - 31 * 60_000);
+      eq('auto refresh due after interval', sheetSyncDue(), true);
+      await useSettings.getState().set(db, 'sheetLastSync', Date.now());
+      eq('not due right after a sync', sheetSyncDue(), false);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  }
+
+  section('backup keeps login / device settings');
+  {
+    const db = await freshDb();
+    await useSettings.getState().set(db, 'authUser', { id: '1', name: 'Me', givenName: 'Me', email: 'me@x', photo: null });
+    await useSettings.getState().set(db, 'currency', '$');
+    await saveGoal(db, { name: 'Trip', target: 100 });
+    const backup = await exportAll(db);
+    ok('backup has no authUser', !JSON.stringify(backup).includes('me@x'));
+    ok('backup has goals', (backup.data.goals as unknown[]).length === 1);
+    await useSettings.getState().set(db, 'currency', '€');
+    await importAll(db, backup as never);
+    await useSettings.getState().load(db);
+    eq('restore brings currency back', useSettings.getState().currency, '$');
+    eq('restore keeps login', useSettings.getState().authUser?.email, 'me@x');
+  }
+
+  section('theme: every combination gives valid colours');
+  {
+    const hex = /^#[0-9a-f]{6}$/i;
+    const color = /^(#[0-9a-f]{6}([0-9a-f]{2})?|rgba?\([^)]+\))$/i;
+    const accents: AccentKey[] = [...(Object.keys(ACCENTS) as AccentKey[]), 'custom'];
+    const bodies: BodyStyle[] = ['soft', 'glow', 'plain', 'tint', 'custom'];
+    const headers: BarStyle[] = ['glass', 'gradient', 'solid', 'custom'];
+    const footers: FooterStyle[] = ['glass', 'accent', 'dark', 'custom'];
+    let bad = 0;
+    let combos = 0;
+    for (const dark of [false, true])
+      for (const accent of accents)
+        for (const bodyStyle of bodies)
+          for (const headerStyle of headers)
+            for (const footerStyle of footers) {
+              combos++;
+              const t = buildTheme(dark, accent, { bodyStyle, headerStyle, footerStyle, accentColor: '#FFEE00', bodyColor: '#123456', headerColor: '#0EA5E9', footerColor: '#FFFFFF' });
+              const all = [t.bg, t.primary, t.primarySoft, t.card, t.text, ...t.gradient, ...t.heroColors, ...t.glow, t.navBar.fg, t.tabBar.fg, t.tabBar.pill, ...(t.navBar.colors ?? []), ...(t.tabBar.colors ?? [])];
+              if (!all.every((c) => color.test(c)) || !hex.test(t.bg) || !hex.test(t.primary)) bad++;
+            }
+    eq(`all ${combos} theme combinations valid`, bad, 0);
+    const light = buildTheme(false, 'custom', { accentColor: '#FFEE00' });
+    ok('very light custom accent is darkened for light mode', luminance(light.primary) < luminance('#FFEE00'));
+    const dk = buildTheme(true, 'custom', { accentColor: '#050505' });
+    ok('very dark custom accent is lifted for dark mode', luminance(dk.primary) > luminance('#050505'));
+    eq('white footer gets dark icons', buildTheme(false, 'teal', { footerStyle: 'custom', footerColor: '#FFFFFF' }).tabBar.fg, '#0B1020');
+    eq('body tint stays light in light mode', luminance(buildTheme(false, 'teal', { bodyStyle: 'custom', bodyColor: '#000080' }).bg) >= 0.4, true);
+    eq('body tint stays dark in dark mode', luminance(buildTheme(true, 'teal', { bodyStyle: 'custom', bodyColor: '#FFFF00', bodyStrength: 'strong' }).bg) <= 0.06, true);
+    {
+      let worst = 0;
+      let checked = 0;
+      for (const dark of [false, true])
+        for (const bodyStrength of ['light', 'medium', 'strong'] as const)
+          for (const bodyColor of ['#000080', '#FFFF00', '#E11D48', '#000000', '#FFFFFF', '#14B8A6']) {
+            const bg = buildTheme(dark, 'teal', { bodyStyle: 'custom', bodyColor, bodyStrength }).bg;
+            const text = buildTheme(dark, 'teal').text;
+            const [a, b] = [luminance(bg), luminance(text)].sort((x, y) => y - x);
+            worst = Math.max(worst, 1 / ((a + 0.05) / (b + 0.05)));
+            checked++;
+          }
+      ok(`text stays readable on all ${checked} body colour / strength combos (contrast ≥ 7)`, 1 / worst >= 7);
+      const st = (k: 'light' | 'medium' | 'strong') => luminance(buildTheme(false, 'teal', { bodyStyle: 'custom', bodyColor: '#E11D48', bodyStrength: k }).bg);
+      ok('stronger = more colour (light > medium > strong lightness)', st('light') > st('medium') && st('medium') > st('strong'));
+    }
+    eq('glow levels', [buildTheme(false, 'teal', { bodyStyle: 'plain' }).glowLevel, buildTheme(false, 'teal', { bodyStyle: 'soft' }).glowLevel, buildTheme(false, 'teal', { bodyStyle: 'glow' }).glowLevel], [0, 1, 3]);
+    eq('mix halfway', mix('#000000', '#FFFFFF', 0.5), '#808080');
+  }
+
+  section('SMS import notifications');
+  {
+    const emptyResult = emptyRes;
+    useSettings.setState({ smsNotify: true, currency: 'INR' });
+    const one = { ...emptyResult(), added: 1, addedTxns: [{ amount: 390, type: 'expense', merchant: 'Swiggy' }] };
+    ok('notifies one import', await notifySmsImport(one));
+    const first = sent.at(-1).content;
+    ok('title has amount and merchant', /Spent .*390.* · Swiggy/.test(first.title));
+    eq('tap opens the SMS screen', first.data.url, '/sms');
+    const many = { ...emptyResult(), added: 5, pending: 2, addedTxns: [1, 2, 3, 4, 5].map((n) => ({ amount: n * 100, type: n === 2 ? 'income' : 'expense' })) };
+    await notifySmsImport(many);
+    const m = sent.at(-1).content;
+    eq('summary title', m.title, '5 transactions added from SMS');
+    ok('summary lists 3 + more + review', m.body.split('\n').length === 5 && m.body.includes('+2 more') && m.body.includes('Credited') && m.body.includes('2 more waiting for review'));
+    await notifySmsImport({ ...emptyResult(), pending: 1 });
+    eq('review only', sent.at(-1).content.title, 'Bank SMS waiting for review');
+    const before = sent.length;
+    eq('nothing new → no notification', await notifySmsImport(emptyResult()), false);
+    useSettings.setState({ smsNotify: false });
+    eq('setting off → no notification', await notifySmsImport(one), false);
+    useSettings.setState({ smsNotify: true });
+    setPermission({ granted: false, canAskAgain: false });
+    eq('no permission → falls back (false)', await notifySmsImport(one), false);
+    setPermission({ granted: true, canAskAgain: true });
+    eq('nothing sent in those cases', sent.length, before);
+  }
+
+  section('SMS vs manual entry: no duplicates');
+  {
+    const db = await freshDb();
+    useSettings.setState({ smsEnabled: true, smsAutoImport: true, smsSenderMode: 'all', smsSenders: [], smsBlocked: [], smsAutoCreateAccounts: true, smsNotify: true, currency: 'INR' });
+    const D = new Date('2026-12-21T10:00:00+05:30').getTime();
+    const H = 60 * 60 * 1000;
+    const tea = { id: 's1', address: 'JX-IOBCHN-S', body: 'Your a/c XXXXX27 debited for payee We chai for Rs. 20.00 on 2026-12-21, ref 535612345678. If not done, SMS BLOCKUPI to 9444394443.-IOB', date: D };
+    const count = async () => (await db.getFirstAsync<{ n: number }>('SELECT COUNT(*) n FROM transactions'))!.n;
+
+    const manual = await saveTxn(db, { type: 'expense', amount: 20, date: D - 2 * H, payment_mode: 'upi', note: 'tea' });
+    let r = await processSmsBatch(db, [tea]);
+    eq('SMS after manual entry → matched, not added', [r.matched, r.added, await count()], [1, 0, 1]);
+    const linked = await getTxn(db, manual);
+    ok('manual entry now linked to the SMS', !!linked?.sms_hash);
+    ok('empty fields filled from SMS (account, merchant)', !!linked?.account_id && /chai/i.test(linked?.merchant ?? ''));
+    eq('manual note kept', linked?.note, 'tea');
+    eq('SMS row points to the manual entry', (await db.getFirstAsync<{ txn_id: string }>("SELECT txn_id FROM sms_messages WHERE status = 'imported'"))?.txn_id, manual);
+
+    r = await processSmsBatch(db, [tea]);
+    eq('same SMS again → duplicate, nothing added', [r.duplicates, await count()], [1, 1]);
+
+    r = await processSmsBatch(db, [{ ...tea, id: 's2', body: tea.body.replace('535612345678', '535699999999'), date: D + 3 * H }]);
+    eq('second tea of same amount (no free manual entry) → added', [r.added, r.matched, await count()], [1, 0, 2]);
+
+    await saveTxn(db, { type: 'expense', amount: 250, date: D, payment_mode: 'cash' });
+    const zomato = { id: 's3', address: 'AD-HDFCBK-S', body: 'Sent Rs.250.00 From HDFC Bank A/C *4321 To ZOMATO On 21/12/26 Ref 435678901234 Not You? Call 18002586161/SMS BLOCK UPI to 7308080808', date: D };
+    r = await processSmsBatch(db, [zomato]);
+    eq('cash entry is never matched to a bank SMS', [r.added, r.matched], [1, 0]);
+
+    await saveTxn(db, { type: 'expense', amount: 120, date: D - 5 * 24 * H, payment_mode: 'upi' });
+    r = await processSmsBatch(db, [{ id: 's4', address: 'VM-SBIUPI-S', body: 'Dear UPI user A/C X9876 debited by 120.0 on date 22Dec26 trf to RAJU TEA STALL Refno 435512345678. If not u? call 1800111109. -SBI', date: D }]);
+    eq('entry 5 days away is not matched', [r.added, r.matched], [1, 0]);
+
+    const a1 = await saveTxn(db, { type: 'expense', amount: 1499, date: D - H, merchant: 'Amazon', payment_mode: 'card' });
+    await saveTxn(db, { type: 'expense', amount: 1499, date: D + H, merchant: 'Shoes', payment_mode: 'card' });
+    const amazon = { id: 's5', address: 'AX-ICICIT-S', body: 'INR 1,499.00 spent using ICICI Bank Card XX5566 on 20-Dec-26 on AMAZON PAY. Avl Limit: INR 48,501.00. If not you, call 1800 2662.', date: D };
+    const before = await count();
+    r = await processSmsBatch(db, [amazon]);
+    eq('two possible entries → Review, not added', [r.pending, r.added, r.matched, await count()], [1, 0, 0, before]);
+    let pend = await listSms(db, ['pending']);
+    eq('pending SMS lists both choices', (JSON.parse(pend[0].parsed!) as SmsDraft).dupOf?.length, 2);
+    const all = await acceptAllPending(db, pend);
+    eq('"Add all" leaves possible duplicates for the user', [all.added, all.skipped, await count()], [0, 1, before]);
+    await linkPendingSms(db, pend[0], a1);
+    eq('user picks one → linked, nothing added', [await count(), (await getTxn(db, a1))?.sms_hash, (await listSms(db, ['pending'])).length], [before, pend[0].id, 0]);
+    await assertRejects('cannot link an entry twice', () => linkPendingSms(db, { ...pend[0], id: 'other' }, a1));
+
+    useSettings.setState({ smsAutoImport: false });
+    const credit = { id: 's6', address: 'JK-IOBCHN-S', body: 'Rs.390.00 Credited to SB-xxx0327 AcBal:1111.00 CLRBal: 1122.80 [NEFT-UTIB-AXISCN1575357793-SWIGGY LIM-/CUST/ SWI ] ERAL on 22-12-2026 21:31:56.IOB.', date: D };
+    r = await processSmsBatch(db, [credit]);
+    eq('review mode: SMS waits', r.pending, 1);
+    const inc = await saveTxn(db, { type: 'income', amount: 390, date: D + H, note: 'refund' });
+    pend = await listSms(db, ['pending']);
+    const acc = await acceptPendingSms(db, pend[0]);
+    eq('accepting after a manual entry links instead of adding', [acc.linked, acc.id], [true, inc]);
+    useSettings.setState({ smsAutoImport: true });
+
+    const twins = await findSmsTwins(db, { type: 'expense', amount: 20, date: D });
+    eq('new manual ₹20 → warns about the 2 SMS entries', twins.length, 2);
+    eq('no warning for another amount', (await findSmsTwins(db, { type: 'expense', amount: 21, date: D })).length, 0);
+
+    await notifySmsImport({ ...emptyRes(), matched: 1, matchedTxns: [{ amount: 20, type: 'expense', merchant: 'We chai' }] });
+    ok('notification says it matched', /^Matched your entry: Spent .*20.* · We chai/.test(sent.at(-1).content.title));
+  }
+
+  section('money maths: totals, balances, reports');
+  {
+    const db = await freshDb();
+    const cats = await listCategories(db);
+    const cat = (n: string) => cats.find((c) => c.name === n)!.id;
+    const cash = (await listAccounts(db))[0].id;
+    const bank = await saveAccount(db, { name: 'IOB Savings', type: 'bank', opening_balance: 10000 });
+    const card = await saveAccount(db, { name: 'HDFC Card', type: 'card', opening_balance: 0 });
+    const at = (s: string) => dayjs(s).valueOf();
+    const nov = { from: at('2026-11-01 00:00'), to: at('2026-12-01 00:00') };
+    // November
+    await saveTxn(db, { type: 'income', amount: 50000, category_id: cat('Monthly Salary'), account_id: bank, date: at('2026-11-01 09:00') });
+    await saveTxn(db, { type: 'expense', amount: 1234.5, category_id: cat('Petrol'), account_id: bank, date: at('2026-11-05 10:00') });
+    await saveTxn(db, { type: 'expense', amount: 500, category_id: cat('Fuel'), account_id: cash, date: at('2026-11-06 10:00') });
+    await saveTxn(db, { type: 'expense', amount: 0.1, category_id: cat('Tea & Snacks'), account_id: cash, date: at('2026-11-07 10:00') });
+    await saveTxn(db, { type: 'expense', amount: 0.2, category_id: cat('Tea & Coffee'), account_id: cash, date: at('2026-11-07 11:00') });
+    await saveTxn(db, { type: 'transfer', amount: 2000, account_id: bank, to_account_id: cash, date: at('2026-11-08 10:00') });
+    await saveTxn(db, { type: 'expense', amount: 99.99, category_id: cat('Shopping'), account_id: card, date: at('2026-11-09 10:00') });
+    await saveTxn(db, { type: 'expense', amount: 10, category_id: cat('Snacks'), account_id: cash, date: at('2026-11-01 00:00') }); // first ms of Nov: in
+    // outside November
+    await saveTxn(db, { type: 'expense', amount: 300, category_id: cat('Groceries'), account_id: bank, date: at('2026-10-31 23:59') });
+    await saveTxn(db, { type: 'expense', amount: 700, category_id: cat('Groceries'), account_id: bank, date: at('2026-12-01 00:00') }); // first ms of Dec: out
+
+    const s = await summary(db, nov.from, nov.to);
+    eq('Nov income', s.income, 50000);
+    eq('Nov expense = 1234.5 + 500 + 0.1 + 0.2 + 99.99 + 10 (transfer not counted)', roundMoney(s.expense), 1844.79);
+    eq('Nov saved (income − expense)', roundMoney(s.income - s.expense), 48155.21);
+    eq('Nov count (incl. transfer)', s.count, 8);
+    eq('month edges: 1 Nov 00:00 in, 1 Dec 00:00 out', (await listTxns(db, { ...nov, type: 'expense' })).length, 6);
+
+    const accs = await listAccounts(db);
+    const bal = (id: string) => roundMoney(accs.find((a) => a.id === id)!.balance);
+    eq('bank = 10000 + 50000 − 1234.5 − 2000 − 300 − 700', bal(bank), 55765.5);
+    eq('cash = −500 − 0.1 − 0.2 + 2000 − 10', bal(cash), 1489.7);
+    eq('card = −99.99', bal(card), -99.99);
+    eq('total balance = opening + all income − all expense (transfer changes nothing)', roundMoney(accs.reduce((n, a) => n + a.balance, 0)), roundMoney(10000 + 50000 - 1844.79 - 300 - 700));
+
+    const ct = await categoryTotals(db, nov.from, nov.to);
+    const byName = Object.fromEntries(ct.map((c) => [c.name, roundMoney(c.total)]));
+    eq('report: Fuel includes Petrol (sub-category)', byName.Fuel, 1734.5);
+    eq('report: Tea & Snacks includes Tea & Coffee + Snacks', byName['Tea & Snacks'], 10.3);
+    ok('report: no separate Petrol / Snacks slices', !('Petrol' in byName) && !('Snacks' in byName));
+    eq('report slices add up to the expense total', roundMoney(ct.reduce((n, c) => n + c.total, 0)), 1844.79);
+    eq('income report rolls up too', (await categoryTotals(db, nov.from, nov.to, 'income')).map((c) => [c.name, c.total]), [['Salary', 50000]]);
+    eq('Activity filter "Fuel" shows Fuel + Petrol', (await listTxns(db, { ...nov, categoryId: cat('Fuel') })).length, 2);
+    eq('Activity filter "Petrol" shows only Petrol', (await listTxns(db, { ...nov, categoryId: cat('Petrol') })).length, 1);
+    await saveBudget(db, cat('Fuel'), 2000);
+    eq('Fuel budget spent = report Fuel', (await listBudgets(db, nov.from, nov.to)).find((b) => b.category_id === cat('Fuel'))?.spent, 1734.5);
+    eq('daily totals add up', roundMoney((await dailyTotals(db, nov.from, nov.to)).reduce((n, d) => n + d.expense, 0)), 1844.79);
+    eq('monthly totals Oct / Nov / Dec', (await monthlyTotals(db, at('2026-10-01'), at('2027-01-01'))).map((m) => [m.month, roundMoney(m.expense)]), [['2026-10', 300], ['2026-11', 1844.79], ['2026-12', 700]]);
+    const rows = await listTxns(db, nov);
+    eq('Activity "Net" (row sum) = summary net', roundMoney(rows.reduce((n, r) => n + (r.type === 'income' ? r.amount : r.type === 'expense' ? -r.amount : 0), 0)), 48155.21);
+
+    const odd = await saveTxn(db, { type: 'expense', amount: 120.456, date: at('2026-11-20 10:00') });
+    eq('amounts are kept to paise', (await getTxn(db, odd))?.amount, 120.46);
+    eq('negative amount from a form is stored positive', (await getTxn(db, await saveTxn(db, { type: 'expense', amount: -50, date: at('2026-11-20 11:00') })))?.amount, 50);
+    eq('display: float sums', [formatMoney(0.1 + 0.2), formatMoney(100.00000000000001), formatMoney(-0.0000001), formatMoney(1234567.5)], ['₹0.30', '₹100', '₹0', '₹12,34,567.50']);
+    eq('display: compact', [compactMoney(99950), compactMoney(150000), compactMoney(-2500)], ['₹100K', '₹1.5L', '-₹2.5K']);
+  }
+
+  section('no duplicate entries: bills, CSV, backup');
+  {
+    const db = await freshDb();
+    const count = async (where = '1=1') => (await db.getFirstAsync<{ n: number }>(`SELECT COUNT(*) n FROM transactions WHERE ${where}`))!.n;
+    const start = dayjs().subtract(2, 'month').subtract(1, 'day').valueOf();
+    const rid = await saveRecurring(db, { title: 'Netflix', amount: 199, type: 'expense', frequency: 'monthly', next_date: start, auto_add: 1, active: 1 });
+    const [a, b] = await Promise.all([processDueRecurring(db), processDueRecurring(db)]);
+    eq('bill run twice at once (app open + pull-to-refresh) → added once', [a, b, await count("source = 'recurring'")], [3, 3, 3]);
+    eq('running again adds nothing', [await processDueRecurring(db), await count("source = 'recurring'")], [0, 3]);
+    await db.runAsync('UPDATE recurring SET next_date = ? WHERE id = ?', [start, rid]); // app closed before the bill moved on
+    eq('a run cut short does not add the bills again', [await processDueRecurring(db), await count("source = 'recurring'")], [0, 3]);
+    const first = await db.getFirstAsync<{ id: string }>("SELECT id FROM transactions WHERE source = 'recurring' ORDER BY date LIMIT 1");
+    await deleteTxn(db, first!.id);
+    await db.runAsync('UPDATE recurring SET next_date = ? WHERE id = ?', [start, rid]);
+    await processDueRecurring(db);
+    eq('a bill entry you deleted does not come back', await count("source = 'recurring'"), 2);
+
+    await saveTxn(db, { type: 'expense', amount: 250, merchant: 'Raju Tea Stall', date: dayjs('2026-11-10 08:15').valueOf() });
+    await saveTxn(db, { type: 'income', amount: 1500.5, merchant: 'Refund', date: dayjs('2026-11-11 18:40').valueOf() });
+    const own = toCsv(await transactionTable(db));
+    const before = await count();
+    const r0 = await importTransactionsCsvText(db, own);
+    eq('re-importing your own CSV export adds nothing', [r0.added, r0.existing, await count()], [0, before, before]);
+    const file = 'Date,Time,Type,Amount,Merchant\n2026-11-12,09:00,expense,40,Tea\n2026-11-12,09:00,expense,40,Tea\n2026-11-13,13:00,expense,180.75,Lunch\n';
+    const r1 = await importTransactionsCsvText(db, file);
+    eq('new CSV: two identical rows are two spends', [r1.added, await count()], [3, before + 3]);
+    const r2 = await importTransactionsCsvText(db, file);
+    eq('same CSV again adds nothing', [r2.added, r2.existing, await count()], [0, 3, before + 3]);
+
+    const backup = await exportAll(db);
+    const n = await count();
+    await importAll(db, backup as never);
+    await importAll(db, backup as never);
+    eq('restoring the same backup twice keeps the same entries', await count(), n);
+  }
+
+  section('font style');
+  {
+    // fonts.ts require()s the .ttf files; in Node just hand back the path.
+    (globalThis as { require?: unknown }).require = (p: string) => p;
+    const { FONT_OPTIONS, applyFont, familyFor, toWeight, useFontStore } = await import('../src/theme/fonts.ts');
+    const { loaded, control } = await import('./shims/expo-font.mjs');
+    eq('weights map to bundled files', ['bold', '300', 500, '650', '900', undefined, 'normal'].map(toWeight), [700, 400, 500, 600, 800, 400, 400]);
+    eq('family names', [familyFor('inter', '800'), familyFor('dmsans', 600), familyFor('system', '700')], ['Inter_800ExtraBold', 'DMSans_600SemiBold', undefined]);
+
+    for (const o of FONT_OPTIONS.filter((x) => x.key !== 'system')) {
+      ok(`${o.label} loads`, await applyFont(o.key));
+      const fams = Object.keys(loaded).filter((k) => k.startsWith(familyFor(o.key, 400)!.split('_')[0] + '_'));
+      const files = fams.map((k) => String(loaded[k as keyof typeof loaded]));
+      ok(`${o.label}: 5 weights, each family name = its .ttf file`, fams.length === 5 && files.every((p, i) => p.endsWith(`/${fams[i]}.ttf`) && existsSync(`node_modules/${p}`)));
+    }
+    eq('app now draws with the last one', useFontStore.getState().active, 'outfit');
+
+    control.delayMs = 30;
+    const slow = applyFont('poppins');
+    control.delayMs = 0;
+    await applyFont('nunito');
+    await slow;
+    eq('fast taps: the last font wins even if an earlier load ends later', useFontStore.getState().active, 'nunito');
+
+    control.fail = true;
+    eq('failed load reports false', await applyFont('inter'), false);
+    control.fail = false;
+    eq('…and keeps the current font', useFontStore.getState().active, 'nunito');
+    await applyFont('system');
+    eq('system font', useFontStore.getState().active, 'system');
+    eq('settings defaults', [useSettings.getState().fontStyle, useSettings.getState().textSize], ['system', 'default']);
+  }
+
+  section('calculator');
+  eq('calc', [evalAmount('100+50*2'), evalAmount('(10+5)/3'), evalAmount('abc')], [200, 5, null]);
+
+  console.log(`\n${passed} passed, ${failed} failed`);
+  process.exitCode = failed ? 1 : 0;
+}
+
+main().catch((e) => {
+  console.error(e);
+  process.exitCode = 1;
+});

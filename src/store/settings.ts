@@ -1,0 +1,173 @@
+import { create } from 'zustand';
+import type { SQLiteDatabase } from 'expo-sqlite';
+import type { AccentKey, BarStyle, BodyStrength, BodyStyle, FooterStyle } from '@/theme';
+import type { GoogleUser } from '@/lib/google';
+import type { FontChoice, TextSize } from '@/theme/fonts';
+
+/** A bank / wallet SMS sender the user picked (Settings → SMS → Sender IDs). */
+export type SmsSenderRule = {
+  id: string;
+  /** What the user typed: "JK-IOBCHN-S", "IOBCHN" or "IOB" (matches any sender containing it). */
+  code: string;
+  /** Name used for the bank / new accounts, e.g. "IOB Savings". */
+  label: string;
+  enabled: boolean;
+  /** Account to use when the SMS has no a/c number we know. */
+  accountId: string | null;
+  /** default = follow the global "Add automatically" switch. */
+  mode: 'default' | 'auto' | 'review';
+};
+
+export type Settings = {
+  loaded: boolean;
+  userName: string;
+  currency: string;
+  themeMode: 'system' | 'light' | 'dark';
+  accent: AccentKey;
+  appLock: boolean;
+  /** Read bank SMS at all. */
+  smsEnabled: boolean;
+  /** true → SMS becomes a transaction straight away; false → goes to review queue. */
+  smsAutoImport: boolean;
+  /** Listen to new SMS while the app is open. */
+  smsLiveListen: boolean;
+  /** Create a bank account automatically for an unknown a/c number. */
+  smsAutoCreateAccounts: boolean;
+  /** Last inbox scan time (ms). */
+  smsLastScan: number;
+  /** First scan goes back this many days. */
+  smsHistoryDays: number;
+  /** all = any bank SMS we recognise; only = just the sender IDs in smsSenders. */
+  smsSenderMode: 'all' | 'only';
+  smsSenders: SmsSenderRule[];
+  /** Sender IDs that are never read. */
+  smsBlocked: string[];
+  /** Notification when a bank SMS is imported (and, in the APK, when one arrives while the app is closed). */
+  smsNotify: boolean;
+  budgetAlerts: boolean;
+  dailyReminder: boolean;
+  reminderHour: number;
+  reminderNotificationId: string;
+  monthStartDay: number;
+  hideAmounts: boolean;
+  /** Top bars + hero cards. */
+  headerStyle: BarStyle;
+  headerColor: string;
+  /** Bottom tab bar. */
+  footerStyle: FooterStyle;
+  footerColor: string;
+  /** Any colour for the 'custom' theme. */
+  accentColor: string;
+  /** Screen background. */
+  bodyStyle: BodyStyle;
+  bodyColor: string;
+  /** How strongly the body colour shows (tint / custom). */
+  bodyStrength: BodyStrength;
+  /** App font (Appearance → Font style). */
+  fontStyle: FontChoice;
+  /** Text size scale. */
+  textSize: TextSize;
+  /** User has swiped an Activity row once (hides the "swipe left" tip). */
+  swipeTipSeen: boolean;
+  /** Signed-in Google account (app login). */
+  authUser: GoogleUser | null;
+  /** User chose to use the app without signing in. */
+  authSkipped: boolean;
+  /** Upload a backup to Google Drive once a day. */
+  driveAutoBackup: boolean;
+  driveLastBackup: number;
+  /** Google Sheets sync (Apps Script /exec link or a shared sheet link). */
+  sheetUrl: string;
+  sheetSecret: string;
+  /** Send app data to the sheet (Apps Script links only). */
+  sheetSend: boolean;
+  /** Add new rows typed in the sheet as transactions. */
+  sheetPull: boolean;
+  /** Auto refresh every N minutes; 0 = only when tapped. */
+  sheetIntervalMin: number;
+  sheetLastSync: number;
+  sheetLastStatus: string;
+  sheetLastOk: boolean;
+};
+
+const DEFAULTS: Omit<Settings, 'loaded'> = {
+  userName: '',
+  currency: '₹',
+  themeMode: 'system',
+  accent: 'teal',
+  appLock: false,
+  smsEnabled: true,
+  smsAutoImport: true,
+  smsLiveListen: true,
+  smsAutoCreateAccounts: true,
+  smsLastScan: 0,
+  smsHistoryDays: 60,
+  smsSenderMode: 'all',
+  smsSenders: [],
+  smsBlocked: [],
+  smsNotify: true,
+  budgetAlerts: true,
+  dailyReminder: false,
+  reminderHour: 21,
+  reminderNotificationId: '',
+  monthStartDay: 1,
+  hideAmounts: false,
+  headerStyle: 'glass',
+  headerColor: '#2563EB',
+  footerStyle: 'glass',
+  footerColor: '#0F172A',
+  accentColor: '#7C3AED',
+  bodyStyle: 'soft',
+  bodyColor: '#2563EB',
+  bodyStrength: 'medium',
+  fontStyle: 'system',
+  textSize: 'default',
+  swipeTipSeen: false,
+  authUser: null,
+  authSkipped: false,
+  driveAutoBackup: true,
+  driveLastBackup: 0,
+  sheetUrl: '',
+  sheetSecret: '',
+  sheetSend: true,
+  sheetPull: true,
+  sheetIntervalMin: 0,
+  sheetLastSync: 0,
+  sheetLastStatus: '',
+  sheetLastOk: true,
+};
+
+type SettingKey = keyof typeof DEFAULTS;
+
+type Store = Settings & {
+  load: (db: SQLiteDatabase) => Promise<void>;
+  set: <K extends SettingKey>(db: SQLiteDatabase, key: K, value: Settings[K]) => Promise<void>;
+};
+
+export const useSettings = create<Store>((set) => ({
+  ...DEFAULTS,
+  loaded: false,
+  async load(db) {
+    const rows = await db.getAllAsync<{ key: string; value: string | null }>('SELECT key, value FROM settings');
+    const next: Partial<Settings> = {};
+    for (const r of rows) {
+      if (!(r.key in DEFAULTS) || r.value == null) continue;
+      try {
+        (next as Record<string, unknown>)[r.key] = JSON.parse(r.value);
+      } catch {
+        // ignore corrupt value → default stays
+      }
+    }
+    set({ ...DEFAULTS, ...next, loaded: true });
+  },
+  async set(db, key, value) {
+    set({ [key]: value } as Partial<Settings>);
+    await db.runAsync('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', [
+      key,
+      JSON.stringify(value),
+    ]);
+  },
+}));
+
+/** Read settings outside React (import pipeline, notifications). */
+export const getSettings = () => useSettings.getState();
