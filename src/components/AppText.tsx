@@ -1,5 +1,13 @@
-import React, { createContext, useContext, type ComponentPropsWithRef } from 'react';
-import { StyleSheet, Text as RNText, TextInput as RNTextInput, type StyleProp, type TextStyle } from 'react-native';
+import React, { createContext, useContext, useReducer, type ComponentPropsWithRef } from 'react';
+import {
+  Platform,
+  StyleSheet,
+  Text as RNText,
+  TextInput as RNTextInput,
+  type KeyboardTypeOptions,
+  type StyleProp,
+  type TextStyle,
+} from 'react-native';
 import { familyFor, TEXT_SCALE, useFontStore, type FontChoice } from '@/theme/fonts';
 import { useSettings } from '@/store/settings';
 
@@ -51,9 +59,45 @@ export function Text({ style, children, ...rest }: TextProps) {
   );
 }
 
-type TextInputProps = ComponentPropsWithRef<typeof RNTextInput>;
+/**
+ * Android emulator: the laptop keyboard counts as a hardware keyboard, and a
+ * number field turns its letter keys into phone-keypad digits (a → 2, w → 1).
+ * There we show the normal keyboard and drop the characters the field can't take.
+ */
+const c = (Platform.constants ?? {}) as { Fingerprint?: string; Model?: string };
+export const HW_KEYBOARD = Platform.OS === 'android' && /generic|emulator|sdk_gphone|google_sdk|goldfish|ranchu|vbox/i.test(`${c.Fingerprint ?? ''} ${c.Model ?? ''}`);
 
-export function TextInput({ style, ...rest }: TextInputProps) {
+/** Characters each number keyboard can't type, removed on the emulator. */
+const STRIP: Partial<Record<KeyboardTypeOptions, RegExp>> = {
+  'number-pad': /[^0-9]/g,
+  numeric: /[^0-9.,-]/g,
+  'decimal-pad': /[^0-9.,]/g,
+  'phone-pad': /[^0-9+*#() -]/g,
+};
+
+type TextInputProps = ComponentPropsWithRef<typeof RNTextInput> & {
+  /** Characters to remove when typed from a hardware keyboard; defaults by keyboardType. */
+  strip?: RegExp;
+};
+
+export function TextInput({ style, strip, keyboardType, onChangeText, ...rest }: TextInputProps) {
   const { font, scale } = useFontLook();
-  return <RNTextInput {...rest} style={restyle(style, font, scale, false)} />;
+  // A rejected key leaves the controlled value unchanged; re-render so the field drops it.
+  const [, redraw] = useReducer((n: number) => n + 1, 0);
+  const drop = HW_KEYBOARD ? (strip ?? (keyboardType ? STRIP[keyboardType] : undefined)) : undefined;
+  const change = drop
+    ? (v: string) => {
+        const clean = v.replace(drop, '');
+        if (clean !== v) redraw();
+        onChangeText?.(clean);
+      }
+    : onChangeText;
+  return (
+    <RNTextInput
+      {...rest}
+      keyboardType={drop ? 'default' : keyboardType}
+      onChangeText={change}
+      style={restyle(style, font, scale, false)}
+    />
+  );
 }

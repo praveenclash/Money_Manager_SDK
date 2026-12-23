@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
 import { Animated, Pressable, StyleSheet, View, type LayoutChangeEvent } from 'react-native';
-import { Text } from './AppText';
 import { router, type Tabs } from 'expo-router';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useTheme } from '@/theme';
@@ -11,11 +10,12 @@ type TabBarProps = Parameters<NonNullable<React.ComponentProps<typeof Tabs>['tab
 /** Size of the round "+" button. */
 const FAB = 58;
 
-const ICONS: Record<string, [active: string, inactive: string]> = {
-  index: ['home', 'home-outline'],
-  transactions: ['receipt-text', 'receipt-text-outline'],
-  reports: ['chart-box', 'chart-box-outline'],
-  more: ['view-grid', 'view-grid-outline'],
+/** Icon-only tabs: solid glyphs that read on their own (label stays for screen readers). */
+const ICONS: Record<string, string> = {
+  index: 'home-variant',
+  transactions: 'receipt-text',
+  reports: 'chart-box',
+  more: 'view-grid',
 };
 
 /**
@@ -43,7 +43,7 @@ export function GlassTabBar({ state, descriptors, navigateToTab, insets }: TabBa
             const focused = i === state.index;
             const opts = descriptors[route.key]?.options ?? {};
             const label = typeof opts.title === 'string' ? opts.title : route.name;
-            const [on, off] = ICONS[route.name] ?? ['circle', 'circle-outline'];
+            const icon = ICONS[route.name] ?? 'circle';
             const color = focused ? bar.fg : bar.fgMuted;
             return (
               <Pressable
@@ -55,10 +55,9 @@ export function GlassTabBar({ state, descriptors, navigateToTab, insets }: TabBa
                   tapFeedback();
                   if (!focused) navigateToTab(route.key);
                 }}
-                style={({ pressed }) => ({ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 2, transform: [{ scale: pressed ? 0.9 : 1 }] })}
+                style={({ pressed }) => ({ flex: 1, alignItems: 'center', justifyContent: 'center', transform: [{ scale: pressed ? 0.88 : focused ? 1.08 : 1 }] })}
               >
-                <Icon name={focused ? on : off} size={24} color={color} />
-                <Text style={{ fontSize: 11, fontWeight: focused ? '700' : '600', color }}>{label}</Text>
+                <Icon name={icon} size={28} color={color} />
               </Pressable>
             );
           })}

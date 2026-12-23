@@ -248,6 +248,7 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
             placeholder="0"
             placeholderTextColor={t.textFaint}
             keyboardType={isExpr ? 'default' : 'decimal-pad'}
+            strip={/[^0-9.,+\-*/x×÷ ()]/gi}
             autoFocus={!id}
             style={{ fontSize: 40, fontWeight: '800', color: typeColor, minWidth: 80, textAlign: 'center', paddingVertical: 4 }}
           />
