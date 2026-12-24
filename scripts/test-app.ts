@@ -12,7 +12,19 @@ import {
   deleteTxn,
   exportAll,
   importAll,
+  insertSms,
+  smsExists,
   listAccounts,
+  addNotification,
+  listNotifications,
+  unreadNotificationCount,
+  markNotificationRead,
+  markAllNotificationsRead,
+  deleteNotification,
+  clearNotifications,
+  deleteNotifications,
+  setBalanceFromSms,
+  updateAccountSmsBalance,
   listPayees,
   listCategories,
   listGoals,
@@ -48,6 +60,8 @@ import {
 } from '../src/db/repo.ts';
 import { pressKey } from '../src/lib/calcKeys.ts';
 import { isExactPayee, rankPayees } from '../src/lib/payees.ts';
+import { isOwnBackup, smsScanAfterRestore } from '../src/lib/driveSync.ts';
+import { backupDue, describePlan, lastSlot, nextSlot, type BackupPlan } from '../src/lib/backupSchedule.ts';
 import { importTransactionRows, importTransactionsCsvText, parseCsv, toCsv, transactionTable } from '../src/lib/csv.ts';
 import { processDueRecurring } from '../src/lib/recurring.ts';
 import { compactMoney, formatMoney, roundMoney } from '../src/lib/format.ts';
@@ -57,7 +71,7 @@ import { isSaverOn, saverActive, setPhoneSaver } from '../src/store/battery.ts';
 import { ACCENTS, buildTheme, luminance, mix, type AccentKey, type BarStyle, type BodyStyle, type FooterStyle } from '../src/theme/index.ts';
 import { evalAmount } from '../src/lib/calc.ts';
 import { guessCategory } from '../src/lib/categorize.ts';
-import { notifySmsImport } from '../src/lib/notify.ts';
+import { captureNotification, checkBudgetAlerts, notifySmsImport, syncNotificationList } from '../src/lib/notify.ts';
 import { acceptAllPending, acceptPendingSms, linkPendingSms, processSmsBatch, type ImportResult, type SmsDraft } from '../src/lib/smsImport.ts';
 // @ts-expect-error plain JS shim
 import { sent, setPermission } from './shims/expo-notifications.mjs';
@@ -96,7 +110,11 @@ async function main() {
   {
     const db = await freshDb();
     const subTotal = Object.values(DEFAULT_SUBCATEGORIES).reduce((n, l) => n + l.length, 0);
-    eq('fresh db is v5', (await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 5);
+    eq('fresh db is v8', (await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 8);
+    ok('notifications.deleted_at exists', (await db.getAllAsync<{ name: string }>('PRAGMA table_info(notifications)')).some((c) => c.name === 'deleted_at'));
+    ok('notifications table exists', !!(await db.getFirstAsync("SELECT 1 FROM sqlite_master WHERE name='notifications'")));
+    eq('accounts get SMS-balance columns', (await db.getAllAsync<{ name: string }>('PRAGMA table_info(accounts)')).filter((c) => ['sms_balance_hash', 'balance_from_sms'].includes(c.name)).length, 2);
+    ok('sms_hash index exists', !!(await db.getFirstAsync("SELECT 1 FROM sqlite_master WHERE name='idx_txn_sms_hash'")));
     ok('lendings table exists', !!(await db.getFirstAsync(`SELECT 1 FROM sqlite_master WHERE name='lendings'`)));
     eq(`default categories seeded (27 + ${subTotal} sub-categories)`, (await listCategories(db)).length, 27 + subTotal);
     eq('cash account seeded', (await listAccounts(db)).map((a) => a.name), ['Cash']);
@@ -107,7 +125,7 @@ async function main() {
     await seedDefaults(old);
     await old.execAsync('PRAGMA user_version = 1');
     await migrateDb(old);
-    eq('v1 → v5 upgrade', (await old.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 5);
+    eq('v1 → v8 upgrade', (await old.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 8);
     ok('upgrade adds transactions.lending_id', (await old.getAllAsync<{ name: string }>('PRAGMA table_info(transactions)')).some((c) => c.name === 'lending_id'));
     eq('upgrade adds EMI types under EMI & Loans', (await old.getFirstAsync<{ n: number }>("SELECT COUNT(*) n FROM categories c JOIN categories p ON p.id = c.parent_id WHERE p.name = 'EMI & Loans'"))?.n, 9);
     eq('accounts.sort added on upgrade', (await listAccounts(old))[0].sort, 0);
@@ -395,18 +413,20 @@ async function main() {
   {
     const emptyResult = emptyRes;
     useSettings.setState({ smsNotify: true, currency: 'INR' });
-    const one = { ...emptyResult(), added: 1, addedTxns: [{ amount: 390, type: 'expense', merchant: 'Swiggy' }] };
+    const one = { ...emptyResult(), added: 1, addedTxns: [{ id: 't1', amount: 390, type: 'expense', merchant: 'Swiggy' }] };
     ok('notifies one import', await notifySmsImport(one));
     const first = sent.at(-1).content;
     ok('title has amount and merchant', /Spent .*390.* · Swiggy/.test(first.title));
-    eq('tap opens the SMS screen', first.data.url, '/sms');
+    eq('tap opens that entry', first.data.url, '/transaction/t1');
     const many = { ...emptyResult(), added: 5, pending: 2, addedTxns: [1, 2, 3, 4, 5].map((n) => ({ amount: n * 100, type: n === 2 ? 'income' : 'expense' })) };
     await notifySmsImport(many);
     const m = sent.at(-1).content;
     eq('summary title', m.title, '5 transactions added from SMS');
+    eq('…tap opens Activity', m.data.url, '/transactions');
     ok('summary lists 3 + more + review', m.body.split('\n').length === 5 && m.body.includes('+2 more') && m.body.includes('Credited') && m.body.includes('2 more waiting for review'));
     await notifySmsImport({ ...emptyResult(), pending: 1 });
     eq('review only', sent.at(-1).content.title, 'Bank SMS waiting for review');
+    eq('…tap opens the SMS review screen', sent.at(-1).content.data.url, '/sms');
     const before = sent.length;
     eq('nothing new → no notification', await notifySmsImport(emptyResult()), false);
     useSettings.setState({ smsNotify: false });
@@ -749,6 +769,209 @@ async function main() {
     eq('"tea" → Raju Tea Stall', names('TEA'), ['Raju Tea Stall']);
     eq('"zomato" → nothing', names('zomato'), []);
     eq('exact name typed → no need to suggest', [isExactPayee(exp, 'Swiggy'), isExactPayee(exp, 'Swig')], [true, false]);
+  }
+
+  section('new phone: Drive backup is not overwritten, restore has no SMS twins');
+  {
+    // who wrote the Drive file?
+    const f = { modifiedTime: '2026-12-20T10:00:00.000Z' };
+    const t = Date.parse(f.modifiedTime);
+    eq('nothing in Drive → this phone may create it', isOwnBackup(null, '', 0), true);
+    eq('new phone / reinstall (never backed up) → not ours', isOwnBackup(f, '', 0), false);
+    eq('same file this phone wrote → ours', isOwnBackup(f, f.modifiedTime, t), true);
+    eq('another phone wrote it later → not ours', isOwnBackup({ modifiedTime: '2026-12-22T08:00:00.000Z' }, f.modifiedTime, t), false);
+    eq('older app version (no seen value), uploaded at that time → ours', isOwnBackup(f, '', t + 2000), true);
+    eq('older app version, file changed days later → not ours', isOwnBackup(f, '', t - 3 * 864e5), false);
+    eq('SMS scan restarts at the backup time', [smsScanAfterRestore(0, t), smsScanAfterRestore(t + 5000, t), smsScanAfterRestore(t - 5000, t), smsScanAfterRestore(123, NaN)], [t, t, t - 5000, 123]);
+
+    // old phone: an SMS entry and a manual one, then a backup
+    const oldPhone = await freshDb();
+    const hdfcOld = await saveAccount(oldPhone, { name: 'HDFC', type: 'bank', opening_balance: 0 });
+    await saveTxn(oldPhone, { type: 'expense', amount: 499, date: t - 864e5, merchant: 'Swiggy', account_id: hdfcOld, payment_mode: 'upi', source: 'sms', sms_hash: 'hash-swiggy' });
+    await saveTxn(oldPhone, { type: 'expense', amount: 30, date: t - 864e5, merchant: 'Tea', payment_mode: 'cash' });
+    await useSettings.getState().set(oldPhone, 'driveSeenModified', 'OLD-PHONE');
+    const backup = { ...(await exportAll(oldPhone)), exportedAt: t };
+
+    // new phone: its first inbox scan already imported the same Swiggy SMS and one newer SMS
+    const newPhone = await freshDb();
+    await useSettings.getState().load(newPhone);
+    const n1 = await saveTxn(newPhone, { type: 'expense', amount: 499, date: t - 864e5, merchant: 'Swiggy', payment_mode: 'upi', source: 'sms', sms_hash: 'hash-swiggy' });
+    await insertSms(newPhone, { id: 'hash-swiggy', sms_id: '1', address: 'HDFCBK', body: 'Rs 499 debited Swiggy', date: t - 864e5, status: 'imported', parsed: null, txn_id: n1 });
+    await insertSms(newPhone, { id: 'hash-pending', sms_id: '2', address: 'HDFCBK', body: 'Rs 80 debited', date: t + 3600e3, status: 'pending', parsed: null, txn_id: null });
+    await useSettings.getState().set(newPhone, 'smsLastScan', t + 7200e3);
+    await importAll(newPhone, backup as never);
+    await useSettings.getState().load(newPhone);
+    eq('restore → old phone entries, no twin of the Swiggy SMS', (await listTxns(newPhone)).map((x) => x.merchant).sort(), ['Swiggy', 'Tea']);
+    eq('…SMS log rows whose entry the restore removed are dropped', (await newPhone.getAllAsync<{ id: string }>('SELECT id FROM sms_messages')).map((r) => r.id), []);
+    eq('…the same SMS is still seen as done (entry has its hash)', await smsExists(newPhone, 'hash-swiggy'), true);
+    eq('…a newer SMS can come in again', await smsExists(newPhone, 'hash-pending'), false);
+    eq('…inbox is read again from the backup time', useSettings.getState().smsLastScan, t);
+    eq("…this phone's Drive marker is not taken from the backup", useSettings.getState().driveSeenModified, '');
+  }
+
+  section('notifications screen: list, read, open the right screen');
+  {
+    const db = await freshDb();
+    await useSettings.getState().load(db);
+    useSettings.setState({ smsNotify: true, currency: '₹', budgetAlerts: true });
+    // SMS read → listed with a link to that entry (even when phone alerts are off)
+    await notifySmsImport({ ...emptyRes(), added: 1, addedTxns: [{ id: 'tx9', amount: 499, type: 'expense', merchant: 'Swiggy' }] }, db);
+    useSettings.setState({ smsNotify: false });
+    await notifySmsImport({ ...emptyRes(), pending: 2 }, db);
+    useSettings.setState({ smsNotify: true });
+    let list = await listNotifications(db);
+    eq('SMS entries listed, newest first, with their screens', list.map((n) => [n.kind, n.url]), [['sms', '/sms'], ['sms', '/transaction/tx9']]);
+    eq('both unread', await unreadNotificationCount(db), 2);
+    await markNotificationRead(db, list[1].id);
+    eq('open one → 1 unread', await unreadNotificationCount(db), 1);
+    await markAllNotificationsRead(db);
+    eq('mark all read → 0', await unreadNotificationCount(db), 0);
+    // the same id is listed once
+    await addNotification(db, { id: 'x1', kind: 'backup', title: 'Backed up', url: '/data' });
+    await addNotification(db, { id: 'x1', kind: 'backup', title: 'Backed up again', url: '/data' });
+    eq('same id → one row', (await listNotifications(db)).filter((n) => n.id === 'x1').length, 1);
+    await deleteNotification(db, 'x1');
+    eq('delete one', (await listNotifications(db)).some((n) => n.id === 'x1'), false);
+
+    // budget alert → listed, opens Budgets
+    const cats = await listCategories(db);
+    const food = cats.find((c) => c.type === 'expense' && !c.parent_id)!.id;
+    await saveBudget(db, food, 1000);
+    await saveTxn(db, { type: 'expense', amount: 850, date: Date.now(), category_id: food, payment_mode: 'upi' });
+    await checkBudgetAlerts(db);
+    list = await listNotifications(db);
+    eq('budget at 85% listed → /budgets', [list[0].kind, list[0].url, /85%/.test(list[0].title)], ['budget', '/budgets', true]);
+    eq('…phone alert carries the same link + list id', [sent.at(-1).content.data.url, sent.at(-1).content.data.nid], ['/budgets', list[0].id]);
+
+    // reminders that fired while the app was closed
+    const now = Date.now();
+    const lendId = await saveLending(db, { person: 'Ravi', amount: 2000, account_id: null, lent_on: now - 5 * 864e5, remind_at: now - 3600e3, note: 'bike' });
+    await saveLending(db, { person: 'Later', amount: 100, account_id: null, lent_on: now, remind_at: now + 864e5 });
+    await saveRecurring(db, { title: 'Netflix', amount: 199, next_date: dayjs().add(1, 'day').hour(12).valueOf(), remind_days_before: 1 });
+    await saveRecurring(db, { title: 'Rent', amount: 9000, next_date: dayjs().add(10, 'day').valueOf(), remind_days_before: 1 });
+    await syncNotificationList(db);
+    list = await listNotifications(db);
+    const lend = list.find((n) => n.kind === 'lend');
+    eq('due money reminder listed → /lent', [lend?.title, lend?.url], ['Collect ₹2,000 from Ravi', '/lent']);
+    eq('…not the one still in the future', list.some((n) => n.title.includes('Later')), false);
+    const bills = list.filter((n) => n.kind === 'bill').map((n) => n.title);
+    eq('bill reminder whose 9 AM time came is listed (not next week’s)', bills, dayjs().hour() >= 9 ? ['Bill due: Netflix'] : []);
+    await syncNotificationList(db);
+    eq('listing again adds nothing twice', (await listNotifications(db)).length, list.length);
+    // the phone notification of that reminder (tapped / still in the tray) maps to the same entry
+    const nid = `lend:${lendId}:${now - 3600e3}`;
+    await captureNotification(db, { date: now, request: { identifier: 'n1', content: { title: 'Collect ₹2,000 from Ravi', body: 'Note: bike', data: { url: '/lent', kind: 'lend', nid } } } } as never);
+    eq('…tray copy of it is not listed again', (await listNotifications(db)).filter((n) => n.kind === 'lend').length, 1);
+
+    // Delete options: read ones / one kind / all
+    await addNotification(db, { id: 'r1', kind: 'backup', title: 'Backed up', url: '/data' });
+    await addNotification(db, { id: 'r2', kind: 'backup', title: 'Backed up 2', url: '/data' });
+    await markNotificationRead(db, 'r1');
+    const before = (await listNotifications(db)).length;
+    const readCount = (await listNotifications(db)).filter((n) => n.read_at).length;
+    eq('delete read ones → only read ones go', await deleteNotifications(db, { readOnly: true }), readCount);
+    list = await listNotifications(db);
+    eq('…unread ones stay', [list.length, list.every((n) => !n.read_at), list.some((n) => n.id === 'r2')], [before - readCount, true, true]);
+    const backups = list.filter((n) => n.kind === 'backup').length;
+    eq('delete one kind (Backup) → that kind only', await deleteNotifications(db, { kind: 'backup' }), backups);
+    eq('…others stay', (await listNotifications(db)).length, list.length - backups);
+    eq('…unread count drops too', await unreadNotificationCount(db), list.length - backups);
+    await deleteNotification(db, (await listNotifications(db)).find((n) => n.kind === 'lend')!.id);
+    // the money reminder is still due and its phone notification is still in the tray: deleting it must stick
+    await syncNotificationList(db);
+    await captureNotification(db, { date: now, request: { identifier: 'n1', content: { title: 'Collect ₹2,000 from Ravi', body: 'Note: bike', data: { url: '/lent', kind: 'lend', nid } } } } as never);
+    eq('deleted reminder is not added back (app reopened, still in tray)', (await listNotifications(db)).some((n) => n.kind === 'lend'), false);
+    await addNotification(db, { id: 'r1', kind: 'backup', title: 'Backed up', url: '/data' });
+    eq('…same for any deleted id', (await listNotifications(db)).some((n) => n.id === 'r1'), false);
+    await addNotification(db, { kind: 'sms', title: 'New SMS entry', url: '/transactions' });
+    eq('new ones still come in', (await listNotifications(db)).some((n) => n.title === 'New SMS entry'), true);
+    const left = (await listNotifications(db)).length;
+    eq('delete all → count', await clearNotifications(db), left);
+    eq('delete all → list empty, badge 0', [(await listNotifications(db)).length, await unreadNotificationCount(db)], [0, 0]);
+    eq('delete again → nothing to delete', await deleteNotifications(db), 0);
+    await syncNotificationList(db);
+    eq('…and the due bill reminder does not come back either', (await listNotifications(db)).length, 0);
+  }
+
+  section('account balance = bank SMS balance (money that was there before the app)');
+  {
+    const db = await freshDb();
+    await useSettings.getState().load(db);
+    const T = dayjs('2026-12-22T21:32:00').valueOf();
+    const H = 3600e3;
+    const bal = async (id: string) => roundMoney((await listAccounts(db)).find((a) => a.id === id)!.balance);
+    // IOB had money before the app; a credit SMS says the balance
+    await processSmsBatch(db, [{ id: 'b1', address: 'JK-IOBCHN-S', body: 'Rs.390.00 Credited to SB-xxx0327 AcBal:1111.00 CLRBal: 1122.80 [NEFT-UTIB-AXISCN1575357793-SWIGGY LIM-/CUST/ SWI ] ERAL on 22-12-2026 21:31:56.IOB.', date: T }]);
+    const iob = (await listAccounts(db)).find((a) => a.last4 === '0327')!;
+    eq('credit SMS (AcBal 1,111) → account shows 1,111, not just the 390 credit', await bal(iob.id), 1111);
+    await saveTxn(db, { type: 'expense', amount: 100, date: T + H, account_id: iob.id, payment_mode: 'upi' });
+    eq('a spend after that SMS → 1,011', await bal(iob.id), 1011);
+    await saveTxn(db, { type: 'expense', amount: 50, date: T - 864e5, account_id: iob.id, payment_mode: 'upi' });
+    eq('an old spend added late (bank already counted it) → still 1,011', await bal(iob.id), 1011);
+    // newer bank SMS balance: 911 after a 200 debit (the 100 spend is already inside it)
+    const T2 = T + 2 * H;
+    await saveTxn(db, { type: 'expense', amount: 200, date: T2, account_id: iob.id, payment_mode: 'upi', source: 'sms', sms_hash: 'h2' });
+    await updateAccountSmsBalance(db, iob.id, 711, T2, 'h2');
+    eq('next SMS says 711 → 711 (its own 200 not taken again)', await bal(iob.id), 711);
+    await updateAccountSmsBalance(db, iob.id, 5000, T - 5 * H, 'old');
+    eq('an older SMS read later does not replace it', await bal(iob.id), 711);
+    // a hand-added entry later linked to the SMS (dated after the SMS time) is not counted twice
+    const late = await saveTxn(db, { type: 'expense', amount: 60, date: T2 + 10 * 60e3, account_id: iob.id, payment_mode: 'upi' });
+    await db.runAsync('UPDATE transactions SET sms_hash = ? WHERE id = ?', ['h3', late]);
+    await updateAccountSmsBalance(db, iob.id, 651, T2 + 5 * 60e3, 'h3');
+    eq('linked hand entry + its SMS balance 651 → 651', await bal(iob.id), 651);
+
+    // a second account: each SMS updates only the account its digits name
+    await processSmsBatch(db, [{ id: 'b2', address: 'AD-HDFCBK-S', body: 'Rs.500.00 Credited to A/c XX4321 on 23-12-26 by UPI. Avl Bal Rs.25,500.00 -HDFC Bank', date: T2 + H }]);
+    const hdfc = (await listAccounts(db)).find((a) => a.last4 === '4321');
+    eq('second bank: its own SMS balance', hdfc ? await bal(hdfc.id) : 'no account', 25500);
+    eq('…first bank unchanged', await bal(iob.id), 651);
+    // an SMS with no account digits that goes to a sender's default account does not set its balance
+    await useSettings.getState().set(db, 'smsSenders', [{ code: 'TESTBK', label: 'Test', enabled: true, accountId: iob.id, mode: 'auto' }] as never);
+    await processSmsBatch(db, [{ id: 'b3', address: 'AD-TESTBK-S', body: 'Rs.75.00 debited from your account by UPI to SHOP. Avl Bal Rs.99,999.00', date: T2 + 2 * H }]);
+    eq('…an SMS with no a/c digits does not overwrite the balance', roundMoney((await listAccounts(db)).find((a) => a.id === iob.id)!.sms_balance ?? 0), 651);
+
+    // switch off: same balance now, then opening balance + entries
+    await setBalanceFromSms(db, iob.id, false);
+    const now = await bal(iob.id);
+    await saveTxn(db, { type: 'expense', amount: 1, date: T2 + 3 * H, account_id: iob.id, payment_mode: 'upi' });
+    eq('switch off keeps today’s balance, then entries count', [now, await bal(iob.id)], [now, roundMoney(now - 1)]);
+
+    // cards: the SMS shows a limit, not a balance → not used
+    const card = await saveAccount(db, { name: 'ICICI card', type: 'card', last4: '5566', opening_balance: 0 });
+    await saveTxn(db, { type: 'expense', amount: 1499, date: T, account_id: card, payment_mode: 'card' });
+    await updateAccountSmsBalance(db, card, 48501, T, 'c1');
+    eq('card account ignores the SMS "limit"', await bal(card), -1499);
+  }
+
+  section('auto backup schedule: daily / weekly / monthly at a time');
+  {
+    const f = (ms: number) => dayjs(ms).format('ddd YYYY-MM-DD HH:mm');
+    const at = (s: string) => dayjs(s).valueOf();
+    const plan = (p: Partial<BackupPlan>): BackupPlan => ({ every: 'daily', weekday: 1, monthDay: 1, hour: 2, minute: 0, ...p });
+    const thu10am = at('2026-12-24T10:00:00');
+    eq('daily 2 AM: last today, next tomorrow', [f(lastSlot(plan({}), thu10am)), f(nextSlot(plan({}), thu10am))], ['Thu 2026-12-24 02:00', 'Fri 2026-12-25 02:00']);
+    eq('daily 2 AM at 1 AM: last was yesterday', f(lastSlot(plan({}), at('2026-12-24T01:00:00'))), 'Wed 2026-12-23 02:00');
+    const mon9pm = plan({ every: 'weekly', weekday: 1, hour: 21 });
+    eq('weekly Monday 9 PM from a Thursday', [f(lastSlot(mon9pm, thu10am)), f(nextSlot(mon9pm, thu10am))], ['Mon 2026-12-21 21:00', 'Mon 2026-12-28 21:00']);
+    eq('…on Monday just before / after 9 PM', [f(lastSlot(mon9pm, at('2026-12-28T20:59:00'))), f(lastSlot(mon9pm, at('2026-12-28T21:01:00')))], ['Mon 2026-12-21 21:00', 'Mon 2026-12-28 21:00']);
+    const sun = plan({ every: 'weekly', weekday: 0, hour: 9 });
+    eq('weekly Sunday 9 AM', [f(lastSlot(sun, thu10am)), f(nextSlot(sun, thu10am))], ['Sun 2026-12-20 09:00', 'Sun 2026-12-27 09:00']);
+    const first = plan({ every: 'monthly', monthDay: 1, hour: 9 });
+    eq('monthly on the 1st', [f(lastSlot(first, thu10am)), f(nextSlot(first, thu10am))], ['Tue 2026-12-01 09:00', 'Fri 2027-01-01 09:00']);
+    const last = plan({ every: 'monthly', monthDay: 0, hour: 21 });
+    eq('monthly last day fits February', [f(lastSlot(last, at('2027-02-10T12:00:00'))), f(nextSlot(last, at('2027-02-10T12:00:00')))], ['Sun 2027-01-31 21:00', 'Sun 2027-02-28 21:00']);
+    const d28 = plan({ every: 'monthly', monthDay: 28, hour: 21 });
+    eq('monthly 28th from early March', f(lastSlot(d28, at('2027-03-05T12:00:00'))), 'Sun 2027-02-28 21:00');
+    eq('due: backed up after today 2 AM → no', backupDue(plan({}), at('2026-12-24T03:00:00'), thu10am), false);
+    eq('due: last backup yesterday night → yes', backupDue(plan({}), at('2026-12-23T23:00:00'), thu10am), true);
+    eq('due: never backed up → yes', backupDue(mon9pm, 0, thu10am), true);
+    eq('due: weekly, backed up Tuesday → not till next Monday', backupDue(mon9pm, at('2026-12-22T08:00:00'), thu10am), false);
+    eq(
+      'labels',
+      [describePlan(plan({})), describePlan(mon9pm), describePlan(first), describePlan(last), describePlan(plan({ every: 'monthly', monthDay: 22, hour: 13, minute: 30 }))],
+      ['Every day at 2:00 AM', 'Every Monday at 9:00 PM', 'On the 1st of every month at 9:00 AM', 'On the last day of every month at 9:00 PM', 'On the 22nd of every month at 1:30 PM'],
+    );
   }
 
   section('battery saver');

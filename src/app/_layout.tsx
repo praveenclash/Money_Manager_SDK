@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react';
-import { AppState, Platform, View } from 'react-native';
+import { Alert, AppState, Platform, View } from 'react-native';
 import { Stack, router } from 'expo-router';
 import * as Linking from 'expo-linking';
 import { StatusBar } from 'expo-status-bar';
-import { SQLiteProvider, useSQLiteContext } from 'expo-sqlite';
+import { SQLiteProvider, useSQLiteContext, type SQLiteDatabase } from 'expo-sqlite';
+import dayjs from 'dayjs';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import * as LocalAuthentication from 'expo-local-authentication';
@@ -18,16 +19,27 @@ import { bumpData } from '@/store/dataVersion';
 import { useTheme } from '@/theme';
 import { Button, Icon, T, ToastHost, toast } from '@/components/ui';
 import { GlassNavBar } from '@/components/NavBar';
-import { configureNotifications, checkBudgetAlerts, ensureNotificationPermission, notifySmsImport, onNotificationTap, SMS_NOTIFY_URL } from '@/lib/notify';
+import {
+  captureNotification,
+  configureNotifications,
+  checkBudgetAlerts,
+  ensureNotificationPermission,
+  notifySmsImport,
+  onNotificationShown,
+  onNotificationTap,
+  SMS_NOTIFY_URL,
+  syncNotificationList,
+} from '@/lib/notify';
+import { addNotification, markNotificationRead } from '@/db/repo';
 import { processDueRecurring } from '@/lib/recurring';
 import { processSmsBatch, scanInbox, senderKey, useSmsPermission } from '@/lib/smsImport';
 import { formatMoney } from '@/lib/format';
 import { googleRestore } from '@/lib/google';
-import { backupToDrive } from '@/lib/drive';
+import { backupToDrive, driveBackupStatus, restoreFromDrive, type DriveFile } from '@/lib/drive';
+import { backupDue, planFromSettings } from '@/lib/backupSchedule';
 import { runSheetSync, sheetSyncDue } from '@/lib/sheets';
 import { SmsReader } from '@modules/sms-reader';
 
-const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Plugged in (charging or full): heavy jobs are fine even with the battery saver on. */
 async function onCharger() {
@@ -37,6 +49,31 @@ async function onCharger() {
   } catch {
     return false;
   }
+}
+
+/** New phone / reinstall found the old phone's Drive backup: ask before anything overwrites it. */
+function askDriveRestore(db: SQLiteDatabase, file: DriveFile) {
+  Alert.alert(
+    'Backup found in Google Drive',
+    `Your Google Drive has a Money Manager backup from ${dayjs(file.modifiedTime).format('D MMM YYYY, h:mm A')} (another phone or an earlier install).\n\nRestore it on this phone? What is on this phone now is replaced.\n\nThe daily auto backup will not overwrite it until you choose.`,
+    [
+      { text: 'Not now', style: 'cancel', onPress: () => toast('You can restore it any time: Profile → Backup → Restore', 'info') },
+      {
+        text: 'Restore',
+        onPress: async () => {
+          try {
+            await restoreFromDrive(db);
+            // SMS that came after that backup are read again
+            await scanInbox(db).catch(() => null);
+            bumpData();
+            toast('Restored from Google Drive');
+          } catch (e) {
+            toast((e as Error).message, 'error');
+          }
+        },
+      },
+    ],
+  );
 }
 
 /**
@@ -138,6 +175,7 @@ function Bootstrap() {
           <Stack.Screen name="sheets" options={{ title: 'Google Sheets' }} />
           <Stack.Screen name="goals" options={{ title: 'Savings goals' }} />
           <Stack.Screen name="lent" options={{ title: 'Money reminders' }} />
+          <Stack.Screen name="notifications" options={{ title: 'Notifications' }} />
         </Stack.Protected>
       </Stack>
       {authed ? <AppServices /> : null}
@@ -162,29 +200,78 @@ function AppServices() {
     return () => sub.remove();
   }, []);
 
-  /** Refresh the Google session; upload the daily Drive backup when due. */
+  /**
+   * Refresh the Google session; upload the daily Drive backup when due. A Drive backup made by another
+   * phone (or before a reinstall) is never overwritten on its own: the user is asked to restore it instead.
+   */
+  const driveLooked = useRef(false);
+  const driveRunning = useRef(false);
   const driveBackup = useCallback(async () => {
-    const s = useSettings.getState();
-    if (!s.authUser) return;
-    const user = await googleRestore();
-    if (user) await s.set(db, 'authUser', user);
-    if (!user || !s.driveAutoBackup || Date.now() - s.driveLastBackup < DAY_MS) return;
-    // battery saver: the upload waits until the phone is on the charger
-    if (isSaverOn() && !(await onCharger())) return;
+    if (driveRunning.current) return; // the open-app sync and the schedule check can meet
+    driveRunning.current = true;
     try {
-      await backupToDrive(db);
-      await s.set(db, 'driveLastBackup', Date.now());
+      const s = useSettings.getState();
+      if (!s.authUser) return;
+      const user = await googleRestore();
+      if (user) await s.set(db, 'authUser', user);
+      if (!user) return;
+      // the user's schedule (Backup screen): daily / weekly on a weekday / monthly on a date, at a time
+      const due = s.driveAutoBackup && backupDue(planFromSettings(s), s.driveLastBackup, Date.now());
+      // this phone never used Drive (new phone / reinstall / reset): look for an old backup once per launch
+      const fresh = !s.driveSeenModified && !s.driveLastBackup && !driveLooked.current;
+      // battery saver: the upload waits until the phone is on the charger
+      const saverWait = due && isSaverOn() && !(await onCharger());
+      if (!fresh && (!due || saverWait)) return;
+      driveLooked.current = true;
+      const { file, fromOtherPhone } = await driveBackupStatus();
+      if (file && fromOtherPhone) {
+        if (useSettings.getState().driveAskedFor !== file.modifiedTime) {
+          await s.set(db, 'driveAskedFor', file.modifiedTime);
+          await addNotification(db, {
+            id: `drive-found:${file.modifiedTime}`,
+            kind: 'backup',
+            title: 'Backup found in Google Drive',
+            body: `From ${dayjs(file.modifiedTime).format('D MMM YYYY, h:mm A')}. Auto backup is paused until you restore it or replace it.`,
+            url: '/data',
+          });
+          askDriveRestore(db, file);
+        }
+        return;
+      }
+      if (due && !saverWait) {
+        await backupToDrive(db, file);
+        await addNotification(db, { kind: 'backup', title: 'Backed up to Google Drive', body: 'Auto backup on your schedule.', url: '/data' });
+      }
     } catch (e) {
       console.warn('drive backup failed', e);
+      await addNotification(db, { kind: 'backup', title: 'Auto backup failed', body: (e as Error).message.slice(0, 200), url: '/data' }).catch(() => {});
+    } finally {
+      driveRunning.current = false;
     }
   }, [db]);
+
+  // App open when the scheduled time comes: back up then (a closed app catches up on the next open).
+  const autoBackup = useSettings((s) => s.driveAutoBackup);
+  const signedIn = useSettings((s) => !!s.authUser);
+  useEffect(() => {
+    if (!autoBackup || !signedIn || !foreground || saver) return;
+    const id = setInterval(() => {
+      const s = useSettings.getState();
+      if (backupDue(planFromSettings(s), s.driveLastBackup, Date.now())) driveBackup();
+    }, 60_000);
+    return () => clearInterval(id);
+  }, [autoBackup, signedIn, foreground, saver, driveBackup]);
 
   /** Google Sheets auto refresh when its interval is due. */
   const sheetTick = useCallback(async () => {
     if (!sheetSyncDue()) return;
     try {
       const r = await runSheetSync(db);
-      if (r?.added) toast(`${r.added} new row${r.added > 1 ? 's' : ''} from Google Sheet`);
+      if (r?.added) {
+        const title = `${r.added} new row${r.added > 1 ? 's' : ''} from Google Sheet`;
+        toast(title);
+        await addNotification(db, { kind: 'sheet', title, body: 'Added as transactions.', url: '/transactions' });
+      }
     } catch (e) {
       console.warn('sheet sync failed', e);
     }
@@ -200,15 +287,20 @@ function AppServices() {
   const sync = useCallback(async () => {
     try {
       const bills = await processDueRecurring(db);
-      if (bills) bumpData();
+      if (bills) {
+        bumpData();
+        await addNotification(db, { kind: 'bill', title: `${bills} bill${bills > 1 ? 's' : ''} added automatically`, body: 'Bills set to auto-add were recorded.', url: '/transactions' });
+      }
       const res = await scanInbox(db);
       // SMS that came while the app was closed are now imported: swap their alerts for one summary
       if (res) SmsReader.clearNotifications();
-      const notified = res && (res.added || res.pending || res.matched) ? await notifySmsImport(res) : false;
+      const notified = res && (res.added || res.pending || res.matched) ? await notifySmsImport(res, db) : false;
       if (!notified && res?.added) toast(`${res.added} transaction${res.added > 1 ? 's' : ''} added from SMS`);
       else if (!notified && res?.matched) toast(`${res.matched} SMS matched entries you added`, 'info');
       else if (!notified && res?.pending) toast(`${res.pending} bank SMS waiting for review`, 'info');
       if (bills || res?.added) await checkBudgetAlerts(db);
+      // reminders that fired while the app was closed go on the Notifications screen
+      await syncNotificationList(db);
     } catch (e) {
       console.warn('sync failed', e);
     }
@@ -235,7 +327,7 @@ function AppServices() {
     return SmsReader.onSmsReceived(async (sms) => {
       const r = await processSmsBatch(db, [sms]);
       // a notification (shown as a banner in the app too); the toast is the fallback without permission
-      const notified = await notifySmsImport(r);
+      const notified = await notifySmsImport(r, db);
       if (notified) {
         if (r.added) await checkBudgetAlerts(db);
         return;
@@ -271,8 +363,22 @@ function AppServices() {
     if (smsEnabled && notify && granted) ensureNotificationPermission().catch(() => {});
   }, [smsEnabled, notify, granted]);
 
-  // tapping an SMS notification opens the SMS screen
-  useEffect(() => onNotificationTap((url) => router.push(url as typeof SMS_NOTIFY_URL)), []);
+  // tapping a phone notification opens its screen (that entry, Budgets, Money reminders…) and marks it read in the list
+  useEffect(
+    () =>
+      onNotificationTap((url, n) => {
+        router.push(url as typeof SMS_NOTIFY_URL);
+        captureNotification(db, n)
+          .then((nid) => {
+            const id = nid ?? (n.request.content.data as { nid?: string } | undefined)?.nid;
+            if (id) return markNotificationRead(db, id);
+          })
+          .catch(() => {});
+      }),
+    [db],
+  );
+  // shown while the app is open: on the list too
+  useEffect(() => onNotificationShown(db), [db]);
 
   return null;
 }

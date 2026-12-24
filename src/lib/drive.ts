@@ -5,13 +5,15 @@
  */
 import type { SQLiteDatabase } from 'expo-sqlite';
 import { exportAll, importAll } from '@/db/repo';
+import { useSettings } from '@/store/settings';
 import { googleAccessToken } from './google';
+import { isOwnBackup } from './driveSync';
 
 const FILE_NAME = 'Money Manager Backup.json';
 const API = 'https://www.googleapis.com/drive/v3/files';
 const UPLOAD = 'https://www.googleapis.com/upload/drive/v3/files';
 
-type DriveFile = { id: string; name: string; modifiedTime: string; size?: string };
+export type DriveFile = { id: string; name: string; modifiedTime: string; size?: string };
 
 async function call(url: string, init: RequestInit = {}) {
   const token = await googleAccessToken();
@@ -30,10 +32,25 @@ export async function findBackup(): Promise<DriveFile | null> {
   return json.files?.[0] ?? null;
 }
 
+/** This phone wrote (or restored) the Drive file: the daily auto backup may overwrite it again. */
+async function markSynced(db: SQLiteDatabase, file: DriveFile) {
+  const s = useSettings.getState();
+  await s.set(db, 'driveSeenModified', file.modifiedTime);
+  await s.set(db, 'driveLastBackup', Date.now());
+  await s.set(db, 'driveAskedFor', '');
+}
+
+/** The Drive backup, and whether it came from another phone / an earlier install (then it must not be overwritten silently). */
+export async function driveBackupStatus(): Promise<{ file: DriveFile | null; fromOtherPhone: boolean }> {
+  const file = await findBackup();
+  const s = useSettings.getState();
+  return { file, fromOtherPhone: !isOwnBackup(file, s.driveSeenModified, s.driveLastBackup) };
+}
+
 /** Creates the backup file the first time, then overwrites it. */
-export async function backupToDrive(db: SQLiteDatabase): Promise<DriveFile> {
+export async function backupToDrive(db: SQLiteDatabase, known?: DriveFile | null): Promise<DriveFile> {
   const body = JSON.stringify(await exportAll(db));
-  const existing = await findBackup();
+  const existing = known === undefined ? await findBackup() : known;
   const boundary = `mm${Date.now()}`;
   const meta = existing ? {} : { name: FILE_NAME, mimeType: 'application/json', description: 'Money Manager app backup' };
   const multipart =
@@ -47,14 +64,18 @@ export async function backupToDrive(db: SQLiteDatabase): Promise<DriveFile> {
     headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
     body: multipart,
   });
-  return (await res.json()) as DriveFile;
+  const file = (await res.json()) as DriveFile;
+  await markSynced(db, file);
+  return file;
 }
 
-/** Replaces local data with the Drive backup. Returns false if there is none. */
-export async function restoreFromDrive(db: SQLiteDatabase): Promise<boolean> {
+/** Replaces local data with the Drive backup. Returns null if there is none. */
+export async function restoreFromDrive(db: SQLiteDatabase): Promise<DriveFile | null> {
   const file = await findBackup();
-  if (!file) return false;
+  if (!file) return null;
   const res = await call(`${API}/${file.id}?alt=media`);
   await importAll(db, (await res.json()) as Parameters<typeof importAll>[1]);
-  return true;
+  await useSettings.getState().load(db);
+  await markSynced(db, file);
+  return file;
 }

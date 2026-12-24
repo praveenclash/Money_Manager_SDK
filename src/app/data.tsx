@@ -14,28 +14,54 @@ import {
   shareCsvTemplate,
   type CsvImportResult,
 } from '@/lib/csv';
-import { backupToDrive, restoreFromDrive } from '@/lib/drive';
+import { backupToDrive, driveBackupStatus, restoreFromDrive, type DriveFile } from '@/lib/drive';
 import { googleUnavailableReason } from '@/lib/google';
-import { Button, Card, Chip, ChipRow, Row, Screen, SectionTitle, SwitchRow, T, toast } from '@/components/ui';
+import { BackupSchedule } from '@/components/BackupSchedule';
+import { Button, Card, Chip, ChipRow, Row, Screen, SectionTitle, T, toast } from '@/components/ui';
 
 export default function DataScreen() {
   const db = useSQLiteContext();
   const startDay = useSettings((s) => s.monthStartDay);
   const load = useSettings((s) => s.load);
-  const set = useSettings((s) => s.set);
   const user = useSettings((s) => s.authUser);
-  const autoBackup = useSettings((s) => s.driveAutoBackup);
   const lastBackup = useSettings((s) => s.driveLastBackup);
+  // a backup from another phone / an earlier install was found: auto backup will not overwrite it
+  const autoPaused = useSettings((s) => !!s.driveAskedFor && s.driveAskedFor !== s.driveSeenModified);
   const [driveBusy, setDriveBusy] = useState<'up' | 'down' | null>(null);
   const driveBlocked = !user ? 'Sign in with Google (Settings) to use Drive backup.' : googleUnavailableReason();
 
+  const upload = async (known: DriveFile | null) => {
+    setDriveBusy('up');
+    await run(() => backupToDrive(db, known), 'Backed up to Google Drive');
+    setDriveBusy(null);
+  };
+
   const backupNow = async () => {
     setDriveBusy('up');
-    await run(async () => {
-      await backupToDrive(db);
-      await set(db, 'driveLastBackup', Date.now());
-    }, 'Backed up to Google Drive');
+    let status: Awaited<ReturnType<typeof driveBackupStatus>>;
+    try {
+      status = await driveBackupStatus();
+    } catch (e) {
+      setDriveBusy(null);
+      toast((e as Error).message, 'error');
+      return;
+    }
     setDriveBusy(null);
+    const { file, fromOtherPhone } = status;
+    if (file && fromOtherPhone) {
+      // the Drive file came from another phone (or before a reinstall): replacing it loses that data
+      Alert.alert(
+        'Replace the Drive backup?',
+        `Your Google Drive has a backup from ${dayjs(file.modifiedTime).format('D MMM YYYY, h:mm A')}, made on another phone or an earlier install. Backing up now replaces it with this phone's data.`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Restore instead', onPress: restoreDrive },
+          { text: 'Replace', style: 'destructive', onPress: () => upload(file) },
+        ],
+      );
+      return;
+    }
+    await upload(file);
   };
 
   const restoreDrive = () =>
@@ -76,11 +102,16 @@ export default function DataScreen() {
           {driveBlocked ??
             `Saved as "Money Manager Backup.json" in ${user?.email}'s Drive. Last backup: ${lastBackup ? dayjs(lastBackup).format('D MMM YYYY, h:mm A') : 'never'}`}
         </T>
+        {!driveBlocked && autoPaused ? (
+          <T v="small" color="#D97706">
+            Auto backup is paused: your Drive has a backup from another phone or an earlier install. Restore it, or tap Back up now to replace it with this phone&apos;s data.
+          </T>
+        ) : null}
         <View style={{ flexDirection: 'row', gap: 10 }}>
           <Button title="Back up now" icon="cloud-upload" small variant="gradient" style={{ flex: 1 }} loading={driveBusy === 'up'} disabled={!!driveBlocked || !!driveBusy} onPress={backupNow} />
           <Button title="Restore" icon="cloud-download" small variant="secondary" style={{ flex: 1 }} loading={driveBusy === 'down'} disabled={!!driveBlocked || !!driveBusy} onPress={restoreDrive} />
         </View>
-        <SwitchRow icon="calendar-refresh" title="Auto backup daily" subtitle="When the app opens, once a day" value={autoBackup} onChange={(v) => set(db, 'driveAutoBackup', v)} disabled={!user} />
+        <BackupSchedule disabled={!user} />
       </Card>
 
       <Card style={{ gap: 0 }}>

@@ -53,8 +53,9 @@ export type ImportResult = {
   duplicates: number;
   /** SMS linked to an entry the user had already added. */
   matched: number;
-  addedTxns: { amount: number; type: string; merchant?: string }[];
-  matchedTxns: { amount: number; type: string; merchant?: string }[];
+  /** id: the entry, so a notification can open it. */
+  addedTxns: { id?: string; amount: number; type: string; merchant?: string }[];
+  matchedTxns: { id?: string; amount: number; type: string; merchant?: string }[];
 };
 
 export const emptyResult = (): ImportResult => ({ scanned: 0, added: 0, pending: 0, upcoming: 0, ignored: 0, duplicates: 0, matched: 0, addedTxns: [], matchedTxns: [] });
@@ -156,7 +157,11 @@ export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: 
       const accountId = await resolveAccount(db, t, settings.smsAutoCreateAccounts, rule?.accountId ?? null);
       const autoAdd = opts.autoImport ?? (rule?.mode === 'auto' ? true : rule?.mode === 'review' ? false : autoImport);
       const when = sms.date || t.bodyDate || Date.now();
-      if (accountId && t.balance != null) await updateAccountSmsBalance(db, accountId, t.balance, when);
+      // A balance belongs to the account the SMS names (its last digits). An SMS with no / unknown digits
+      // that went to a sender's default account must not set that account's balance.
+      if (accountId && t.balance != null && t.accountTail && (await findAccountByTail(db, t.accountTail))?.id === accountId) {
+        await updateAccountSmsBalance(db, accountId, t.balance, when, id);
+      }
 
       const draft: SmsDraft = {
         type,
@@ -181,7 +186,7 @@ export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: 
         await linkSmsToTxn(db, m.id, id, { account_id: accountId, merchant: t.merchant, category_id: draft.category_id, payment_mode: t.mode });
         await insertSms(db, { id, sms_id: sms.id, address: sms.address, body: sms.body, date: when, status: 'imported', parsed: JSON.stringify({ ...draft, matched: true }), txn_id: m.id });
         res.matched++;
-        res.matchedTxns.push({ amount: t.amount, type, merchant: m.merchant ?? t.merchant });
+        res.matchedTxns.push({ id: m.id, amount: t.amount, type, merchant: m.merchant ?? t.merchant });
         continue;
       }
       if (matches.length > 1) {
@@ -193,7 +198,7 @@ export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: 
         const txnId = await saveTxn(db, draft, { silent: true });
         await insertSms(db, { id, sms_id: sms.id, address: sms.address, body: sms.body, date: when, status: 'imported', parsed: JSON.stringify(draft), txn_id: txnId });
         res.added++;
-        res.addedTxns.push({ amount: t.amount, type, merchant: t.merchant });
+        res.addedTxns.push({ id: txnId, amount: t.amount, type, merchant: t.merchant });
       } else {
         await insertSms(db, { id, sms_id: sms.id, address: sms.address, body: sms.body, date: when, status: 'pending', parsed: JSON.stringify(draft), txn_id: null });
         res.pending++;

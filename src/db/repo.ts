@@ -1,5 +1,6 @@
 import type { SQLiteDatabase, SQLiteBindValue } from 'expo-sqlite';
 import { randomUUID } from 'expo-crypto';
+import dayjs from 'dayjs';
 import { bumpData } from '@/store/dataVersion';
 import type {
   Account,
@@ -10,6 +11,8 @@ import type {
   CategoryType,
   Goal,
   Lending,
+  AppNotification,
+  NotifKind,
   MerchantRuleView,
   PaymentMode,
   Recurring,
@@ -23,6 +26,7 @@ import type {
 
 import { roundMoney } from '@/lib/format';
 import { seedDefaults, seedSubcategories } from './schema';
+import { smsScanAfterRestore } from '@/lib/driveSync';
 
 const LOCAL_DAY = `strftime('%Y-%m-%d', t.date / 1000, 'unixepoch', 'localtime')`;
 const LOCAL_MONTH = `strftime('%Y-%m', t.date / 1000, 'unixepoch', 'localtime')`;
@@ -31,11 +35,30 @@ const LOCAL_MONTH = `strftime('%Y-%m', t.date / 1000, 'unixepoch', 'localtime')`
 /* Accounts                                                             */
 /* ------------------------------------------------------------------ */
 
-const BALANCE_SQL = `
+/** Opening balance + every entry. */
+const PLAIN_BALANCE_SQL = `
   a.opening_balance
   + COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.account_id = a.id AND t.type = 'income'), 0)
   - COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.account_id = a.id AND t.type IN ('expense','transfer')), 0)
   + COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.to_account_id = a.id AND t.type = 'transfer'), 0)`;
+
+/** Entries after the bank SMS balance; the SMS's own entry (even a hand-added one it was linked to) is already in it. */
+const AFTER_SMS = `t.date > a.sms_balance_at AND (a.sms_balance_hash IS NULL OR t.sms_hash IS NULL OR t.sms_hash != a.sms_balance_hash)`;
+
+/** True when the account follows its bank SMS balance (bank / wallet accounts; card SMS show a limit, not a balance). */
+const FOLLOWS_SMS = `a.balance_from_sms = 1 AND a.sms_balance IS NOT NULL AND a.sms_balance_at IS NOT NULL AND a.type != 'card'`;
+
+/**
+ * Account balance. With a bank SMS balance: that balance + entries after it, so money that was in the
+ * account before the app (or SMS the app never read) is counted, and older entries are not counted twice.
+ */
+const BALANCE_SQL = `
+  CASE WHEN ${FOLLOWS_SMS} THEN
+    a.sms_balance
+    + COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.account_id = a.id AND t.type = 'income' AND ${AFTER_SMS}), 0)
+    - COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.account_id = a.id AND t.type IN ('expense','transfer') AND ${AFTER_SMS}), 0)
+    + COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.to_account_id = a.id AND t.type = 'transfer' AND ${AFTER_SMS}), 0)
+  ELSE ${PLAIN_BALANCE_SQL} END`;
 
 export async function listAccounts(db: SQLiteDatabase, includeArchived = false): Promise<AccountWithBalance[]> {
   return db.getAllAsync<AccountWithBalance>(
@@ -126,13 +149,33 @@ export async function deleteAccount(db: SQLiteDatabase, id: string) {
   bumpData();
 }
 
-export async function updateAccountSmsBalance(db: SQLiteDatabase, id: string, balance: number, at: number) {
-  await db.runAsync('UPDATE accounts SET sms_balance = ?, sms_balance_at = ? WHERE id = ? AND (sms_balance_at IS NULL OR sms_balance_at <= ?)', [
+/** Keeps the newest bank SMS balance of an account (an older SMS read later does not replace it). */
+export async function updateAccountSmsBalance(db: SQLiteDatabase, id: string, balance: number, at: number, smsHash: string | null = null) {
+  await db.runAsync('UPDATE accounts SET sms_balance = ?, sms_balance_at = ?, sms_balance_hash = ? WHERE id = ? AND (sms_balance_at IS NULL OR sms_balance_at <= ?)', [
     balance,
     at,
+    smsHash,
     id,
     at,
   ]);
+  bumpData();
+}
+
+/** Same rule as FOLLOWS_SMS, for screens. */
+export const followsSmsBalance = (a: Pick<Account, 'balance_from_sms' | 'sms_balance' | 'sms_balance_at' | 'type'>) =>
+  a.balance_from_sms !== 0 && a.sms_balance != null && a.sms_balance_at != null && a.type !== 'card';
+
+/**
+ * Follow the bank SMS balance, or not. Switching off keeps today's balance: the opening balance
+ * takes the difference, and from then on it is opening balance + entries.
+ */
+export async function setBalanceFromSms(db: SQLiteDatabase, id: string, on: boolean) {
+  if (!on) {
+    const r = await db.getFirstAsync<{ shown: number; plain: number }>(`SELECT (${BALANCE_SQL}) AS shown, (${PLAIN_BALANCE_SQL}) AS plain FROM accounts a WHERE a.id = ?`, [id]);
+    if (r) await db.runAsync('UPDATE accounts SET opening_balance = opening_balance + ? WHERE id = ?', [roundMoney(r.shown - r.plain), id]);
+  }
+  await db.runAsync('UPDATE accounts SET balance_from_sms = ? WHERE id = ?', [on ? 1 : 0, id]);
+  bumpData();
 }
 
 /** "27" matches last4 "0327"; "0327" matches "27". */
@@ -575,8 +618,9 @@ export async function deleteRecurring(db: SQLiteDatabase, id: string) {
 /* SMS queue                                                            */
 /* ------------------------------------------------------------------ */
 
+/** Seen before: in the SMS log, or an entry already came from it (a restored backup has entries but no SMS log). */
 export async function smsExists(db: SQLiteDatabase, hash: string) {
-  const r = await db.getFirstAsync<{ id: string }>('SELECT id FROM sms_messages WHERE id = ?', [hash]);
+  const r = await db.getFirstAsync<{ x: number }>('SELECT 1 AS x FROM sms_messages WHERE id = ? UNION ALL SELECT 1 FROM transactions WHERE sms_hash = ? LIMIT 1', [hash, hash]);
   return !!r;
 }
 
@@ -700,7 +744,7 @@ export async function recategorizeMerchant(db: SQLiteDatabase, merchant: string,
 const BACKUP_TABLES = ['accounts', 'categories', 'transactions', 'budgets', 'recurring', 'merchant_rules', 'goals', 'lendings', 'settings'] as const;
 
 /** Settings that belong to this phone / login, never taken from (or put in) a backup. */
-const DEVICE_SETTINGS = ['authUser', 'authSkipped', 'driveLastBackup', 'smsLastScan', 'reminderNotificationId', 'appLock', 'sheetLastSync', 'sheetLastStatus', 'sheetLastOk'];
+const DEVICE_SETTINGS = ['authUser', 'authSkipped', 'driveLastBackup', 'driveSeenModified', 'driveAskedFor', 'smsLastScan', 'reminderNotificationId', 'appLock', 'sheetLastSync', 'sheetLastStatus', 'sheetLastOk'];
 const DEVICE_IN = DEVICE_SETTINGS.map(() => '?').join(',');
 
 export async function exportAll(db: SQLiteDatabase) {
@@ -710,7 +754,7 @@ export async function exportAll(db: SQLiteDatabase) {
   return { app: 'money-manager', version: 1, exportedAt: Date.now(), data };
 }
 
-export async function importAll(db: SQLiteDatabase, backup: { app?: string; data?: Record<string, Record<string, unknown>[]> }) {
+export async function importAll(db: SQLiteDatabase, backup: { app?: string; exportedAt?: number; data?: Record<string, Record<string, unknown>[]> }) {
   if (backup?.app !== 'money-manager' || !backup.data) throw new Error('Not a Money Manager backup file');
   await db.withTransactionAsync(async () => {
     for (const t of BACKUP_TABLES) {
@@ -728,13 +772,19 @@ export async function importAll(db: SQLiteDatabase, backup: { app?: string; data
         );
       }
     }
+    // SMS log is not in a backup. Forget SMS whose entry the restore removed (and the review queue), and read
+    // the inbox again from the backup's time: nothing after it is lost, nothing before it is added twice.
+    await db.runAsync('DELETE FROM sms_messages WHERE txn_id IS NULL OR txn_id NOT IN (SELECT id FROM transactions)');
+    const cur = await db.getFirstAsync<{ value: string | null }>("SELECT value FROM settings WHERE key = 'smsLastScan'");
+    const scan = smsScanAfterRestore(Number(cur?.value ?? 0) || 0, Number(backup.exportedAt));
+    await db.runAsync("INSERT INTO settings (key, value) VALUES ('smsLastScan', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [JSON.stringify(scan)]);
   });
   bumpData();
 }
 
 export async function wipeAll(db: SQLiteDatabase) {
   await db.withTransactionAsync(async () => {
-    for (const t of ['transactions', 'budgets', 'recurring', 'sms_messages', 'merchant_rules', 'lendings']) await db.runAsync(`DELETE FROM ${t}`);
+    for (const t of ['transactions', 'budgets', 'recurring', 'sms_messages', 'merchant_rules', 'lendings', 'notifications']) await db.runAsync(`DELETE FROM ${t}`);
   });
   bumpData();
 }
@@ -915,10 +965,130 @@ export async function lendingSummary(db: SQLiteDatabase, now = Date.now()) {
 /** Everything back to a fresh install: all data and settings removed, default categories + Cash account again. */
 export async function resetAll(db: SQLiteDatabase) {
   await db.withTransactionAsync(async () => {
-    for (const t of ['transactions', 'budgets', 'recurring', 'sms_messages', 'merchant_rules', 'goals', 'lendings', 'sync_tombstones', 'accounts', 'categories', 'settings'])
+    for (const t of ['transactions', 'budgets', 'recurring', 'sms_messages', 'merchant_rules', 'goals', 'lendings', 'notifications', 'sync_tombstones', 'accounts', 'categories', 'settings'])
       await db.runAsync(`DELETE FROM ${t}`);
     await seedDefaults(db);
     await seedSubcategories(db);
   });
   bumpData();
+}
+
+/* ------------------------------------------------------------------ */
+/* Notifications screen                                                 */
+/* ------------------------------------------------------------------ */
+
+/** Older entries are dropped: the list is a recent history, not an archive. */
+const NOTIF_KEEP_DAYS = 90;
+
+export type NotificationInput = { id?: string; kind: NotifKind; title: string; body?: string | null; url?: string | null; created_at?: number };
+
+/** Adds an entry; an id that is already there is kept as it was (the same reminder logged twice stays one row). */
+export async function addNotification(db: SQLiteDatabase, n: NotificationInput): Promise<string> {
+  const id = n.id ?? randomUUID();
+  const at = n.created_at ?? Date.now();
+  await db.runAsync('INSERT OR IGNORE INTO notifications (id, kind, title, body, url, created_at, read_at) VALUES (?,?,?,?,?,?,NULL)', [
+    id,
+    n.kind,
+    n.title,
+    n.body ?? null,
+    n.url ?? null,
+    at,
+  ]);
+  await db.runAsync('DELETE FROM notifications WHERE created_at < ?', [Date.now() - NOTIF_KEEP_DAYS * 864e5]);
+  bumpData();
+  return id;
+}
+
+export async function listNotifications(db: SQLiteDatabase, limit = 300) {
+  return db.getAllAsync<AppNotification>('SELECT * FROM notifications WHERE deleted_at IS NULL ORDER BY created_at DESC LIMIT ?', [limit]);
+}
+
+export async function unreadNotificationCount(db: SQLiteDatabase) {
+  return (await db.getFirstAsync<{ n: number }>('SELECT COUNT(*) n FROM notifications WHERE read_at IS NULL AND deleted_at IS NULL'))?.n ?? 0;
+}
+
+export async function markNotificationRead(db: SQLiteDatabase, id: string) {
+  await db.runAsync('UPDATE notifications SET read_at = ? WHERE id = ? AND read_at IS NULL', [Date.now(), id]);
+  bumpData();
+}
+
+export async function markAllNotificationsRead(db: SQLiteDatabase) {
+  await db.runAsync('UPDATE notifications SET read_at = ? WHERE read_at IS NULL AND deleted_at IS NULL', [Date.now()]);
+  bumpData();
+}
+
+/**
+ * Deleted entries are hidden, not dropped: the row keeps its id until it ages out, so the same
+ * reminder (still due, or still in the phone's tray) is not added back on the next app open.
+ */
+export async function deleteNotification(db: SQLiteDatabase, id: string) {
+  await db.runAsync('UPDATE notifications SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL', [Date.now(), id]);
+  bumpData();
+}
+
+/** Which entries "Delete" removes: all of them, only read ones, and / or one kind. */
+export type NotificationScope = { kind?: NotifKind; readOnly?: boolean };
+
+/** Deletes every listed entry in the scope (all when no scope). Returns how many were deleted. */
+export async function deleteNotifications(db: SQLiteDatabase, scope: NotificationScope = {}): Promise<number> {
+  const where = ['deleted_at IS NULL'];
+  const args: (string | number)[] = [Date.now()];
+  if (scope.kind) {
+    where.push('kind = ?');
+    args.push(scope.kind);
+  }
+  if (scope.readOnly) where.push('read_at IS NOT NULL');
+  const r = await db.runAsync(`UPDATE notifications SET deleted_at = ? WHERE ${where.join(' AND ')}`, args);
+  bumpData();
+  return r.changes;
+}
+
+export const clearNotifications = (db: SQLiteDatabase) => deleteNotifications(db);
+
+/** Id shared by a money reminder's phone notification and its list entry (so it is listed once). */
+export const lendNotifId = (lendingId: string, remindAt: number) => `lend:${lendingId}:${remindAt}`;
+/** Same for a bill reminder (one per bill date). */
+export const billNotifId = (billId: string, nextDate: number) => `bill:${billId}:${nextDate}`;
+
+/** 9 AM, remind_days_before days before the bill date (same time as the phone reminder). */
+export const billRemindAt = (nextDate: number, daysBefore: number) => dayjs(nextDate).subtract(daysBefore, 'day').hour(9).minute(0).second(0).millisecond(0).valueOf();
+
+/**
+ * Reminders whose time has come are listed even when the phone notification was swiped away
+ * or the app was closed: money reminders (not yet paid back) and bill reminders (bill not yet passed).
+ * Returns how many new entries were added.
+ */
+export async function addDueReminders(db: SQLiteDatabase, now: number, currency: string, money: (n: number, c: string) => string): Promise<number> {
+  let added = 0;
+  const lends = await db.getAllAsync<Lending>(
+    'SELECT * FROM lendings WHERE settled_at IS NULL AND remind_at IS NOT NULL AND remind_at <= ? AND remind_at > ?',
+    [now, now - 30 * 864e5],
+  );
+  for (const l of lends) {
+    const id = lendNotifId(l.id, l.remind_at!);
+    if (await db.getFirstAsync('SELECT 1 FROM notifications WHERE id = ?', [id])) continue;
+    await addNotification(db, {
+      id,
+      kind: 'lend',
+      title: `Collect ${money(l.amount - l.returned, currency)} from ${l.person}`,
+      body: l.note ? `Note: ${l.note}` : 'Money you lent. Tap to mark it received.',
+      url: '/lent',
+      created_at: l.remind_at!,
+    });
+    added++;
+  }
+  const bills = await db.getAllAsync<{ id: string; title: string; amount: number; next_date: number; remind_days_before: number }>(
+    'SELECT id, title, amount, next_date, remind_days_before FROM recurring WHERE active = 1 AND next_date >= ?',
+    [now - 864e5],
+  );
+  for (const b of bills) {
+    const at = billRemindAt(b.next_date, b.remind_days_before);
+    if (at > now) continue;
+    const id = billNotifId(b.id, b.next_date);
+    if (await db.getFirstAsync('SELECT 1 FROM notifications WHERE id = ?', [id])) continue;
+    const when = b.remind_days_before === 0 ? 'today' : `on ${dayjs(b.next_date).format('D MMM')}`;
+    await addNotification(db, { id, kind: 'bill', title: `Bill due: ${b.title}`, body: `${money(b.amount, currency)} is due ${when}.`, url: '/bills', created_at: at });
+    added++;
+  }
+  return added;
 }

@@ -5,7 +5,7 @@ import { useSQLiteContext } from 'expo-sqlite';
 import dayjs from 'dayjs';
 import { useTheme } from '@/theme';
 import { useDbQuery } from '@/hooks/useDbQuery';
-import { deleteAccountWith, listAccounts, saveAccount, saveOrder, setAccountArchived, usageCounts, type DeleteMode } from '@/db/repo';
+import { deleteAccountWith, followsSmsBalance, listAccounts, saveAccount, saveOrder, setAccountArchived, setBalanceFromSms, usageCounts, type DeleteMode } from '@/db/repo';
 import type { AccountType, AccountWithBalance } from '@/db/types';
 import { Button, Card, Chip, ChipRow, EmptyState, HeroCard, Icon, Input, Screen, Sheet, SwitchRow, T, tapFeedback, toast } from '@/components/ui';
 import { ColorDots, IconGrid, useMoney } from '@/components/finance';
@@ -71,12 +71,10 @@ export default function Accounts() {
     toast(draft.id ? 'Account updated' : 'Account added');
   };
 
-  /** Make app balance equal the bank SMS balance by adjusting the opening balance. */
-  const reconcile = async (a: AccountWithBalance) => {
-    if (a.sms_balance == null) return;
-    const diff = a.sms_balance - a.balance;
-    await saveAccount(db, { ...a, opening_balance: a.opening_balance + diff });
-    toast(`Balance matched to bank (${fmt(diff, { sign: true })})`);
+  /** Balance = last bank SMS balance + entries after it (or back to opening balance + entries). */
+  const followSms = async (a: AccountWithBalance, on: boolean) => {
+    await setBalanceFromSms(db, a.id, on);
+    toast(on ? 'Balance now follows your bank SMS' : 'Balance now uses the opening balance + entries');
   };
 
   const move = async (index: number, dir: -1 | 1) => {
@@ -194,6 +192,24 @@ export default function Accounts() {
               </View>
             </View>
             <Input label="Opening balance" value={draft.opening} onChangeText={(v) => setDraft({ ...draft, opening: v })} keyboardType="numbers-and-punctuation" />
+            {(() => {
+              const a = draft.id ? data.all.find((x) => x.id === draft.id) : undefined;
+              if (!a || a.sms_balance == null || draft.type === 'card') return null;
+              const on = followsSmsBalance(a);
+              return (
+                <SwitchRow
+                  icon="message-text-outline"
+                  title="Balance from bank SMS"
+                  subtitle={
+                    on
+                      ? `On: ${fmt(a.sms_balance)} from the SMS of ${dayjs(a.sms_balance_at ?? 0).format('D MMM')} + entries after it. Opening balance is not used.`
+                      : 'Off: opening balance + all entries'
+                  }
+                  value={on}
+                  onChange={(v) => followSms(a, v)}
+                />
+              );
+            })()}
             <T v="small">Colour</T>
             <ColorDots value={draft.color} onChange={(c) => setDraft({ ...draft, color: c })} />
             {showIcons ? (
@@ -275,7 +291,8 @@ export default function Accounts() {
   );
 
   function renderAccount(a: AccountWithBalance, i: number) {
-    const mismatch = a.sms_balance != null && Math.abs(a.sms_balance - a.balance) >= 1;
+    const follows = followsSmsBalance(a);
+    const mismatch = !follows && a.type !== 'card' && a.sms_balance != null && Math.abs(a.sms_balance - a.balance) >= 1;
     return (
       <Card key={a.id} style={{ gap: 10 }} onPress={arrange ? undefined : () => open(a)}>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
@@ -314,9 +331,11 @@ export default function Accounts() {
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
             <Icon name="message-text-outline" size={14} color={t.textMuted} />
             <T v="small" style={{ flex: 1 }}>
-              Bank SMS balance {fmt(a.sms_balance)} · {dayjs(a.sms_balance_at ?? 0).format('D MMM')}
+              {follows
+                ? `Bank SMS said ${fmt(a.sms_balance)} on ${dayjs(a.sms_balance_at ?? 0).format('D MMM, h:mm A')}; entries after it are added`
+                : `Bank SMS balance ${fmt(a.sms_balance)} · ${dayjs(a.sms_balance_at ?? 0).format('D MMM')}`}
             </T>
-            {mismatch ? <Button title="Match" small variant="secondary" onPress={() => reconcile(a)} /> : <Icon name="check-circle" size={16} color={t.income} />}
+            {mismatch ? <Button title="Match" small variant="secondary" onPress={() => followSms(a, true)} /> : follows ? <Icon name="check-circle" size={16} color={t.income} /> : null}
           </View>
         ) : null}
       </Card>

@@ -8,7 +8,7 @@ import dayjs from 'dayjs';
 import { useTheme, withAlpha } from '@/theme';
 import { useSettings } from '@/store/settings';
 import { useDbQuery, useNow } from '@/hooks/useDbQuery';
-import { categoryTotals, dailyTotals, lendingSummary, listAccounts, listBudgets, listRecurring, listSms, listTxns, summary } from '@/db/repo';
+import { categoryTotals, dailyTotals, followsSmsBalance, lendingSummary, listAccounts, unreadNotificationCount, listBudgets, listRecurring, listSms, listTxns, summary } from '@/db/repo';
 import { monthPeriod, shiftPeriod, change, type Period } from '@/lib/format';
 import { smsSupported } from '@/lib/smsImport';
 import { usePullRefresh } from '@/components/PullRefresh';
@@ -35,7 +35,7 @@ export default function Home() {
   const { data } = useDbQuery(
     async (db) => {
       const prev = shiftPeriod(period, -1, startDay);
-      const [sum, prevSum, cats, days, recent, accounts, budgets, bills, pending, upcoming, lent] = await Promise.all([
+      const [sum, prevSum, cats, days, recent, accounts, budgets, bills, pending, upcoming, lent, unreadNotifs] = await Promise.all([
         summary(db, period.from, period.to),
         summary(db, prev.from, prev.to),
         categoryTotals(db, period.from, period.to),
@@ -47,8 +47,9 @@ export default function Home() {
         listSms(db, ['pending'], 500),
         listSms(db, ['upcoming'], 5),
         lendingSummary(db),
+        unreadNotificationCount(db),
       ]);
-      return { sum, prevSum, cats, days, recent, accounts, budgets, bills, pending: pending.length, upcoming, lent };
+      return { sum, prevSum, cats, days, recent, accounts, budgets, bills, pending: pending.length, upcoming, lent, unreadNotifs };
     },
     [period.from, period.to],
     null,
@@ -76,6 +77,7 @@ export default function Home() {
           title="Money Manager"
           right={
             <View style={{ flexDirection: 'row', gap: 8 }}>
+              <HeaderIconButton icon="bell-outline" badge={data?.unreadNotifs} onPress={() => router.push('/notifications')} />
               <HeaderIconButton icon="message-text-outline" badge={data?.pending} onPress={() => router.push('/sms')} />
               <Pressable accessibilityLabel="Profile" onPress={() => router.push('/settings')} style={({ pressed }) => ({ transform: [{ scale: pressed ? 0.9 : 1 }] })}>
                 <Avatar size={40} ring="rgba(255,255,255,0.7)" />
@@ -267,7 +269,9 @@ export default function Home() {
                 <IconCircle icon={a.icon} color={a.color} size={36} />
                 <View style={{ flex: 1 }}>
                   <T v="label">{a.name}</T>
-                  {a.sms_balance != null ? <T v="tiny">Bank SMS balance {fmt(a.sms_balance)}</T> : null}
+                  {a.sms_balance != null ? (
+                    <T v="tiny">{followsSmsBalance(a) ? `As per bank SMS · ${dayjs(a.sms_balance_at ?? 0).format('D MMM')}` : `Bank SMS balance ${fmt(a.sms_balance)}`}</T>
+                  ) : null}
                 </View>
                 <T v="label" color={a.balance < 0 ? t.danger : t.text}>
                   {fmt(a.balance)}

@@ -23,6 +23,7 @@ export default function More() {
     { icon: 'file-delimited', label: 'CSV & backup', sub: 'Export / import', href: '/data', color: '#16A34A' },
     { icon: 'flag-checkered', label: 'Goals', sub: 'Save for things', href: '/goals', color: '#CA8A04' },
     { icon: 'hand-coin', label: 'Money reminders', sub: 'Lent money to collect', href: '/lent', color: '#0D9488' },
+    { icon: 'bell-outline', label: 'Notifications', sub: 'Alerts & reminders', href: '/notifications', color: '#E11D48' },
     { icon: 'google-spreadsheet', label: 'Google Sheets', sub: 'Auto sync', href: '/sheets', color: '#059669' },
     { icon: 'account-circle', label: 'Profile', sub: 'Settings, lock, theme…', href: '/settings', color: '#475569' },
   ];

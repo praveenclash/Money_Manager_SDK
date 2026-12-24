@@ -18,3 +18,5 @@ export const cancelScheduledNotificationAsync = async () => {};
 export const getLastNotificationResponseAsync = async () => null;
 export const clearLastNotificationResponseAsync = async () => {};
 export const addNotificationResponseReceivedListener = () => ({ remove() {} });
+export const getPresentedNotificationsAsync = async () => [];
+export const addNotificationReceivedListener = () => ({ remove() {} });

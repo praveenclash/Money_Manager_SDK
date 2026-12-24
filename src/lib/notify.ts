@@ -2,8 +2,8 @@ import { Platform } from 'react-native';
 import * as Notifications from 'expo-notifications';
 import dayjs from 'dayjs';
 import type { SQLiteDatabase } from 'expo-sqlite';
-import { listBudgets } from '@/db/repo';
-import type { Recurring } from '@/db/types';
+import { addDueReminders, addNotification, billNotifId, billRemindAt, lendNotifId, listBudgets } from '@/db/repo';
+import type { NotifKind, Recurring } from '@/db/types';
 import type { ImportResult } from './smsImport';
 import { formatMoney, monthPeriod } from './format';
 import { getSettings } from '@/store/settings';
@@ -36,9 +36,12 @@ export async function ensureNotificationPermission(): Promise<boolean> {
   return next.granted;
 }
 
-export async function notifyNow(title: string, body: string) {
+/** What a phone notification carries: the screen to open, and its entry in the Notifications list. */
+type NotifData = { url?: string; kind?: NotifKind; nid?: string };
+
+export async function notifyNow(title: string, body: string, data?: NotifData) {
   try {
-    await Notifications.scheduleNotificationAsync({ content: { title, body }, trigger: null });
+    await Notifications.scheduleNotificationAsync({ content: { title, body, data }, trigger: Platform.OS === 'android' ? { channelId: CHANNEL } : null });
   } catch (e) {
     console.warn('notifyNow', e);
   }
@@ -47,7 +50,7 @@ export async function notifyNow(title: string, body: string) {
 export async function scheduleDailyReminder(hour: number): Promise<string | null> {
   if (!(await ensureNotificationPermission())) return null;
   return Notifications.scheduleNotificationAsync({
-    content: { title: 'Log today’s spends 📝', body: 'Cash spends are not in SMS — add them in 10 seconds.' },
+    content: { title: 'Log today’s spends 📝', body: 'Cash spends are not in SMS — add them in 10 seconds.', data: { url: '/transaction/new' } },
     trigger: { type: Notifications.SchedulableTriggerInputTypes.DAILY, hour, minute: 0, channelId: CHANNEL },
   });
 }
@@ -70,15 +73,22 @@ export async function cancelAllNotifications() {
   }
 }
 
+/** Opened when the user taps a bill reminder. */
+export const BILL_NOTIFY_URL = '/bills';
+
 /** Reminder at 9 AM, `remind_days_before` days before the bill's next date. */
-export async function scheduleBillReminder(r: Pick<Recurring, 'title' | 'amount' | 'next_date' | 'remind_days_before'>): Promise<string | null> {
-  const at = dayjs(r.next_date).subtract(r.remind_days_before, 'day').hour(9).minute(0).second(0);
+export async function scheduleBillReminder(r: Pick<Recurring, 'title' | 'amount' | 'next_date' | 'remind_days_before'> & { id?: string }): Promise<string | null> {
+  const at = dayjs(billRemindAt(r.next_date, r.remind_days_before));
   if (at.isBefore(dayjs())) return null;
   if (!(await ensureNotificationPermission())) return null;
   const currency = getSettings().currency;
   const when = r.remind_days_before === 0 ? 'today' : `on ${dayjs(r.next_date).format('D MMM')}`;
   return Notifications.scheduleNotificationAsync({
-    content: { title: `Bill due: ${r.title}`, body: `${formatMoney(r.amount, currency)} is due ${when}.` },
+    content: {
+      title: `Bill due: ${r.title}`,
+      body: `${formatMoney(r.amount, currency)} is due ${when}.`,
+      data: { url: BILL_NOTIFY_URL, kind: 'bill', nid: r.id ? billNotifId(r.id, r.next_date) : undefined } satisfies NotifData,
+    },
     trigger: { type: Notifications.SchedulableTriggerInputTypes.DATE, date: at.toDate(), channelId: CHANNEL },
   });
 }
@@ -87,7 +97,7 @@ export async function scheduleBillReminder(r: Pick<Recurring, 'title' | 'amount'
 export const LEND_NOTIFY_URL = '/lent';
 
 /** `Collect ₹500 from Ravi` at the chosen time. Null when the time has passed or notifications are off. */
-export async function scheduleLendReminder(l: { person: string; amount: number; returned: number; note: string | null; remind_at: number | null }): Promise<string | null> {
+export async function scheduleLendReminder(l: { id?: string; person: string; amount: number; returned: number; note: string | null; remind_at: number | null }): Promise<string | null> {
   if (!l.remind_at || l.remind_at <= Date.now()) return null;
   if (!(await ensureNotificationPermission())) return null;
   const currency = getSettings().currency;
@@ -97,7 +107,7 @@ export async function scheduleLendReminder(l: { person: string; amount: number; 
       content: {
         title: `Collect ${due} from ${l.person}`,
         body: l.note ? `Note: ${l.note}` : 'Money you lent. Tap to mark it received.',
-        data: { url: LEND_NOTIFY_URL },
+        data: { url: LEND_NOTIFY_URL, kind: 'lend', nid: l.id ? lendNotifId(l.id, l.remind_at) : undefined } satisfies NotifData,
       },
       trigger: { type: Notifications.SchedulableTriggerInputTypes.DATE, date: new Date(l.remind_at), channelId: CHANNEL },
     });
@@ -106,6 +116,9 @@ export async function scheduleLendReminder(l: { person: string; amount: number; 
     return null;
   }
 }
+
+/** Opened when the user taps a budget alert. */
+export const BUDGET_NOTIFY_URL = '/budgets';
 
 /**
  * After new expenses: alert once per budget per period at 80% and at 100%.
@@ -131,10 +144,10 @@ export async function checkBudgetAlerts(db: SQLiteDatabase) {
     sent[key] = level;
     changed = true;
     const name = b.category_name ?? 'Monthly';
-    await notifyNow(
-      level === 100 ? `⚠️ ${name} budget exceeded` : `${name} budget at ${Math.round(ratio * 100)}%`,
-      `Spent ${formatMoney(b.spent, s.currency)} of ${formatMoney(b.amount, s.currency)} this month.`,
-    );
+    const title = level === 100 ? `⚠️ ${name} budget exceeded` : `${name} budget at ${Math.round(ratio * 100)}%`;
+    const body = `Spent ${formatMoney(b.spent, s.currency)} of ${formatMoney(b.amount, s.currency)} this month.`;
+    const nid = await addNotification(db, { id: `budget:${key}:${level}`, kind: 'budget', title, body, url: BUDGET_NOTIFY_URL });
+    await notifyNow(title, body, { url: BUDGET_NOTIFY_URL, kind: 'budget', nid });
   }
   if (changed) {
     await db.runAsync(
@@ -152,41 +165,62 @@ export const SMS_NOTIFY_URL = '/sms';
  * Returns false when nothing was sent (setting off, no permission, nothing new)
  * so the caller can fall back to an in-app toast.
  */
-export async function notifySmsImport(r: ImportResult): Promise<boolean> {
-  const s = getSettings();
-  if (!s.smsNotify || (!r.added && !r.pending && !r.upcoming && !r.matched)) return false;
-  try {
-    if (!(await Notifications.getPermissionsAsync()).granted) return false;
-  } catch {
-    return false;
-  }
-  const money = (n: number) => formatMoney(n, s.currency);
+/** Title, text and the screen to open for what an SMS read did (one entry → that entry; review → SMS screen). */
+export function smsImportMessage(r: ImportResult, currency: string): { title: string; body: string; url: string } | null {
+  if (!r.added && !r.pending && !r.upcoming && !r.matched) return null;
+  const money = (n: number) => formatMoney(n, currency);
   const line = (x: ImportResult['addedTxns'][number]) =>
     `${x.type === 'income' ? 'Credited' : 'Spent'} ${money(x.amount)}${x.merchant ? ` · ${x.merchant}` : ''}`;
 
   let title: string;
   let body: string;
+  let url: string;
   if (r.added === 1 && r.addedTxns[0]) {
     title = line(r.addedTxns[0]);
     body = 'Added from bank SMS. Tap to see it.';
+    url = r.addedTxns[0].id ? `/transaction/${r.addedTxns[0].id}` : '/transactions';
   } else if (r.added > 1) {
     title = `${r.added} transactions added from SMS`;
     body = r.addedTxns.slice(0, 3).map(line).join('\n') + (r.added > 3 ? `\n+${r.added - 3} more` : '');
+    url = '/transactions';
   } else if (r.matched) {
     title = r.matched === 1 && r.matchedTxns[0] ? `Matched your entry: ${line(r.matchedTxns[0])}` : `${r.matched} SMS matched your entries`;
     body = 'The bank SMS was linked to what you added, so nothing was added twice.';
+    url = r.matched === 1 && r.matchedTxns[0]?.id ? `/transaction/${r.matchedTxns[0].id}` : '/transactions';
   } else if (r.pending) {
     title = r.pending === 1 ? 'Bank SMS waiting for review' : `${r.pending} bank SMS waiting for review`;
     body = 'Tap to check and add them.';
+    url = SMS_NOTIFY_URL;
   } else {
     title = 'Upcoming auto-debit detected';
     body = 'Added to Bills & recurring. Tap to see it.';
+    url = BILL_NOTIFY_URL;
   }
   if (r.added && r.matched) body += `\n${r.matched} more matched entries you added.`;
   if ((r.added || r.matched) && r.pending) body += `\n${r.pending} more waiting for review.`;
+  return { title, body, url };
+}
+
+/**
+ * Lists what an SMS read did on the Notifications screen (when `db` is given), then shows a phone notification.
+ * Returns false when no phone notification was sent (setting off, no permission, nothing new)
+ * so the caller can fall back to an in-app toast.
+ */
+export async function notifySmsImport(r: ImportResult, db?: SQLiteDatabase): Promise<boolean> {
+  const s = getSettings();
+  const msg = smsImportMessage(r, s.currency);
+  if (!msg) return false;
+  const { title, body, url } = msg;
+  const nid = db ? await addNotification(db, { kind: 'sms', title, body, url }) : undefined;
+  if (!s.smsNotify) return false;
+  try {
+    if (!(await Notifications.getPermissionsAsync()).granted) return false;
+  } catch {
+    return false;
+  }
   try {
     await Notifications.scheduleNotificationAsync({
-      content: { title, body, data: { url: SMS_NOTIFY_URL } },
+      content: { title, body, data: { url, kind: 'sms', nid } satisfies NotifData },
       trigger: Platform.OS === 'android' ? { channelId: CHANNEL } : null,
     });
     return true;
@@ -196,11 +230,11 @@ export async function notifySmsImport(r: ImportResult): Promise<boolean> {
   }
 }
 
-/** Opens the screen a tapped notification points to. Returns an unsubscribe function. */
-export function onNotificationTap(open: (url: string) => void): () => void {
+/** Opens the screen a tapped notification points to (and hands over the notification). Returns an unsubscribe function. */
+export function onNotificationTap(open: (url: string, n: Notifications.Notification) => void): () => void {
   const handle = (res: Notifications.NotificationResponse | null) => {
     const url = res?.notification.request.content.data?.url;
-    if (typeof url === 'string' && url.startsWith('/')) open(url);
+    if (res && typeof url === 'string' && url.startsWith('/')) open(url, res.notification);
   };
   // the tap that launched the app
   Notifications.getLastNotificationResponseAsync()
@@ -211,5 +245,36 @@ export function onNotificationTap(open: (url: string) => void): () => void {
     })
     .catch(() => {});
   const sub = Notifications.addNotificationResponseReceivedListener(handle);
+  return () => sub.remove();
+}
+
+/**
+ * Puts a phone notification on the Notifications screen: reminders that fired while the app
+ * was closed / open. Only ours (they carry kind + nid); the same nid is listed once.
+ */
+export async function captureNotification(db: SQLiteDatabase, n: Notifications.Notification): Promise<string | null> {
+  const c = n.request.content;
+  const data = (c.data ?? {}) as NotifData;
+  if (!data.kind || !data.nid || !c.title) return null;
+  await addNotification(db, { id: data.nid, kind: data.kind, title: c.title, body: c.body ?? null, url: data.url ?? null, created_at: n.date || Date.now() });
+  return data.nid;
+}
+
+/** On app open: list reminders still in the phone's tray, and reminders whose time came while the app was closed. */
+export async function syncNotificationList(db: SQLiteDatabase) {
+  try {
+    const shown = await Notifications.getPresentedNotificationsAsync();
+    for (const n of shown) await captureNotification(db, n);
+  } catch {
+    // not supported here (web)
+  }
+  await addDueReminders(db, Date.now(), getSettings().currency, formatMoney);
+}
+
+/** Phone notifications shown while the app is open go on the list too. Returns an unsubscribe function. */
+export function onNotificationShown(db: SQLiteDatabase): () => void {
+  const sub = Notifications.addNotificationReceivedListener((n) => {
+    captureNotification(db, n).catch(() => {});
+  });
   return () => sub.remove();
 }

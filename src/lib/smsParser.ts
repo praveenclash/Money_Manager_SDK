@@ -177,6 +177,8 @@ function cleanMerchant(s: string | undefined): string | undefined {
   // drop company suffixes that banks truncate
   m = m.replace(/\b(pvt|private|ltd|limited|lim|llp|inc)\b\.?/gi, '').trim();
   if (!m || m.length < 2 || /^\d+$/.test(m)) return undefined;
+  // a currency word is never the payee ("credited by Rs.500")
+  if (/^(rs|inr|rupees?)$/i.test(m)) return undefined;
   // VPA → readable name: "swiggy.upi@axisbank" → "swiggy"
   if (m.includes('@')) m = m.split('@')[0].replace(/[._-]?(upi|pay|payu|razorpay)$/i, '').replace(/[._]/g, ' ');
   return m
@@ -212,8 +214,12 @@ function findMerchant(body: string, kind: 'debit' | 'credit'): string | undefine
   } else {
     const vpa = body.match(/(?:from|by|vpa)\s+([a-z0-9._-]+@[a-z]+)/i);
     if (vpa) return cleanMerchant(vpa[1]);
-    const from = body.match(new RegExp(`(?:from|by)\\s+([A-Za-z][A-Za-z0-9 &.'_-]{1,40}?)${MERCHANT_STOP}`, 'i'));
-    if (from && !/^(a\/?c|account|your|xx|neft|imps|upi)/i.test(from[1])) return cleanMerchant(from[1]);
+    // IOB: "credited by Rs.1,111.00 … by UPI ref no … from RAVI": skip the amount / channel words, take the name
+    const fromRe = new RegExp(`(?:\\bfrom|\\bby)\\s+([A-Za-z][A-Za-z0-9 &.'_-]{1,40}?)${MERCHANT_STOP}`, 'gi');
+    let from: RegExpExecArray | null;
+    while ((from = fromRe.exec(body))) {
+      if (!/^(a\/?c|account|your|xx|neft|imps|upi|rs|inr|rupees?)\b/i.test(from[1])) return cleanMerchant(from[1]);
+    }
   }
   return undefined;
 }

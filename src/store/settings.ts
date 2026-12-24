@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import type { SQLiteDatabase } from 'expo-sqlite';
 import type { AccentKey, BarStyle, BodyStrength, BodyStyle, FooterStyle } from '@/theme';
+import type { BackupEvery } from '@/lib/backupSchedule';
 import type { GoogleUser } from '@/lib/google';
 import type { FontChoice, TextSize } from '@/theme/fonts';
 
@@ -73,9 +74,21 @@ export type Settings = {
   authUser: GoogleUser | null;
   /** User chose to use the app without signing in. */
   authSkipped: boolean;
-  /** Upload a backup to Google Drive once a day. */
+  /** Upload a backup to Google Drive on the schedule below. */
   driveAutoBackup: boolean;
+  /** Auto backup schedule (src/lib/backupSchedule.ts): how often, which weekday / date, what time. */
+  driveBackupEvery: BackupEvery;
+  /** 0 = Sunday … 6 = Saturday. */
+  driveBackupWeekday: number;
+  /** 1–28, or 0 = last day of the month. */
+  driveBackupMonthDay: number;
+  driveBackupHour: number;
+  driveBackupMinute: number;
   driveLastBackup: number;
+  /** Drive backup file's modifiedTime as this phone last wrote / restored it. A different value = another phone (or an earlier install) wrote it. */
+  driveSeenModified: string;
+  /** modifiedTime of a Drive backup we already offered to restore (asked once, auto backup stays paused). */
+  driveAskedFor: string;
   /** Google Sheets sync (Apps Script /exec link or a shared sheet link). */
   sheetUrl: string;
   sheetSecret: string;
@@ -130,7 +143,14 @@ const DEFAULTS: Omit<Settings, 'loaded'> = {
   authUser: null,
   authSkipped: false,
   driveAutoBackup: true,
+  driveBackupEvery: 'daily',
+  driveBackupWeekday: 1,
+  driveBackupMonthDay: 1,
+  driveBackupHour: 2,
+  driveBackupMinute: 0,
   driveLastBackup: 0,
+  driveSeenModified: '',
+  driveAskedFor: '',
   sheetUrl: '',
   sheetSecret: '',
   sheetSend: true,

@@ -1,7 +1,7 @@
 import type { SQLiteDatabase } from 'expo-sqlite';
 import { randomUUID } from 'expo-crypto';
 
-const DB_VERSION = 5;
+const DB_VERSION = 8;
 
 /** v2: savings goals, account order, and ids of sheet rows the user deleted (so a refresh does not bring them back). */
 const SCHEMA_V2 = `
@@ -396,6 +396,39 @@ export async function seedDefaults(db: SQLiteDatabase) {
 }
 
 /** SQLiteProvider onInit: runs before any screen renders. */
+/** In-app notification list: what the app told the user, with the screen each one opens. Kept on this phone only. */
+export const SCHEMA_V7 = `
+CREATE TABLE IF NOT EXISTS notifications (
+  id TEXT PRIMARY KEY NOT NULL,
+  kind TEXT NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT,
+  url TEXT,
+  created_at INTEGER NOT NULL,
+  read_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_notif_created ON notifications(created_at);
+`;
+
+/** Idempotent: safe when a migration is run again. */
+async function migrateV7(db: SQLiteDatabase) {
+  await db.execAsync(SCHEMA_V7);
+  const cols = (await db.getAllAsync<{ name: string }>('PRAGMA table_info(accounts)')).map((c) => c.name);
+  // the bank SMS that gave sms_balance (its own entry is already inside that balance)
+  if (!cols.includes('sms_balance_hash')) await db.execAsync('ALTER TABLE accounts ADD COLUMN sms_balance_hash TEXT');
+  // 1 = balance = last bank SMS balance + entries after it (bank / wallet accounts)
+  if (!cols.includes('balance_from_sms')) await db.execAsync('ALTER TABLE accounts ADD COLUMN balance_from_sms INTEGER NOT NULL DEFAULT 1');
+}
+
+/**
+ * v8: a deleted notification is kept as a hidden row (deleted_at) until it ages out, so a reminder
+ * that is still due, or still in the phone's tray, is not listed again after the user deleted it.
+ */
+async function migrateV8(db: SQLiteDatabase) {
+  const cols = (await db.getAllAsync<{ name: string }>('PRAGMA table_info(notifications)')).map((c) => c.name);
+  if (!cols.includes('deleted_at')) await db.execAsync('ALTER TABLE notifications ADD COLUMN deleted_at INTEGER');
+}
+
 export async function migrateDb(db: SQLiteDatabase) {
   const row = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
   const current = row?.user_version ?? 0;
@@ -413,6 +446,11 @@ export async function migrateDb(db: SQLiteDatabase) {
   // v4: sub-categories for every default category (EMI ones came with v3; do not bring back ones the user deleted)
   if (current === 3) await seedSubcategories(db, ['EMI & Loans']);
   if (current < 5) await migrateV5(db);
+  // v6: smsExists also looks up transactions.sms_hash
+  if (current < 6) await db.execAsync('CREATE INDEX IF NOT EXISTS idx_txn_sms_hash ON transactions(sms_hash)');
+  // v7: in-app notification list (Notifications screen) + account balance from bank SMS
+  if (current < 7) await migrateV7(db);
+  if (current < 8) await migrateV8(db);
 
   await db.execAsync(`PRAGMA user_version = ${DB_VERSION}`);
 }

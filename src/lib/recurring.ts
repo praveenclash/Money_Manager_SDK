@@ -43,7 +43,7 @@ export async function skipRecurring(db: SQLiteDatabase, r: Recurring) {
 /** Saves a bill and (re)schedules its reminder. */
 export async function saveBill(db: SQLiteDatabase, r: Partial<Recurring> & { title: string; amount: number; next_date: number }) {
   await cancelNotification(r.notification_id);
-  const notificationId = (r.active ?? 1) ? await scheduleBillReminder({ title: r.title, amount: r.amount, next_date: r.next_date, remind_days_before: r.remind_days_before ?? 1 }) : null;
+  const notificationId = (r.active ?? 1) ? await scheduleBillReminder({ id: r.id, title: r.title, amount: r.amount, next_date: r.next_date, remind_days_before: r.remind_days_before ?? 1 }) : null;
   return saveRecurring(db, { ...r, notification_id: notificationId });
 }
 

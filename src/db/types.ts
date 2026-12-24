@@ -1,6 +1,22 @@
 export type TxnType = 'expense' | 'income' | 'transfer';
 export type TxnSource = 'manual' | 'sms' | 'recurring' | 'sheet';
 export type PaymentMode = 'upi' | 'card' | 'netbanking' | 'cash' | 'other';
+
+/** Notifications screen: sms = bank SMS read, budget = budget alert, bill / lend = reminders, backup / sheet = sync. */
+export type NotifKind = 'sms' | 'budget' | 'bill' | 'lend' | 'backup' | 'sheet';
+
+export type AppNotification = {
+  id: string;
+  kind: NotifKind;
+  title: string;
+  body: string | null;
+  /** Screen it opens, e.g. /transaction/abc, /budgets, /lent. */
+  url: string | null;
+  created_at: number;
+  read_at: number | null;
+  /** Hidden from the list (kept so the same reminder is not added back). */
+  deleted_at?: number | null;
+};
 export type AccountType = 'bank' | 'cash' | 'card' | 'wallet';
 export type CategoryType = 'expense' | 'income';
 export type Frequency = 'daily' | 'weekly' | 'monthly' | 'yearly';
@@ -18,6 +34,10 @@ export type Account = {
   archived: number;
   sms_balance: number | null;
   sms_balance_at: number | null;
+  /** The bank SMS that gave sms_balance. */
+  sms_balance_hash?: string | null;
+  /** 1 = the balance follows the last bank SMS balance (+ entries after it). Not for cards. */
+  balance_from_sms?: number;
   created_at: number;
   sort: number;
 };
