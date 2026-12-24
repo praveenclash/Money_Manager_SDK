@@ -8,7 +8,7 @@ import dayjs from 'dayjs';
 import { useTheme, withAlpha } from '@/theme';
 import { useSettings } from '@/store/settings';
 import { useDbQuery, useNow } from '@/hooks/useDbQuery';
-import { categoryTotals, dailyTotals, listAccounts, listBudgets, listRecurring, listSms, listTxns, summary } from '@/db/repo';
+import { categoryTotals, dailyTotals, lendingSummary, listAccounts, listBudgets, listRecurring, listSms, listTxns, summary } from '@/db/repo';
 import { monthPeriod, shiftPeriod, change, type Period } from '@/lib/format';
 import { smsSupported } from '@/lib/smsImport';
 import { usePullRefresh } from '@/components/PullRefresh';
@@ -35,7 +35,7 @@ export default function Home() {
   const { data } = useDbQuery(
     async (db) => {
       const prev = shiftPeriod(period, -1, startDay);
-      const [sum, prevSum, cats, days, recent, accounts, budgets, bills, pending, upcoming] = await Promise.all([
+      const [sum, prevSum, cats, days, recent, accounts, budgets, bills, pending, upcoming, lent] = await Promise.all([
         summary(db, period.from, period.to),
         summary(db, prev.from, prev.to),
         categoryTotals(db, period.from, period.to),
@@ -46,8 +46,9 @@ export default function Home() {
         listRecurring(db),
         listSms(db, ['pending'], 500),
         listSms(db, ['upcoming'], 5),
+        lendingSummary(db),
       ]);
-      return { sum, prevSum, cats, days, recent, accounts, budgets, bills, pending: pending.length, upcoming };
+      return { sum, prevSum, cats, days, recent, accounts, budgets, bills, pending: pending.length, upcoming, lent };
     },
     [period.from, period.to],
     null,
@@ -133,6 +134,21 @@ export default function Home() {
               <View style={{ flex: 1 }}>
                 <T v="label">{data.pending} bank SMS to review</T>
                 <T v="small">Tap to confirm, edit or ignore</T>
+              </View>
+              <Icon name="chevron-right" color={t.textMuted} />
+            </Card>
+          ) : null}
+
+          {data && data.lent.due > 0 ? (
+            <Card onPress={() => router.push('/lent')} style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+              <IconCircle icon="hand-coin" color={data.lent.overdue ? t.danger : t.primary} />
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <T v="label" numberOfLines={1}>
+                  {fmt(data.lent.due)} to collect
+                </T>
+                <T v="small" numberOfLines={1}>
+                  {data.lent.people} {data.lent.people === 1 ? 'person owes' : 'people owe'} you{data.lent.overdue ? ` · ${data.lent.overdue} reminder${data.lent.overdue === 1 ? '' : 's'} due` : ''}
+                </T>
               </View>
               <Icon name="chevron-right" color={t.textMuted} />
             </Card>

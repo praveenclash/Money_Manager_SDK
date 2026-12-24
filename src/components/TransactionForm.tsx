@@ -4,16 +4,18 @@ import { TextInput } from './AppText';
 import { router } from 'expo-router';
 import { useSQLiteContext } from 'expo-sqlite';
 import dayjs from 'dayjs';
-import * as Haptics from 'expo-haptics';
+import { buzz } from '@/lib/haptics';
 import { useTheme } from '@/theme';
 import { useDbQuery } from '@/hooks/useDbQuery';
-import { deleteTxn, findSmsTwins, getTxn, listAccounts, listCategories, normMerchant, recategorizeMerchant, saveCategory, saveTxn, upsertRule } from '@/db/repo';
+import { deleteTxn, findSmsTwins, getTxn, listAccounts, listCategories, listPayees, normMerchant, recategorizeMerchant, saveCategory, saveTxn, upsertRule, type Payee } from '@/db/repo';
 import type { PaymentMode, Transaction, TxnType } from '@/db/types';
 import { PAYMENT_MODES } from '@/lib/format';
 import { evalAmount } from '@/lib/calc';
 import { checkBudgetAlerts } from '@/lib/notify';
 import { Button, Card, Chip, ChipRow, Input, Screen, Segmented, Sheet, SwitchRow, T, toast } from './ui';
 import { CategoryGrid, DateTimeField, useMoney } from './finance';
+import { CalculatorSheet } from './Calculator';
+import { PayeeField } from './PayeeField';
 
 export function TransactionForm({ id, initialType }: { id?: string; initialType?: TxnType }) {
   const t = useTheme();
@@ -24,6 +26,7 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
   const [original, setOriginal] = useState<Transaction | null>(null);
   const [type, setType] = useState<TxnType>(initialType ?? 'expense');
   const [amountText, setAmountText] = useState('');
+  const [calcOpen, setCalcOpen] = useState(false);
   const [categorySel, setCategoryId] = useState<string | null>(null);
   const [accountSel, setAccountId] = useState<string | null>(null);
   const [toAccountId, setToAccountId] = useState<string | null>(null);
@@ -43,15 +46,8 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
 
   const { data } = useDbQuery(
     async (db) => {
-      const [cats, accs, merchants] = await Promise.all([
-        listCategories(db),
-        listAccounts(db),
-        db.getAllAsync<{ merchant: string; category_id: string | null }>(
-          `SELECT merchant, category_id FROM transactions WHERE merchant IS NOT NULL AND merchant != ''
-           GROUP BY lower(merchant) ORDER BY MAX(date) DESC LIMIT 40`,
-        ),
-      ]);
-      return { cats, accs, merchants };
+      const [cats, accs, payees] = await Promise.all([listCategories(db), listAccounts(db), listPayees(db)]);
+      return { cats, accs, payees };
     },
     [],
     null,
@@ -66,6 +62,11 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
         toast('Transaction not found', 'error');
         if (router.canGoBack()) router.back();
         else router.replace('/');
+        return;
+      }
+      // Money-reminder rows are edited on the Money reminders screen, which keeps the reminder in step.
+      if (x.lending_id) {
+        router.replace('/lent');
         return;
       }
       setOriginal(x);
@@ -132,11 +133,17 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
 
   const amount = evalAmount(amountText);
   const isExpr = /[+\-*/x]/i.test(amountText.replace(/^-/, ''));
-  const merchantSuggestions = useMemo(() => {
-    const q = merchant.trim().toLowerCase();
-    const list = data?.merchants ?? [];
-    return (q ? list.filter((m) => m.merchant.toLowerCase().includes(q) && m.merchant.toLowerCase() !== q) : list).slice(0, 8);
-  }, [merchant, data]);
+  // merchant / payer names used before for this type (Swiggy, Raju Tea Stall…), most used first
+  const payees = useMemo(() => (data?.payees ?? []).filter((p) => p.type === type), [data, type]);
+  /** Tapped a name used before: link this entry to it (category; for a new entry also account + mode). */
+  const pickPayee = (p: Payee) => {
+    setMerchant(p.name);
+    if (p.category_id && cats.some((c) => c.id === p.category_id)) setCategoryId(p.category_id);
+    if (!id) {
+      if (p.account_id && data?.accs.some((a) => a.id === p.account_id)) setAccountId(p.account_id);
+      setMode(p.payment_mode);
+    }
+  };
 
   const categoryChangedForMerchant = !!original && !!merchant.trim() && original.category_id !== categoryId && type === 'expense';
 
@@ -189,7 +196,7 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
           }
         }
       }
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      buzz.success();
       checkBudgetAlerts(db).catch(() => {});
       toast(id ? 'Saved' : `${type === 'income' ? 'Income' : type === 'transfer' ? 'Transfer' : 'Expense'} of ${fmt(amount)} added`);
       if (another) {
@@ -248,13 +255,14 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
             placeholder="0"
             placeholderTextColor={t.textFaint}
             keyboardType={isExpr ? 'default' : 'decimal-pad'}
-            strip={/[^0-9.,+\-*/x×÷ ()]/gi}
+            strip={/[^0-9.,+\-*/() ]/g}
             autoFocus={!id}
             style={{ fontSize: 40, fontWeight: '800', color: typeColor, minWidth: 80, textAlign: 'center', paddingVertical: 4 }}
           />
         </View>
         {isExpr ? <T v="small">= {amount != null ? fmt(amount, { decimals: true }) : 'invalid'}</T> : <T v="tiny">Tip: type 120+45 to add up</T>}
         <ChipRow>
+          <Chip label="Calculator" icon="calculator-variant" onPress={() => setCalcOpen(true)} />
           {['+', '-', '*', '/'].map((op) => (
             <Chip key={op} label={op === '*' ? '×' : op === '/' ? '÷' : op} onPress={() => setAmountText((s) => s + op)} />
           ))}
@@ -263,6 +271,7 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
           ))}
         </ChipRow>
       </Card>
+      <CalculatorSheet visible={calcOpen} initial={amountText} onClose={() => setCalcOpen(false)} onUse={(v) => setAmountText(String(v))} />
 
       {type !== 'transfer' ? (
         <Card style={{ gap: 10 }}>
@@ -342,22 +351,16 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
         <DateTimeField value={date} onChange={setDate} />
         {type !== 'transfer' ? (
           <>
-            <Input label={type === 'income' ? 'From (payer)' : 'Merchant / payee'} icon="store-outline" placeholder="e.g. Swiggy, Raju Tea Stall" value={merchant} onChangeText={setMerchant} />
-            {merchantSuggestions.length ? (
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }} keyboardShouldPersistTaps="handled">
-                {merchantSuggestions.map((m) => (
-                  <Chip
-                    key={m.merchant}
-                    label={m.merchant}
-                    icon="history"
-                    onPress={() => {
-                      setMerchant(m.merchant);
-                      if (m.category_id && cats.some((c) => c.id === m.category_id)) setCategoryId(m.category_id);
-                    }}
-                  />
-                ))}
-              </ScrollView>
-            ) : null}
+            <PayeeField
+              label={type === 'income' ? 'From (payer)' : 'Merchant / payee'}
+              placeholder="e.g. Swiggy, Raju Tea Stall"
+              value={merchant}
+              onChangeText={setMerchant}
+              payees={payees}
+              onPick={pickPayee}
+              onUseAmount={!amountText.trim() ? (v) => setAmountText(String(v)) : undefined}
+              accountName={(aid) => data.accs.find((a) => a.id === aid)?.name}
+            />
           </>
         ) : null}
         <Input label="Note" icon="note-text-outline" placeholder="Optional" value={note} onChangeText={setNote} multiline />

@@ -24,11 +24,21 @@ export function useMoney() {
 export function TxnRow({ t, onPress, onLongPress }: { t: TxnView; onPress?: () => void; onLongPress?: () => void }) {
   const th = useTheme();
   const { fmt } = useMoney();
-  const color = t.type === 'income' ? th.income : t.type === 'transfer' ? th.transfer : th.expense;
-  const icon = t.type === 'transfer' ? 'bank-transfer' : (t.category_icon ?? 'help-circle-outline');
-  const iconColor = t.type === 'transfer' ? th.transfer : (t.category_color ?? '#94A3B8');
-  const title = t.type === 'transfer' ? `${t.account_name ?? 'Account'} → ${t.to_account_name ?? 'Account'}` : t.merchant || t.category_name || 'Uncategorised';
-  const sub = [t.type === 'transfer' ? 'Transfer' : t.merchant ? t.category_name : t.note, t.account_name && t.type !== 'transfer' ? t.account_name : null, timeLabel(t.date)]
+  // Money reminder rows: money lent out of an account, or got back into one.
+  const lend = t.lending_id ? (t.account_id ? 'out' : 'back') : null;
+  const color = lend ? (lend === 'back' ? th.income : th.transfer) : t.type === 'income' ? th.income : t.type === 'transfer' ? th.transfer : th.expense;
+  const icon = lend ? (lend === 'back' ? 'hand-coin' : 'account-arrow-right') : t.type === 'transfer' ? 'bank-transfer' : (t.category_icon ?? 'help-circle-outline');
+  const iconColor = lend ? color : t.type === 'transfer' ? th.transfer : (t.category_color ?? '#94A3B8');
+  const title = lend
+    ? `${lend === 'out' ? 'Lent to' : 'Got back from'} ${t.merchant ?? 'someone'}`
+    : t.type === 'transfer'
+      ? `${t.account_name ?? 'Account'} → ${t.to_account_name ?? 'Account'}`
+      : t.merchant || t.category_name || 'Uncategorised';
+  const sub = [
+    lend ? `Money reminder · ${(lend === 'out' ? t.account_name : t.to_account_name) ?? 'Account'}` : t.type === 'transfer' ? 'Transfer' : t.merchant ? t.category_name : t.note,
+    t.account_name && t.type !== 'transfer' ? t.account_name : null,
+    timeLabel(t.date),
+  ]
     .filter(Boolean)
     .join(' · ');
   return (
@@ -43,7 +53,7 @@ export function TxnRow({ t, onPress, onLongPress }: { t: TxnView; onPress?: () =
         </T>
       </View>
       <View style={{ alignItems: 'flex-end', gap: 2, flexShrink: 0, maxWidth: '45%' }}>
-        <Text style={{ color, fontWeight: '700', fontSize: 15 }} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.7}>{fmt(t.type === 'expense' ? -t.amount : t.amount, { sign: t.type === 'income' })}</Text>
+        <Text style={{ color, fontWeight: '700', fontSize: 15 }} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.7}>{fmt(t.type === 'expense' || lend === 'out' ? -t.amount : t.amount, { sign: t.type === 'income' || lend === 'back' })}</Text>
         <View style={{ flexDirection: 'row', gap: 4, alignItems: 'center' }}>
           {t.source === 'sms' ? <Icon name="message-processing-outline" size={12} color={th.textFaint} /> : null}
           {t.source === 'recurring' ? <Icon name="repeat" size={12} color={th.textFaint} /> : null}

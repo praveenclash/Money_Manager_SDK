@@ -27,7 +27,7 @@ import { Text, TextInput } from './AppText';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { BlurView } from 'expo-blur';
-import * as Haptics from 'expo-haptics';
+import { buzz } from '@/lib/haptics';
 import Svg, { Defs, RadialGradient, Rect, Stop } from 'react-native-svg';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { create } from 'zustand';
@@ -42,7 +42,7 @@ export function Icon({ name, size = 20, color }: { name: string; size?: number; 
 }
 
 export const tapFeedback = () => {
-  Haptics.selectionAsync().catch(() => {});
+  buzz.select();
 };
 
 /* ------------------------------------------------------------------ */
@@ -618,7 +618,7 @@ export function Segmented<K extends string>({ options, value, onChange }: { opti
   );
 }
 
-export function Input({ label, icon, style, ...rest }: TextInputProps & { label?: string; icon?: string }) {
+export function Input({ label, icon, right, style, ...rest }: TextInputProps & { label?: string; icon?: string; right?: React.ReactNode }) {
   const t = useTheme();
   const [focused, setFocused] = useState(false);
   return (
@@ -650,6 +650,7 @@ export function Input({ label, icon, style, ...rest }: TextInputProps & { label?
             rest.onBlur?.(e);
           }}
         />
+        {right}
       </View>
     </View>
   );
@@ -809,7 +810,7 @@ const useToastStore = create<{ msg: ToastMsg | null; show: (text: string, kind?:
 }));
 
 export const toast = (text: string, kind: ToastMsg['kind'] = 'success') => {
-  if (kind === 'error') Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => {});
+  if (kind === 'error') buzz.error();
   useToastStore.getState().show(text, kind);
 };
 

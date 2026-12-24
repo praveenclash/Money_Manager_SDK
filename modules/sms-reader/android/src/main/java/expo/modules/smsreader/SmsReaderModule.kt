@@ -3,6 +3,7 @@ package expo.modules.smsreader
 import android.Manifest
 import android.app.NotificationManager
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -122,6 +123,18 @@ class SmsReaderModule : Module() {
         .putStringSet(SmsBackgroundPrefs.BLOCKED, options.blocked.toSet())
         .putString(SmsBackgroundPrefs.OPEN_URL, options.openUrl)
         .apply()
+      // Off (alerts off or battery saver on): disable the receiver itself, so Android
+      // does not start the app process at all when an SMS comes in.
+      try {
+        val pm = context.packageManager
+        val receiver = ComponentName(context, SmsNotifyReceiver::class.java)
+        val want = if (options.enabled) PackageManager.COMPONENT_ENABLED_STATE_DEFAULT else PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+        if (pm.getComponentEnabledSetting(receiver) != want) {
+          pm.setComponentEnabledSetting(receiver, want, PackageManager.DONT_KILL_APP)
+        }
+      } catch (_: Exception) {
+        // keep the SharedPreferences switch as the fallback
+      }
     }
 
     /** Removes the closed-app SMS notifications once JS has imported those SMS. */

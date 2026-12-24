@@ -1,0 +1,6 @@
+[
+    {
+        "merged": "expo.modules.smsreader.sms-reader-release-11:/drawable-v21/notification_action_background.xml",
+        "source": "expo.modules.smsreader.sms-reader-core-1.17.0-3:/drawable-v21/notification_action_background.xml"
+    }
+]

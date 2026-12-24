@@ -1,0 +1,9 @@
+expo.modules.smsreader.sms-reader-pngs-0 D:\cpaas\money_manager\modules\sms-reader\android\build\generated\res\pngs\release
+expo.modules.smsreader.sms-reader-updated_navigation_xml-1 D:\cpaas\money_manager\modules\sms-reader\android\build\generated\updated_navigation_xml\release
+expo.modules.smsreader.sms-reader-mergeReleaseResources-2 D:\cpaas\money_manager\modules\sms-reader\android\build\intermediates\incremental\release\mergeReleaseResources\merged.dir
+expo.modules.smsreader.sms-reader-mergeReleaseResources-3 D:\cpaas\money_manager\modules\sms-reader\android\build\intermediates\incremental\release\mergeReleaseResources\stripped.dir
+expo.modules.smsreader.sms-reader-release-4 D:\cpaas\money_manager\modules\sms-reader\android\build\intermediates\merged_res\release\mergeReleaseResources
+expo.modules.smsreader.sms-reader-release-5 D:\cpaas\money_manager\modules\sms-reader\android\build\intermediates\packaged_res\release\packageReleaseResources
+expo.modules.smsreader.sms-reader-main-6 D:\cpaas\money_manager\modules\sms-reader\android\src\main\res
+expo.modules.smsreader.sms-reader-release-7 D:\cpaas\money_manager\modules\sms-reader\android\src\release\res
+gradleHome-0 C:\Users\ADMIN\.gradle

@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Animated, Easing, Image, RefreshControl, StyleSheet, View } from 'react-native';
 import { Text } from './AppText';
 import { useSQLiteContext } from 'expo-sqlite';
-import * as Haptics from 'expo-haptics';
+import { buzz } from '@/lib/haptics';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useTheme } from '@/theme';
 import { refreshAll } from '@/lib/refresh';
@@ -31,7 +31,7 @@ export function usePullRefresh(top = 8): PullRefresh {
   const refresh = useCallback(async () => {
     if (running.current) return;
     running.current = true;
-    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+    buzz.impact();
     setMsg(null);
     setBusy(true);
     const started = Date.now();
@@ -47,7 +47,7 @@ export function usePullRefresh(top = 8): PullRefresh {
     running.current = false;
     setBusy(false);
     setMsg(text);
-    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+    buzz.success();
   }, [db]);
 
   const control = <RefreshControl refreshing={false} onRefresh={refresh} colors={[t.primary]} tintColor={t.primary} progressBackgroundColor={t.card} />;

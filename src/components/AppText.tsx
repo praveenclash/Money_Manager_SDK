@@ -62,21 +62,24 @@ export function Text({ style, children, ...rest }: TextProps) {
 /**
  * Android emulator: the laptop keyboard counts as a hardware keyboard, and a
  * number field turns its letter keys into phone-keypad digits (a → 2, w → 1).
- * There we show the normal keyboard and drop the characters the field can't take.
+ * There we show the normal keyboard. On every device, characters a number
+ * field can't take (letters, emoji, pasted text) are dropped as they are typed.
  */
 const c = (Platform.constants ?? {}) as { Fingerprint?: string; Model?: string };
 export const HW_KEYBOARD = Platform.OS === 'android' && /generic|emulator|sdk_gphone|google_sdk|goldfish|ranchu|vbox/i.test(`${c.Fingerprint ?? ''} ${c.Model ?? ''}`);
 
-/** Characters each number keyboard can't type, removed on the emulator. */
+/** Characters each number keyboard field can't take. */
 const STRIP: Partial<Record<KeyboardTypeOptions, RegExp>> = {
   'number-pad': /[^0-9]/g,
   numeric: /[^0-9.,-]/g,
   'decimal-pad': /[^0-9.,]/g,
   'phone-pad': /[^0-9+*#() -]/g,
+  // amount fields that also take a sum, e.g. 500+250
+  'numbers-and-punctuation': /[^0-9.,+\-*/()]/g,
 };
 
 type TextInputProps = ComponentPropsWithRef<typeof RNTextInput> & {
-  /** Characters to remove when typed from a hardware keyboard; defaults by keyboardType. */
+  /** Characters to remove as they are typed; defaults by keyboardType (number fields only). */
   strip?: RegExp;
 };
 
@@ -84,7 +87,7 @@ export function TextInput({ style, strip, keyboardType, onChangeText, ...rest }:
   const { font, scale } = useFontLook();
   // A rejected key leaves the controlled value unchanged; re-render so the field drops it.
   const [, redraw] = useReducer((n: number) => n + 1, 0);
-  const drop = HW_KEYBOARD ? (strip ?? (keyboardType ? STRIP[keyboardType] : undefined)) : undefined;
+  const drop = strip ?? (keyboardType ? STRIP[keyboardType] : undefined);
   const change = drop
     ? (v: string) => {
         const clean = v.replace(drop, '');
@@ -95,7 +98,7 @@ export function TextInput({ style, strip, keyboardType, onChangeText, ...rest }:
   return (
     <RNTextInput
       {...rest}
-      keyboardType={drop ? 'default' : keyboardType}
+      keyboardType={drop && HW_KEYBOARD ? 'default' : keyboardType}
       onChangeText={change}
       style={restyle(style, font, scale, false)}
     />

@@ -13,6 +13,7 @@ import {
   exportAll,
   importAll,
   listAccounts,
+  listPayees,
   listCategories,
   listGoals,
   listTxns,
@@ -34,12 +35,25 @@ import {
   dailyTotals,
   monthlyTotals,
   saveRecurring,
+  saveLending,
+  listLendings,
+  receiveLending,
+  reopenLending,
+  deleteLending,
+  lendingSummary,
+  findSmsMatches,
+  linkSmsToTxn,
+  resetAll,
+  wipeAll,
 } from '../src/db/repo.ts';
+import { pressKey } from '../src/lib/calcKeys.ts';
+import { isExactPayee, rankPayees } from '../src/lib/payees.ts';
 import { importTransactionRows, importTransactionsCsvText, parseCsv, toCsv, transactionTable } from '../src/lib/csv.ts';
 import { processDueRecurring } from '../src/lib/recurring.ts';
 import { compactMoney, formatMoney, roundMoney } from '../src/lib/format.ts';
 import { sheetCsvUrl, sheetLinkKind, syncSheet, sheetSyncDue } from '../src/lib/sheets.ts';
 import { useSettings } from '../src/store/settings.ts';
+import { isSaverOn, saverActive, setPhoneSaver } from '../src/store/battery.ts';
 import { ACCENTS, buildTheme, luminance, mix, type AccentKey, type BarStyle, type BodyStyle, type FooterStyle } from '../src/theme/index.ts';
 import { evalAmount } from '../src/lib/calc.ts';
 import { guessCategory } from '../src/lib/categorize.ts';
@@ -82,7 +96,8 @@ async function main() {
   {
     const db = await freshDb();
     const subTotal = Object.values(DEFAULT_SUBCATEGORIES).reduce((n, l) => n + l.length, 0);
-    eq('fresh db is v4', (await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 4);
+    eq('fresh db is v5', (await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 5);
+    ok('lendings table exists', !!(await db.getFirstAsync(`SELECT 1 FROM sqlite_master WHERE name='lendings'`)));
     eq(`default categories seeded (27 + ${subTotal} sub-categories)`, (await listCategories(db)).length, 27 + subTotal);
     eq('cash account seeded', (await listAccounts(db)).map((a) => a.name), ['Cash']);
     ok('goals table exists', !!(await db.getFirstAsync("SELECT 1 FROM sqlite_master WHERE name='goals'")));
@@ -92,7 +107,8 @@ async function main() {
     await seedDefaults(old);
     await old.execAsync('PRAGMA user_version = 1');
     await migrateDb(old);
-    eq('v1 → v4 upgrade', (await old.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 4);
+    eq('v1 → v5 upgrade', (await old.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 5);
+    ok('upgrade adds transactions.lending_id', (await old.getAllAsync<{ name: string }>('PRAGMA table_info(transactions)')).some((c) => c.name === 'lending_id'));
     eq('upgrade adds EMI types under EMI & Loans', (await old.getFirstAsync<{ n: number }>("SELECT COUNT(*) n FROM categories c JOIN categories p ON p.id = c.parent_id WHERE p.name = 'EMI & Loans'"))?.n, 9);
     eq('accounts.sort added on upgrade', (await listAccounts(old))[0].sort, 0);
     await migrateDb(old);
@@ -465,6 +481,22 @@ async function main() {
 
     await notifySmsImport({ ...emptyRes(), matched: 1, matchedTxns: [{ amount: 20, type: 'expense', merchant: 'We chai' }] });
     ok('notification says it matched', /^Matched your entry: Spent .*20.* · We chai/.test(sent.at(-1).content.title));
+  
+    // The usual case: no bank account set up yet, so a manual UPI entry is saved on the default Cash account.
+    const cashAcc = (await listAccounts(db)).find((x) => x.type === 'cash')!;
+    const cashBefore = cashAcc.balance;
+    const petrol = await saveTxn(db, { type: 'expense', amount: 500, account_id: cashAcc.id, date: D + 5 * H, payment_mode: 'upi', merchant: 'Petrol' });
+    const n0 = await count();
+    r = await processSmsBatch(db, [{ id: 's7', address: 'JX-IOBCHN-S', body: 'Your a/c XXXXX27 debited for payee HP PETROL for Rs. 500.00 on 2026-12-21, ref 535600000007. If not done, SMS BLOCKUPI to 9444394443.-IOB', date: D + 6 * H }]);
+    eq('late SMS for a UPI entry left on Cash → matched, no duplicate', [r.matched, r.added, await count()], [1, 0, n0]);
+    const moved = await getTxn(db, petrol);
+    ok('…entry moved to the bank account from the SMS', !!moved?.account_id && moved.account_id !== cashAcc.id);
+    eq('…cash balance not reduced by a UPI spend', (await listAccounts(db)).find((x) => x.id === cashAcc.id)!.balance, cashBefore);
+    eq('…merchant you typed is kept', moved?.merchant, 'Petrol');
+
+    const cashTea = await saveTxn(db, { type: 'expense', amount: 30, account_id: cashAcc.id, date: D + 7 * H, payment_mode: 'cash' });
+    r = await processSmsBatch(db, [{ id: 's8', address: 'JX-IOBCHN-S', body: 'Your a/c XXXXX27 debited for payee X for Rs. 30.00 on 2026-12-21, ref 535600000008. If not done, SMS BLOCKUPI to 9444394443.-IOB', date: D + 7 * H }]);
+    eq('real cash spend (mode Cash) is still never matched', [r.matched, r.added, (await getTxn(db, cashTea))?.sms_hash ?? null], [0, 1, null]);
   }
 
   section('money maths: totals, balances, reports');
@@ -594,6 +626,166 @@ async function main() {
     await applyFont('system');
     eq('system font', useFontStore.getState().active, 'system');
     eq('settings defaults', [useSettings.getState().fontStyle, useSettings.getState().textSize], ['system', 'default']);
+  }
+
+  section('money reminders: lend 2k from 10k, get it back, balances stay right');
+  {
+    const db = await freshDb();
+    const cash = (await listAccounts(db))[0].id;
+    const bank = await saveAccount(db, { name: 'IOB', type: 'bank', opening_balance: 10000 });
+    const bal = async (id: string) => (await listAccounts(db)).find((a) => a.id === id)!.balance;
+    const total = async () => roundMoney((await listAccounts(db)).reduce((s, a) => s + a.balance, 0));
+    const day = dayjs('2026-12-10T12:00:00').valueOf();
+    const p = { from: dayjs('2026-12-01').valueOf(), to: dayjs('2027-01-01').valueOf() };
+
+    eq('start: bank 10,000', await bal(bank), 10000);
+    const id = await saveLending(db, { person: 'Ravi', amount: 2000, account_id: bank, note: 'bike repair', lent_on: day, remind_at: day + 7 * 864e5 });
+    eq('lend 2,000 → bank 8,000', await bal(bank), 8000);
+    eq('…total balance 8,000 (money in hand)', await total(), 8000);
+    eq('…to collect 2,000 from 1 person', (await lendingSummary(db, day)).due, 2000);
+    const s1 = await summary(db, p.from, p.to);
+    eq('…not counted as expense or income', [s1.income, s1.expense], [0, 0]);
+    eq('…one Activity row: Lent to Ravi', (await listTxns(db)).map((x) => [x.type, x.merchant, x.amount, x.lending_id]), [['transfer', 'Ravi', 2000, id]]);
+
+    eq('edit amount to 2,500 → bank 7,500 (no second row)', (await saveLending(db, { id, person: 'Ravi', amount: 2500, account_id: bank, lent_on: day, remind_at: null }), await bal(bank)), 7500);
+    eq('…still one lent-out row', (await listTxns(db)).length, 1);
+
+    eq('part payment 1,000 → 1,500 still due', await receiveLending(db, id, 1000, bank, day + 864e5), 1500);
+    eq('…bank 8,500', await bal(bank), 8500);
+    eq('got back more than due → only the due part counted', await receiveLending(db, id, 9999, bank, day + 2 * 864e5), 0);
+    eq('…bank back to 10,000', await bal(bank), 10000);
+    ok('…marked paid back', !!(await listLendings(db))[0].settled_at);
+    eq('…nothing to collect', (await lendingSummary(db)).due, 0);
+    const s2 = await summary(db, p.from, p.to);
+    eq('…reports still untouched', [s2.income, s2.expense], [0, 0]);
+    eq('paying again does nothing', await receiveLending(db, id, 100, bank), 0);
+    eq('…bank still 10,000', await bal(bank), 10000);
+
+    await reopenLending(db, id);
+    eq('undo paid back → due again, bank 7,500', [(await lendingSummary(db)).due, await bal(bank)], [2500, 7500]);
+
+    // a money-back row deleted from Activity: the reminder follows
+    await receiveLending(db, id, 500, cash);
+    const backRow = (await listTxns(db)).find((x) => x.lending_id === id && !x.account_id)!;
+    eq('got 500 in cash → cash +500', await bal(cash), 500);
+    await deleteTxn(db, backRow.id);
+    eq('delete that row in Activity → 2,500 due again, cash 0', [(await listLendings(db))[0].returned, await bal(cash)], [0, 0]);
+
+    // SMS: the bank debit alert for the lending links to it instead of adding an expense
+    const m = await findSmsMatches(db, { type: 'expense', amount: 2500, date: day + 3600e3, account_id: bank });
+    eq('bank debit SMS matches the lent-out row', m.map((x) => x.id), [`lend-${id}`]);
+    ok('…link keeps it a lending row', await linkSmsToTxn(db, m[0].id, 'sms-lend-1', { account_id: bank, merchant: 'UPI/RAVI', category_id: null }));
+    const linked = (await listTxns(db)).find((x) => x.id === `lend-${id}`)!;
+    eq('…merchant and account unchanged', [linked.merchant, linked.account_id, linked.type], ['Ravi', bank, 'transfer']);
+    await receiveLending(db, id, 2500, bank, day + 5 * 864e5);
+    const credit = await findSmsMatches(db, { type: 'income', amount: 2500, date: day + 5 * 864e5, account_id: bank });
+    eq('bank credit SMS matches the money-back row', credit.length, 1);
+    ok('…link does not change where the money went', (await linkSmsToTxn(db, credit[0].id, 'sms-lend-2', { account_id: bank }), (await getTxn(db, credit[0].id))!.account_id === null));
+    eq('…bank 10,000 after SMS links', await bal(bank), 10000);
+
+    // just a note: balances never touched
+    const note = await saveLending(db, { person: 'Kumar', amount: 700, account_id: null, lent_on: day, remind_at: null });
+    eq('note-only lending: no row, bank unchanged', [(await listTxns(db)).filter((x) => x.lending_id === note).length, await bal(bank)], [0, 10000]);
+    eq('…but to collect 700', (await lendingSummary(db)).due, 700);
+
+    // delete reminder: balances as if it never happened
+    const id2 = await saveLending(db, { person: 'Anu', amount: 1200, account_id: bank, lent_on: day, remind_at: null });
+    await receiveLending(db, id2, 200, bank);
+    await deleteLending(db, id2);
+    eq('delete reminder → its rows gone, bank 10,000', [(await listTxns(db)).filter((x) => x.lending_id === id2).length, await bal(bank)], [0, 10000]);
+
+    const backup = await exportAll(db);
+    ok('backup includes lendings', Array.isArray((backup.data as Record<string, unknown[]>).lendings) && (backup.data as Record<string, unknown[]>).lendings.length === 2);
+    await wipeAll(db);
+    eq('delete all transactions also clears reminders', (await listLendings(db)).length, 0);
+  }
+
+  section('reset app');
+  {
+    const db = await freshDb();
+    await saveAccount(db, { name: 'HDFC', type: 'bank', opening_balance: 5000 });
+    await saveTxn(db, { type: 'expense', amount: 10, date: Date.now() });
+    await saveLending(db, { person: 'X', amount: 1, account_id: null, lent_on: Date.now(), remind_at: null });
+    await useSettings.getState().set(db, 'userName', 'Test');
+    await resetAll(db);
+    await useSettings.getState().load(db);
+    eq('reset → no transactions', (await listTxns(db)).length, 0);
+    eq('…no reminders', (await listLendings(db)).length, 0);
+    eq('…only the Cash account again', (await listAccounts(db)).map((a) => a.name), ['Cash']);
+    eq('…default categories again', (await listCategories(db)).filter((c) => !c.parent_id).length, 27);
+    eq('…settings back to defaults (signed out)', [useSettings.getState().userName, useSettings.getState().authUser, useSettings.getState().authSkipped], ['', null, false]);
+  }
+
+  section('merchant suggestions: names used before');
+  {
+    const db = await freshDb();
+    const cash = (await listAccounts(db))[0].id;
+    const bank = await saveAccount(db, { name: 'HDFC', type: 'bank', opening_balance: 0 });
+    const cats = await listCategories(db);
+    const food = cats.find((c) => c.type === 'expense' && !c.parent_id)!.id;
+    const other = cats.filter((c) => c.type === 'expense' && !c.parent_id)[1].id;
+    const salary = cats.find((c) => c.type === 'income')!.id;
+    const d = dayjs('2026-12-01T12:00:00').valueOf();
+    for (let i = 0; i < 4; i++) await saveTxn(db, { type: 'expense', amount: 200 + i * 10, date: d + i * 864e5, merchant: i === 3 ? 'swiggy ' : 'Swiggy', category_id: food, account_id: bank, payment_mode: 'upi' });
+    await saveTxn(db, { type: 'expense', amount: 20, date: d, merchant: 'Raju Tea Stall', category_id: other, account_id: cash, payment_mode: 'cash' });
+    await saveTxn(db, { type: 'expense', amount: 20, date: d + 864e5, merchant: 'Raju Tea Stall', category_id: other, account_id: cash, payment_mode: 'cash' });
+    await saveTxn(db, { type: 'expense', amount: 450, date: d + 9 * 864e5, merchant: 'Swiggy Instamart', category_id: food, account_id: bank, payment_mode: 'card' });
+    await saveTxn(db, { type: 'income', amount: 50000, date: d, merchant: 'Acme Pvt Ltd', category_id: salary, account_id: bank, payment_mode: 'netbanking' });
+    await saveTxn(db, { type: 'transfer', amount: 100, date: d, merchant: 'Self', account_id: bank, to_account_id: cash });
+    await saveLending(db, { person: 'Ravi', amount: 500, account_id: cash, lent_on: d, remind_at: null });
+
+    const all = await listPayees(db);
+    const exp = all.filter((p) => p.type === 'expense');
+    eq('one row per name (case / spaces ignored), most used spelling, most used first', exp.map((p) => [p.name, p.uses]), [['Swiggy', 4], ['Raju Tea Stall', 2], ['Swiggy Instamart', 1]]);
+    eq('…values from the latest entry', [exp[0].last_amount, exp[0].account_id, exp[0].payment_mode, exp[0].category_id], [230, bank, 'upi', food]);
+    eq('…with the category name for the row', typeof exp[0].category_name, 'string');
+    eq('income payers kept apart', all.filter((p) => p.type === 'income').map((p) => p.name), ['Acme Pvt Ltd']);
+    eq('transfers and money reminders not listed', all.some((p) => p.name === 'Self' || p.name === 'Ravi'), false);
+
+    const names = (q: string) => rankPayees(exp, q).map((p) => p.name);
+    eq('empty → most used', names(''), ['Swiggy', 'Raju Tea Stall', 'Swiggy Instamart']);
+    eq('"sw" → Swiggy first, then Instamart', names('sw'), ['Swiggy', 'Swiggy Instamart']);
+    eq('"insta" finds a word inside the name', names('insta'), ['Swiggy Instamart']);
+    eq('"tea" → Raju Tea Stall', names('TEA'), ['Raju Tea Stall']);
+    eq('"zomato" → nothing', names('zomato'), []);
+    eq('exact name typed → no need to suggest', [isExactPayee(exp, 'Swiggy'), isExactPayee(exp, 'Swig')], [true, false]);
+  }
+
+  section('battery saver');
+  {
+    const db = await freshDb();
+    await useSettings.getState().load(db);
+    eq('off by default, follows phone saver by default', [useSettings.getState().batterySaver, useSettings.getState().batterySaverAuto], [false, true]);
+    eq(
+      'on = my switch, or phone saver while "follow" is on',
+      [saverActive(false, true, false), saverActive(false, true, true), saverActive(false, false, true), saverActive(true, false, false)],
+      [false, true, false, true],
+    );
+    setPhoneSaver(false);
+    eq('normal phone → saver off', isSaverOn(), false);
+    setPhoneSaver(true);
+    eq("phone's Battery Saver on → app saver on", isSaverOn(), true);
+    await useSettings.getState().set(db, 'batterySaverAuto', false);
+    eq('…unless "follow phone" is off', isSaverOn(), false);
+    setPhoneSaver(false);
+    await useSettings.getState().set(db, 'batterySaver', true);
+    eq('my switch alone turns it on', isSaverOn(), true);
+    await useSettings.getState().load(db);
+    eq('switches are saved', [useSettings.getState().batterySaver, useSettings.getState().batterySaverAuto], [true, false]);
+    await resetAll(db);
+    await useSettings.getState().load(db);
+    eq('reset app → saver off again', isSaverOn(), false);
+  }
+
+  section('calculator keypad');
+  {
+    const keys = (ks: string[]) => ks.reduce((e, k) => pressKey(e, k), '');
+    eq('1 2 0 + 4 5 =', keys(['1', '2', '0', '+', '4', '5', '=']), '165');
+    eq('two operators in a row: last wins', keys(['5', '+', '*', '2', '=']), '10');
+    eq('one dot per number', keys(['1', '.', '.', '5', '+', '.', '5', '=']), '2');
+    eq('back + C', [keys(['1', '2', 'back']), keys(['1', '2', 'C'])], ['1', '']);
+    eq('cannot start with ×', keys(['*', '3']), '3');
+    eq('rounds to paise', keys(['1', '0', '/', '3', '=']), '3.33');
   }
 
   section('calculator');

@@ -1,7 +1,7 @@
 import type { SQLiteDatabase } from 'expo-sqlite';
 import { randomUUID } from 'expo-crypto';
 
-const DB_VERSION = 4;
+const DB_VERSION = 5;
 
 /** v2: savings goals, account order, and ids of sheet rows the user deleted (so a refresh does not bring them back). */
 const SCHEMA_V2 = `
@@ -29,6 +29,35 @@ const SCHEMA_V3 = `
 ALTER TABLE categories ADD COLUMN parent_id TEXT;
 CREATE INDEX IF NOT EXISTS idx_cat_parent ON categories(parent_id);
 `;
+
+/**
+ * v5: money lent to people, with a reminder to collect it back.
+ * Lending money out and getting it back are transfer rows (lending_id set), so account
+ * balances stay right while income / expense reports are not touched.
+ */
+export const SCHEMA_V5 = `
+CREATE TABLE IF NOT EXISTS lendings (
+  id TEXT PRIMARY KEY NOT NULL,
+  person TEXT NOT NULL,
+  amount REAL NOT NULL,
+  returned REAL NOT NULL DEFAULT 0,
+  account_id TEXT,
+  note TEXT,
+  lent_on INTEGER NOT NULL,
+  remind_at INTEGER,
+  notification_id TEXT,
+  settled_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_lendings_open ON lendings(settled_at, remind_at);
+`;
+
+async function migrateV5(db: SQLiteDatabase) {
+  await db.execAsync(SCHEMA_V5);
+  const cols = await db.getAllAsync<{ name: string }>('PRAGMA table_info(transactions)');
+  if (!cols.some((c) => c.name === 'lending_id')) await db.execAsync('ALTER TABLE transactions ADD COLUMN lending_id TEXT');
+  await db.execAsync('CREATE INDEX IF NOT EXISTS idx_txn_lending ON transactions(lending_id)');
+}
 
 type SeedCategory = [name: string, icon: string, color: string];
 /** Sub-category: colour left out = the parent's colour. */
@@ -383,6 +412,7 @@ export async function migrateDb(db: SQLiteDatabase) {
   }
   // v4: sub-categories for every default category (EMI ones came with v3; do not bring back ones the user deleted)
   if (current === 3) await seedSubcategories(db, ['EMI & Loans']);
+  if (current < 5) await migrateV5(db);
 
   await db.execAsync(`PRAGMA user_version = ${DB_VERSION}`);
 }

@@ -61,6 +61,15 @@ export async function cancelNotification(id: string | null | undefined) {
   }
 }
 
+/** Every scheduled reminder (daily, bills, money reminders): used by Reset app. */
+export async function cancelAllNotifications() {
+  try {
+    await Notifications.cancelAllScheduledNotificationsAsync();
+  } catch {
+    // nothing scheduled / not supported
+  }
+}
+
 /** Reminder at 9 AM, `remind_days_before` days before the bill's next date. */
 export async function scheduleBillReminder(r: Pick<Recurring, 'title' | 'amount' | 'next_date' | 'remind_days_before'>): Promise<string | null> {
   const at = dayjs(r.next_date).subtract(r.remind_days_before, 'day').hour(9).minute(0).second(0);
@@ -72,6 +81,30 @@ export async function scheduleBillReminder(r: Pick<Recurring, 'title' | 'amount'
     content: { title: `Bill due: ${r.title}`, body: `${formatMoney(r.amount, currency)} is due ${when}.` },
     trigger: { type: Notifications.SchedulableTriggerInputTypes.DATE, date: at.toDate(), channelId: CHANNEL },
   });
+}
+
+/** Opened when the user taps a money reminder. */
+export const LEND_NOTIFY_URL = '/lent';
+
+/** `Collect ₹500 from Ravi` at the chosen time. Null when the time has passed or notifications are off. */
+export async function scheduleLendReminder(l: { person: string; amount: number; returned: number; note: string | null; remind_at: number | null }): Promise<string | null> {
+  if (!l.remind_at || l.remind_at <= Date.now()) return null;
+  if (!(await ensureNotificationPermission())) return null;
+  const currency = getSettings().currency;
+  const due = formatMoney(l.amount - l.returned, currency);
+  try {
+    return await Notifications.scheduleNotificationAsync({
+      content: {
+        title: `Collect ${due} from ${l.person}`,
+        body: l.note ? `Note: ${l.note}` : 'Money you lent. Tap to mark it received.',
+        data: { url: LEND_NOTIFY_URL },
+      },
+      trigger: { type: Notifications.SchedulableTriggerInputTypes.DATE, date: new Date(l.remind_at), channelId: CHANNEL },
+    });
+  } catch (e) {
+    console.warn('scheduleLendReminder', e);
+    return null;
+  }
 }
 
 /**

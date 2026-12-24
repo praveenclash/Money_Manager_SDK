@@ -63,6 +63,8 @@ export type Transaction = {
   source: TxnSource;
   sms_hash: string | null;
   tags: string | null;
+  /** Set on the transfer rows of a money reminder (money lent out / got back). */
+  lending_id?: string | null;
   created_at: number;
   updated_at: number;
 };
@@ -129,4 +131,21 @@ export type MerchantRuleView = MerchantRule & {
   category_name: string | null;
   category_icon: string | null;
   category_color: string | null;
+};
+
+/** Money lent to someone, to collect back (Money reminders). */
+export type Lending = {
+  id: string;
+  person: string;
+  amount: number;
+  /** Got back so far (part payments). */
+  returned: number;
+  /** Account the money went out of; null = only a note, balances not touched. */
+  account_id: string | null;
+  note: string | null;
+  lent_on: number;
+  remind_at: number | null;
+  notification_id: string | null;
+  settled_at: number | null;
+  created_at: number;
 };

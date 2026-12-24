@@ -9,6 +9,7 @@ import type {
   Category,
   CategoryType,
   Goal,
+  Lending,
   MerchantRuleView,
   PaymentMode,
   Recurring,
@@ -21,6 +22,7 @@ import type {
 } from './types';
 
 import { roundMoney } from '@/lib/format';
+import { seedDefaults, seedSubcategories } from './schema';
 
 const LOCAL_DAY = `strftime('%Y-%m-%d', t.date / 1000, 'unixepoch', 'localtime')`;
 const LOCAL_MONTH = `strftime('%Y-%m', t.date / 1000, 'unixepoch', 'localtime')`;
@@ -320,6 +322,15 @@ export async function saveTxn(db: SQLiteDatabase, t: TxnInput, opts: { silent?: 
 }
 
 export async function deleteTxn(db: SQLiteDatabase, id: string) {
+  // A money-reminder row: keep the reminder in step (lent-out row gone = just a note; money-back row gone = due again).
+  const lend = await db.getFirstAsync<{ lending_id: string; amount: number; account_id: string | null }>(
+    'SELECT lending_id, amount, account_id FROM transactions WHERE id = ? AND lending_id IS NOT NULL',
+    [id],
+  );
+  if (lend) {
+    if (lend.account_id) await db.runAsync('UPDATE lendings SET account_id = NULL WHERE id = ?', [lend.lending_id]);
+    else await db.runAsync('UPDATE lendings SET returned = MAX(0, returned - ?), settled_at = NULL WHERE id = ?', [lend.amount, lend.lending_id]);
+  }
   await db.runAsync('DELETE FROM transactions WHERE id = ?', [id]);
   // Rows from a Google Sheet / an auto-added bill: remember, so a later sync or bill run does not add them back.
   if (id.startsWith('sheet-') || id.startsWith('rec-')) await db.runAsync('INSERT OR REPLACE INTO sync_tombstones (id, at) VALUES (?, ?)', [id, Date.now()]);
@@ -333,8 +344,9 @@ export const SMS_MATCH_WINDOW_MS = 2 * 24 * 60 * 60 * 1000;
 
 /**
  * Entries added by hand (or from a sheet / bill) that a bank SMS could be the alert for:
- * same type and amount, within ±2 days, not linked to an SMS yet, not cash, and not on
- * a different account. Closest date first.
+ * same type and amount, within ±2 days, not linked to an SMS yet, not paid in cash, and not on
+ * a different bank account. An entry paid by UPI / card but left on the default Cash account
+ * still matches (the SMS then moves it to the bank account). Closest date first.
  */
 export async function findSmsMatches(
   db: SQLiteDatabase,
@@ -343,13 +355,16 @@ export async function findSmsMatches(
   const acc = m.account_id ?? null;
   return db.getAllAsync<Transaction>(
     `SELECT * FROM transactions
-     WHERE sms_hash IS NULL AND source != 'sms' AND type = ? AND ABS(amount - ?) < 0.005
+     WHERE sms_hash IS NULL AND source != 'sms' AND ABS(amount - ?) < 0.005
+       AND (type = ?
+         OR (? = 'expense' AND type = 'transfer' AND lending_id IS NOT NULL AND account_id IS NOT NULL)
+         OR (? = 'income' AND type = 'transfer' AND lending_id IS NOT NULL AND account_id IS NULL))
        AND date BETWEEN ? AND ?
        AND payment_mode != 'cash'
-       AND (account_id IS NULL OR account_id NOT IN (SELECT id FROM accounts WHERE type = 'cash'))
-       AND (? IS NULL OR account_id IS NULL OR account_id = ?)
+       AND (? IS NULL OR COALESCE(account_id, to_account_id) IS NULL OR COALESCE(account_id, to_account_id) = ?
+         OR (lending_id IS NULL AND account_id IN (SELECT id FROM accounts WHERE type = 'cash')))
      ORDER BY ABS(date - ?) LIMIT 5`,
-    [m.type, Math.abs(m.amount), m.date - SMS_MATCH_WINDOW_MS, m.date + SMS_MATCH_WINDOW_MS, acc, acc, m.date],
+    [Math.abs(m.amount), m.type, m.type, m.type, m.date - SMS_MATCH_WINDOW_MS, m.date + SMS_MATCH_WINDOW_MS, acc, acc, m.date],
   );
 }
 
@@ -366,13 +381,17 @@ export async function linkSmsToTxn(
 ): Promise<boolean> {
   const r = await db.runAsync(
     `UPDATE transactions SET sms_hash = ?,
-       account_id = COALESCE(account_id, ?),
-       merchant = COALESCE(NULLIF(merchant, ''), ?),
+       account_id = CASE
+         WHEN type = 'transfer' AND lending_id IS NOT NULL THEN account_id
+         -- paid by UPI / card but saved on the default Cash account: the bank SMS shows where it really went
+         WHEN account_id IN (SELECT id FROM accounts WHERE type = 'cash') AND payment_mode != 'cash' THEN COALESCE(?, account_id)
+         ELSE COALESCE(account_id, ?) END,
+       merchant = CASE WHEN lending_id IS NOT NULL THEN merchant ELSE COALESCE(NULLIF(merchant, ''), ?) END,
        category_id = CASE WHEN type = 'transfer' THEN category_id ELSE COALESCE(category_id, ?) END,
        payment_mode = CASE WHEN payment_mode = 'other' AND ? IS NOT NULL THEN ? ELSE payment_mode END,
        updated_at = ?
      WHERE id = ? AND sms_hash IS NULL`,
-    [smsHash, fill.account_id ?? null, fill.merchant?.trim() || null, fill.category_id ?? null, fill.payment_mode ?? null, fill.payment_mode ?? null, Date.now(), txnId],
+    [smsHash, fill.account_id ?? null, fill.account_id ?? null, fill.merchant?.trim() || null, fill.category_id ?? null, fill.payment_mode ?? null, fill.payment_mode ?? null, Date.now(), txnId],
   );
   return r.changes > 0;
 }
@@ -593,6 +612,54 @@ export async function smsCounts(db: SQLiteDatabase) {
 
 export const normMerchant = (m: string) => m.trim().toLowerCase().replace(/\s+/g, ' ');
 
+/** A merchant / payer used before, with what was picked the last time (for the add form's suggestions). */
+export type Payee = {
+  name: string;
+  type: 'expense' | 'income';
+  /** How many entries use this name. */
+  uses: number;
+  last_date: number;
+  last_amount: number;
+  category_id: string | null;
+  account_id: string | null;
+  payment_mode: PaymentMode;
+  category_name: string | null;
+  category_icon: string | null;
+  category_color: string | null;
+};
+
+/**
+ * Every merchant / payer name used so far (case-insensitive), most used first.
+ * Shown in its most used spelling ("Swiggy" over a one-off "SWIGGY"); category,
+ * account, mode and amount come from its latest entry.
+ */
+export async function listPayees(db: SQLiteDatabase, limit = 500) {
+  return db.getAllAsync<Payee>(
+    `WITH base AS (
+       SELECT trim(merchant) AS nm, lower(trim(merchant)) AS k, type, date, amount, category_id, account_id, payment_mode
+       FROM transactions
+       WHERE type IN ('expense', 'income') AND merchant IS NOT NULL AND trim(merchant) != '' AND lending_id IS NULL
+     ),
+     spelling AS (
+       SELECT type, k, nm, ROW_NUMBER() OVER (PARTITION BY type, k ORDER BY COUNT(*) DESC, MAX(date) DESC) AS rn
+       FROM base GROUP BY type, k, nm
+     ),
+     latest AS (
+       SELECT *, COUNT(*) OVER (PARTITION BY type, k) AS uses, ROW_NUMBER() OVER (PARTITION BY type, k ORDER BY date DESC) AS rn
+       FROM base
+     )
+     SELECT s.nm AS name, l.type, l.uses, l.date AS last_date, l.amount AS last_amount, l.category_id, l.account_id, l.payment_mode,
+            c.name AS category_name, c.icon AS category_icon, c.color AS category_color
+     FROM latest l
+     JOIN spelling s ON s.type = l.type AND s.k = l.k AND s.rn = 1
+     LEFT JOIN categories c ON c.id = l.category_id
+     WHERE l.rn = 1
+     ORDER BY l.uses DESC, l.date DESC
+     LIMIT ?`,
+    [limit],
+  );
+}
+
 export async function listRules(db: SQLiteDatabase) {
   return db.getAllAsync<MerchantRuleView>(
     `SELECT r.*, c.name category_name, c.icon category_icon, c.color category_color
@@ -630,7 +697,7 @@ export async function recategorizeMerchant(db: SQLiteDatabase, merchant: string,
 /* Backup / restore                                                     */
 /* ------------------------------------------------------------------ */
 
-const BACKUP_TABLES = ['accounts', 'categories', 'transactions', 'budgets', 'recurring', 'merchant_rules', 'goals', 'settings'] as const;
+const BACKUP_TABLES = ['accounts', 'categories', 'transactions', 'budgets', 'recurring', 'merchant_rules', 'goals', 'lendings', 'settings'] as const;
 
 /** Settings that belong to this phone / login, never taken from (or put in) a backup. */
 const DEVICE_SETTINGS = ['authUser', 'authSkipped', 'driveLastBackup', 'smsLastScan', 'reminderNotificationId', 'appLock', 'sheetLastSync', 'sheetLastStatus', 'sheetLastOk'];
@@ -667,7 +734,7 @@ export async function importAll(db: SQLiteDatabase, backup: { app?: string; data
 
 export async function wipeAll(db: SQLiteDatabase) {
   await db.withTransactionAsync(async () => {
-    for (const t of ['transactions', 'budgets', 'recurring', 'sms_messages', 'merchant_rules']) await db.runAsync(`DELETE FROM ${t}`);
+    for (const t of ['transactions', 'budgets', 'recurring', 'sms_messages', 'merchant_rules', 'lendings']) await db.runAsync(`DELETE FROM ${t}`);
   });
   bumpData();
 }
@@ -712,4 +779,146 @@ export async function isTombstoned(db: SQLiteDatabase, id: string) {
 
 export async function txnExists(db: SQLiteDatabase, id: string) {
   return !!(await db.getFirstAsync('SELECT 1 FROM transactions WHERE id = ?', [id]));
+}
+
+/* ------------------------------------------------------------------ */
+/* Money lent (Money reminders)                                         */
+/* ------------------------------------------------------------------ */
+/*
+ * Lending ₹2,000 from a ₹10,000 account is a transfer out of that account (balance 8,000,
+ * "to collect 2,000"); each amount got back is a transfer into an account. They are not
+ * income or expense, so reports stay right. These rows carry lending_id.
+ */
+
+const lendOutId = (lendingId: string) => `lend-${lendingId}`;
+
+/** Still to collect first (soonest reminder first), then the ones fully paid back. */
+export async function listLendings(db: SQLiteDatabase) {
+  return db.getAllAsync<Lending>(
+    'SELECT * FROM lendings ORDER BY settled_at IS NOT NULL, CASE WHEN settled_at IS NULL THEN COALESCE(remind_at, 9e15) END, settled_at DESC, lent_on DESC',
+  );
+}
+
+export async function getLending(db: SQLiteDatabase, id: string) {
+  return db.getFirstAsync<Lending>('SELECT * FROM lendings WHERE id = ?', [id]);
+}
+
+export type LendingInput = {
+  id?: string;
+  person: string;
+  amount: number;
+  account_id: string | null;
+  note?: string | null;
+  lent_on: number;
+  remind_at: number | null;
+};
+
+/**
+ * Adds or edits a lending and keeps its "lent out" transfer in step.
+ * The amount can't go below what was already got back.
+ */
+export async function saveLending(db: SQLiteDatabase, l: LendingInput): Promise<string> {
+  const id = l.id ?? randomUUID();
+  const now = Date.now();
+  const prev = l.id ? await getLending(db, l.id) : null;
+  const returned = prev?.returned ?? 0;
+  const amount = Math.max(roundMoney(Math.abs(l.amount)), returned);
+  const settled = returned >= amount - 0.005 && returned > 0;
+  const person = l.person.trim();
+  const note = l.note?.trim() || null;
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      `INSERT INTO lendings (id, person, amount, returned, account_id, note, lent_on, remind_at, notification_id, settled_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+       ON CONFLICT(id) DO UPDATE SET person=excluded.person, amount=excluded.amount, account_id=excluded.account_id, note=excluded.note,
+         lent_on=excluded.lent_on, remind_at=excluded.remind_at, settled_at=excluded.settled_at`,
+      [id, person, amount, returned, l.account_id, note, l.lent_on, l.remind_at, prev?.notification_id ?? null, settled ? (prev?.settled_at ?? now) : null, prev?.created_at ?? now],
+    );
+    const txId = lendOutId(id);
+    if (!l.account_id) {
+      await db.runAsync('DELETE FROM transactions WHERE id = ?', [txId]);
+    } else {
+      await db.runAsync(
+        `INSERT INTO transactions (id, type, amount, category_id, account_id, to_account_id, date, note, merchant, payment_mode, source, lending_id, created_at, updated_at)
+         VALUES (?, 'transfer', ?, NULL, ?, NULL, ?, ?, ?, 'other', 'manual', ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET amount=excluded.amount, account_id=excluded.account_id, date=excluded.date, note=excluded.note,
+           merchant=excluded.merchant, updated_at=excluded.updated_at`,
+        [txId, amount, l.account_id, l.lent_on, note, person, id, now, now],
+      );
+    }
+  });
+  bumpData();
+  return id;
+}
+
+export async function setLendingNotification(db: SQLiteDatabase, id: string, notificationId: string | null) {
+  await db.runAsync('UPDATE lendings SET notification_id = ? WHERE id = ?', [notificationId, id]);
+}
+
+/**
+ * Records money got back into an account (null = cash not tracked in an account).
+ * Never more than what is still due. Fully paid back marks it settled. Returns what is still due.
+ */
+export async function receiveLending(db: SQLiteDatabase, id: string, got: number, accountId: string | null, date = Date.now()) {
+  const l = await getLending(db, id);
+  if (!l) return 0;
+  const take = Math.min(roundMoney(Math.abs(got)), roundMoney(l.amount - l.returned));
+  if (take <= 0) return roundMoney(l.amount - l.returned);
+  const returned = roundMoney(l.returned + take);
+  const settled = returned >= l.amount - 0.005;
+  const now = Date.now();
+  await db.withTransactionAsync(async () => {
+    await db.runAsync('UPDATE lendings SET returned = ?, settled_at = ? WHERE id = ?', [returned, settled ? now : null, id]);
+    if (accountId) {
+      await db.runAsync(
+        `INSERT INTO transactions (id, type, amount, category_id, account_id, to_account_id, date, note, merchant, payment_mode, source, lending_id, created_at, updated_at)
+         VALUES (?, 'transfer', ?, NULL, NULL, ?, ?, ?, ?, 'other', 'manual', ?, ?, ?)`,
+        [randomUUID(), take, accountId, date, settled ? 'Paid back in full' : 'Part payment', l.person, id, now, now],
+      );
+    }
+  });
+  bumpData();
+  return roundMoney(l.amount - returned);
+}
+
+/** Undo "got it back": removes the money-back rows, so it is fully due again. */
+export async function reopenLending(db: SQLiteDatabase, id: string) {
+  await db.withTransactionAsync(async () => {
+    await db.runAsync('DELETE FROM transactions WHERE lending_id = ? AND id != ?', [id, lendOutId(id)]);
+    await db.runAsync('UPDATE lendings SET returned = 0, settled_at = NULL WHERE id = ?', [id]);
+  });
+  bumpData();
+}
+
+/** Deletes the reminder and its transfer rows: balances go back to as if it never happened. */
+export async function deleteLending(db: SQLiteDatabase, id: string) {
+  await db.withTransactionAsync(async () => {
+    await db.runAsync("UPDATE sms_messages SET status = 'dismissed', txn_id = NULL WHERE txn_id IN (SELECT id FROM transactions WHERE lending_id = ?)", [id]);
+    await db.runAsync('DELETE FROM transactions WHERE lending_id = ?', [id]);
+    await db.runAsync('DELETE FROM lendings WHERE id = ?', [id]);
+  });
+  bumpData();
+}
+
+/** Totals for the Home card: money still out with people, and how many reminders are due. */
+export async function lendingSummary(db: SQLiteDatabase, now = Date.now()) {
+  const r = await db.getFirstAsync<{ due: number | null; people: number; overdue: number | null }>(
+    'SELECT SUM(amount - returned) due, COUNT(*) people, SUM(CASE WHEN remind_at IS NOT NULL AND remind_at <= ? THEN 1 ELSE 0 END) overdue FROM lendings WHERE settled_at IS NULL',
+    [now],
+  );
+  return { due: roundMoney(r?.due ?? 0), people: r?.people ?? 0, overdue: r?.overdue ?? 0 };
+}
+
+/* ------------------------------------------------------------------ */
+/* Reset                                                                */
+/* ------------------------------------------------------------------ */
+
+/** Everything back to a fresh install: all data and settings removed, default categories + Cash account again. */
+export async function resetAll(db: SQLiteDatabase) {
+  await db.withTransactionAsync(async () => {
+    for (const t of ['transactions', 'budgets', 'recurring', 'sms_messages', 'merchant_rules', 'goals', 'lendings', 'sync_tombstones', 'accounts', 'categories', 'settings'])
+      await db.runAsync(`DELETE FROM ${t}`);
+    await seedDefaults(db);
+    await seedSubcategories(db);
+  });
+  bumpData();
 }

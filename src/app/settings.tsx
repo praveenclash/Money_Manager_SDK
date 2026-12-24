@@ -7,12 +7,14 @@ import { useSQLiteContext } from 'expo-sqlite';
 import * as LocalAuthentication from 'expo-local-authentication';
 import Constants from 'expo-constants';
 import { useSettings } from '@/store/settings';
-import { wipeAll } from '@/db/repo';
-import { cancelNotification, scheduleDailyReminder } from '@/lib/notify';
+import { resetAll, wipeAll } from '@/db/repo';
+import { cancelAllNotifications, cancelNotification, scheduleDailyReminder } from '@/lib/notify';
+import { applyFont } from '@/theme/fonts';
 import { Button, Card, Chip, ChipRow, HeroCard, Icon, Input, Row, Screen, SectionTitle, SwitchRow, T, toast } from '@/components/ui';
 import { Avatar } from '@/components/Avatar';
 import { useDbQuery } from '@/hooks/useDbQuery';
 import { ThemePicker } from '@/components/ThemePicker';
+import { BatterySaverCard } from '@/components/BatterySaverCard';
 import { googleSignOut } from '@/lib/google';
 
 const CURRENCIES = ['₹', '$', '€', '£', 'AED ', 'S$', 'RM '];
@@ -146,6 +148,8 @@ export default function Settings() {
         ) : null}
       </Card>
 
+      <BatterySaverCard />
+
       <Card style={{ gap: 0 }}>
         <SectionTitle title="Data" />
         <Row icon="message-processing-outline" title="SMS auto-import" subtitle="Permissions, review queue" onPress={() => router.push('/sms')} />
@@ -170,6 +174,45 @@ export default function Settings() {
               },
             },
           ])
+        }
+      />
+      <Button
+        title="Reset app"
+        icon="restore-alert"
+        variant="danger"
+        onPress={() =>
+          Alert.alert(
+            'Reset the app?',
+            'Everything on this phone is deleted: transactions, accounts, categories, budgets, bills, goals, money reminders, SMS history and settings. You are signed out and the app starts fresh, like a new install.\n\nThis cannot be undone. Take a backup first!',
+            [
+              { text: 'Cancel', style: 'cancel' },
+              {
+                text: 'Reset',
+                style: 'destructive',
+                onPress: () =>
+                  Alert.alert('Are you sure?', 'All your data will be gone.', [
+                    { text: 'Cancel', style: 'cancel' },
+                    {
+                      text: 'Yes, reset',
+                      style: 'destructive',
+                      onPress: async () => {
+                        try {
+                          await cancelAllNotifications();
+                          await googleSignOut().catch(() => {});
+                          await resetAll(db);
+                          await applyFont('system');
+                          // settings table is empty now: the store falls back to defaults (signed out → sign-in screen)
+                          await s.load(db);
+                          toast('App reset');
+                        } catch (e) {
+                          toast(`Reset failed: ${(e as Error).message}`, 'error');
+                        }
+                      },
+                    },
+                  ]),
+              },
+            ],
+          )
         }
       />
       <T v="tiny" style={{ textAlign: 'center' }}>

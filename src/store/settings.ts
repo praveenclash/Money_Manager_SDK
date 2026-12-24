@@ -88,6 +88,10 @@ export type Settings = {
   sheetLastSync: number;
   sheetLastStatus: string;
   sheetLastOk: boolean;
+  /** Battery saver: no background SMS alerts, no timers, no haptics / glow. */
+  batterySaver: boolean;
+  /** Turn the saver on by itself while the phone's own Battery Saver is on. */
+  batterySaverAuto: boolean;
 };
 
 const DEFAULTS: Omit<Settings, 'loaded'> = {
@@ -135,6 +139,8 @@ const DEFAULTS: Omit<Settings, 'loaded'> = {
   sheetLastSync: 0,
   sheetLastStatus: '',
   sheetLastOk: true,
+  batterySaver: false,
+  batterySaverAuto: true,
 };
 
 type SettingKey = keyof typeof DEFAULTS;

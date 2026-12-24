@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Alert, SectionList, StyleSheet, View } from 'react-native';
 import { Text } from '@/components/AppText';
 import { router } from 'expo-router';
@@ -15,7 +15,8 @@ import { Backdrop, Chip, ChipRow, contentColumn, EmptyState, TAB_BAR_SPACE, Grad
 import { TxnRow, useMoney } from '@/components/finance';
 import { PeriodPicker } from '@/components/PeriodPicker';
 import { usePullRefresh } from '@/components/PullRefresh';
-import { SwipeRow } from '@/components/SwipeRow';
+import { closeOpenRow, SwipeRow } from '@/components/SwipeRow';
+import type { Theme } from '@/theme';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 type Range = 'month' | 'all';
@@ -33,6 +34,8 @@ export default function Transactions() {
   const [accountId, setAccountId] = useState<string | undefined>();
   const [search, setSearch] = useState('');
   const [filtersOpen, setFiltersOpen] = useState(false);
+  // Search inside the Filters sheet (long category / account lists).
+  const [filterQuery, setFilterQuery] = useState('');
 
   const filter: TxnFilter = {
     from: range === 'month' ? period.from : undefined,
@@ -80,6 +83,15 @@ export default function Transactions() {
 
   const activeFilters = [source, categoryId, accountId].filter(Boolean).length;
 
+  const q = filterQuery.trim().toLowerCase();
+  // The picked one always stays visible, even when it doesn't match.
+  const shownCats = q ? data.cats.filter((c) => c.id === categoryId || c.name.toLowerCase().includes(q)) : data.cats;
+  const shownAccs = q ? data.accs.filter((a) => a.id === accountId || a.name.toLowerCase().includes(q)) : data.accs;
+  const closeFilters = () => {
+    setFiltersOpen(false);
+    setFilterQuery('');
+  };
+
   const onLong = (x: TxnView) =>
     Alert.alert(x.merchant || x.category_name || 'Transaction', fmt(x.amount), [
       { text: 'Edit', onPress: () => edit(x) },
@@ -98,10 +110,16 @@ export default function Transactions() {
 
   /** Always asks first: a swipe alone never deletes. */
   const confirmDelete = (x: TxnView) =>
-    Alert.alert('Delete this transaction?', `${x.merchant || x.category_name || 'Transaction'} · ${fmt(x.amount)}${x.source === 'sms' ? '\nThis bank SMS will not be imported again.' : ''}`, [
-      { text: 'Cancel', style: 'cancel' },
-      { text: 'Delete', style: 'destructive', onPress: () => remove(x) },
-    ]);
+    Alert.alert(
+      'Delete this transaction?',
+      `${x.merchant || x.category_name || 'Transaction'} · ${fmt(x.amount)}${x.source === 'sms' ? '\nThis bank SMS will not be imported again.' : ''}${
+        x.lending_id ? (x.account_id ? '\nThe money reminder stays, without taking money from your balance.' : '\nThis amount becomes due again in Money reminders.') : ''
+      }`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Delete', style: 'destructive', onPress: () => remove(x) },
+      ],
+    );
 
   const remove = async (x: TxnView) => {
     await deleteTxn(db, x.id);
@@ -110,6 +128,23 @@ export default function Transactions() {
 
   const swipeTipSeen = useSettings((x) => x.swipeTipSeen);
   const setSetting = useSettings((x) => x.set);
+
+  // Stable handlers, so scrolling doesn't re-render every row.
+  const latest = useRef({ edit, confirmDelete, onLong, onOpen: () => {} });
+  useLayoutEffect(() => {
+    latest.current = {
+      edit,
+      confirmDelete,
+      onLong,
+      onOpen: () => {
+        if (!swipeTipSeen) setSetting(db, 'swipeTipSeen', true);
+      },
+    };
+  });
+  const onEditRow = useCallback((x: TxnView) => latest.current.edit(x), []);
+  const onDeleteRow = useCallback((x: TxnView) => latest.current.confirmDelete(x), []);
+  const onLongRow = useCallback((x: TxnView) => latest.current.onLong(x), []);
+  const onOpenRow = useCallback(() => latest.current.onOpen(), []);
 
   const onExport = async () => {
     try {
@@ -179,6 +214,11 @@ export default function Transactions() {
         contentContainerStyle={[contentColumn, { paddingHorizontal: 16, paddingBottom: TAB_BAR_SPACE }]}
         stickySectionHeadersEnabled={false}
         refreshControl={pull.control}
+        onScrollBeginDrag={closeOpenRow}
+        initialNumToRender={12}
+        maxToRenderPerBatch={10}
+        windowSize={11}
+        removeClippedSubviews
         renderSectionHeader={({ section }) => (
           <View style={{ flexDirection: 'row', justifyContent: 'space-between', paddingTop: 14, paddingBottom: 4 }}>
             <T v="small" style={{ fontWeight: '700' }}>
@@ -199,41 +239,27 @@ export default function Transactions() {
             </View>
           ) : undefined
         }
-        renderItem={({ item }) => (
-          <SwipeRow
-            style={{ marginBottom: 8 }}
-            onOpen={() => {
-              if (!swipeTipSeen) setSetting(db, 'swipeTipSeen', true);
-            }}
-            actions={[
-              { key: 'edit', label: 'Edit', icon: 'pencil-outline', color: t.primary, onPress: () => edit(item) },
-              { key: 'delete', label: 'Delete', icon: 'trash-can-outline', color: t.expense, onPress: () => confirmDelete(item) },
-            ]}
-          >
-            {(guard) => (
-              <View style={{ backgroundColor: t.card, borderRadius: 18, paddingHorizontal: 12, borderWidth: StyleSheet.hairlineWidth * 2, borderColor: t.glassBorder }}>
-                <TxnRow t={item} onPress={guard(() => edit(item))} onLongPress={guard(() => onLong(item))} />
-              </View>
-            )}
-          </SwipeRow>
-        )}
+        renderItem={({ item }) => <TxnItem item={item} t={t} onEdit={onEditRow} onDelete={onDeleteRow} onLong={onLongRow} onOpen={onOpenRow} />}
         ListEmptyComponent={
           <EmptyState icon="text-search" title="Nothing here" subtitle={search ? 'No match for your search.' : 'No transactions in this period.'} action="Add transaction" onAction={() => router.push('/transaction/new')} />
         }
       />
 
-      <Sheet visible={filtersOpen} onClose={() => setFiltersOpen(false)} title="Filters">
+      <Sheet visible={filtersOpen} onClose={closeFilters} title="Filters">
+        <Input icon="magnify" placeholder="Search category or account" value={filterQuery} onChangeText={setFilterQuery} returnKeyType="search" />
         <T v="label">Category</T>
         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
           <Chip label="Any" selected={!categoryId} onPress={() => setCategoryId(undefined)} />
-          {data.cats.map((c) => (
+          {q && !shownCats.length ? <T v="small">{`No category matches "${filterQuery.trim()}"`}</T> : null}
+          {shownCats.map((c) => (
             <Chip key={c.id} label={c.name} icon={c.icon} color={c.color} selected={categoryId === c.id} onPress={() => setCategoryId(c.id)} />
           ))}
         </View>
         <T v="label">Account</T>
         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
           <Chip label="Any" selected={!accountId} onPress={() => setAccountId(undefined)} />
-          {data.accs.map((a) => (
+          {q && !shownAccs.length ? <T v="small">{`No account matches "${filterQuery.trim()}"`}</T> : null}
+          {shownAccs.map((a) => (
             <Chip key={a.id} label={a.name} icon={a.icon} color={a.color} selected={accountId === a.id} onPress={() => setAccountId(a.id)} />
           ))}
         </View>
@@ -255,10 +281,39 @@ export default function Transactions() {
               setType('all');
             }}
           />
-          <Button title="Apply" style={{ flex: 1 }} onPress={() => setFiltersOpen(false)} />
+          <Button title="Apply" style={{ flex: 1 }} onPress={closeFilters} />
         </View>
       </Sheet>
       {pull.bubble}
     </View>
   );
 }
+
+type ItemProps = {
+  item: TxnView;
+  t: Theme;
+  onEdit: (x: TxnView) => void;
+  onDelete: (x: TxnView) => void;
+  onLong: (x: TxnView) => void;
+  onOpen: () => void;
+};
+
+/** One swipeable transaction; memo'd so only changed rows re-render. */
+const TxnItem = memo(function TxnItem({ item, t, onEdit, onDelete, onLong, onOpen }: ItemProps) {
+  return (
+    <SwipeRow
+      style={{ marginBottom: 8 }}
+      onOpen={onOpen}
+      actions={[
+        { key: 'edit', label: 'Edit', icon: 'pencil-outline', color: t.primary, onPress: () => onEdit(item) },
+        { key: 'delete', label: 'Delete', icon: 'trash-can-outline', color: t.expense, onPress: () => onDelete(item) },
+      ]}
+    >
+      {(guard) => (
+        <View style={{ backgroundColor: t.card, borderRadius: 18, paddingHorizontal: 12, borderWidth: StyleSheet.hairlineWidth * 2, borderColor: t.glassBorder }}>
+          <TxnRow t={item} onPress={guard(() => onEdit(item))} onLongPress={guard(() => onLong(item))} />
+        </View>
+      )}
+    </SwipeRow>
+  );
+});

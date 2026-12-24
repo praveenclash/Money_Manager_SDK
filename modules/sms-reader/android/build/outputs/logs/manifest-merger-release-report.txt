@@ -1,0 +1,50 @@
+-- Merging decision tree log ---
+manifest
+ADDED from D:\cpaas\money_manager\modules\sms-reader\android\src\main\AndroidManifest.xml:1:1-18:12
+INJECTED from D:\cpaas\money_manager\modules\sms-reader\android\src\main\AndroidManifest.xml:1:1-18:12
+	package
+		INJECTED from D:\cpaas\money_manager\modules\sms-reader\android\src\main\AndroidManifest.xml
+	xmlns:android
+		ADDED from D:\cpaas\money_manager\modules\sms-reader\android\src\main\AndroidManifest.xml:1:11-69
+uses-permission#android.permission.READ_SMS
+ADDED from D:\cpaas\money_manager\modules\sms-reader\android\src\main\AndroidManifest.xml:2:3-65
+	android:name
+		ADDED from D:\cpaas\money_manager\modules\sms-reader\android\src\main\AndroidManifest.xml:2:20-62
+uses-permission#android.permission.RECEIVE_SMS
+ADDED from D:\cpaas\money_manager\modules\sms-reader\android\src\main\AndroidManifest.xml:3:3-68
+	android:name
+		ADDED from D:\cpaas\money_manager\modules\sms-reader\android\src\main\AndroidManifest.xml:3:20-65
+uses-permission#android.permission.POST_NOTIFICATIONS
+ADDED from D:\cpaas\money_manager\modules\sms-reader\android\src\main\AndroidManifest.xml:4:3-75
+	android:name
+		ADDED from D:\cpaas\money_manager\modules\sms-reader\android\src\main\AndroidManifest.xml:4:20-72
+uses-feature#android.hardware.telephony
+ADDED from D:\cpaas\money_manager\modules\sms-reader\android\src\main\AndroidManifest.xml:5:3-86
+	android:required
+		ADDED from D:\cpaas\money_manager\modules\sms-reader\android\src\main\AndroidManifest.xml:5:59-83
+	android:name
+		ADDED from D:\cpaas\money_manager\modules\sms-reader\android\src\main\AndroidManifest.xml:5:17-58
+application
+ADDED from D:\cpaas\money_manager\modules\sms-reader\android\src\main\AndroidManifest.xml:7:3-17:17
+receiver#expo.modules.smsreader.SmsNotifyReceiver
+ADDED from D:\cpaas\money_manager\modules\sms-reader\android\src\main\AndroidManifest.xml:9:5-16:16
+	android:exported
+		ADDED from D:\cpaas\money_manager\modules\sms-reader\android\src\main\AndroidManifest.xml:11:7-30
+	android:permission
+		ADDED from D:\cpaas\money_manager\modules\sms-reader\android\src\main\AndroidManifest.xml:12:7-60
+	android:name
+		ADDED from D:\cpaas\money_manager\modules\sms-reader\android\src\main\AndroidManifest.xml:10:7-62
+intent-filter#action:name:android.provider.Telephony.SMS_RECEIVED
+ADDED from D:\cpaas\money_manager\modules\sms-reader\android\src\main\AndroidManifest.xml:13:7-15:23
+action#android.provider.Telephony.SMS_RECEIVED
+ADDED from D:\cpaas\money_manager\modules\sms-reader\android\src\main\AndroidManifest.xml:14:9-74
+	android:name
+		ADDED from D:\cpaas\money_manager\modules\sms-reader\android\src\main\AndroidManifest.xml:14:17-71
+uses-sdk
+INJECTED from D:\cpaas\money_manager\modules\sms-reader\android\src\main\AndroidManifest.xml reason: use-sdk injection requested
+INJECTED from D:\cpaas\money_manager\modules\sms-reader\android\src\main\AndroidManifest.xml
+INJECTED from D:\cpaas\money_manager\modules\sms-reader\android\src\main\AndroidManifest.xml
+	android:targetSdkVersion
+		INJECTED from D:\cpaas\money_manager\modules\sms-reader\android\src\main\AndroidManifest.xml
+	android:minSdkVersion
+		INJECTED from D:\cpaas\money_manager\modules\sms-reader\android\src\main\AndroidManifest.xml

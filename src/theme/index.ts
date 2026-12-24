@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import { useColorScheme } from 'react-native';
 import { useSettings } from '@/store/settings';
+import { useBatterySaver } from '@/store/battery';
 
 export type PresetAccent = 'teal' | 'violet' | 'ocean' | 'sunset' | 'rose' | 'emerald' | 'midnight';
 /** 'custom' = any colour the user picks (accentColor). */
@@ -247,11 +248,13 @@ export function useTheme(): Theme {
   const bodyStyle = useSettings((s) => s.bodyStyle);
   const bodyColor = useSettings((s) => s.bodyColor);
   const bodyStrength = useSettings((s) => s.bodyStrength);
+  const saver = useBatterySaver();
   const dark = mode === 'system' ? system === 'dark' : mode === 'dark';
-  return useMemo(
-    () => buildTheme(dark, accent, { headerStyle, headerColor, footerStyle, footerColor, accentColor, bodyStyle, bodyColor, bodyStrength }),
-    [dark, accent, headerStyle, headerColor, footerStyle, footerColor, accentColor, bodyStyle, bodyColor, bodyStrength],
-  );
+  return useMemo(() => {
+    const th = buildTheme(dark, accent, { headerStyle, headerColor, footerStyle, footerColor, accentColor, bodyStyle, bodyColor, bodyStrength });
+    // battery saver: plain background, no glow blobs to draw
+    return saver ? { ...th, glowLevel: 0 as const } : th;
+  }, [dark, accent, headerStyle, headerColor, footerStyle, footerColor, accentColor, bodyStyle, bodyColor, bodyStrength, saver]);
 }
 
 /** Distinct colours for charts when a category has no colour. */
