@@ -744,7 +744,7 @@ export async function recategorizeMerchant(db: SQLiteDatabase, merchant: string,
 const BACKUP_TABLES = ['accounts', 'categories', 'transactions', 'budgets', 'recurring', 'merchant_rules', 'goals', 'lendings', 'settings'] as const;
 
 /** Settings that belong to this phone / login, never taken from (or put in) a backup. */
-const DEVICE_SETTINGS = ['authUser', 'authSkipped', 'driveLastBackup', 'driveSeenModified', 'driveAskedFor', 'smsLastScan', 'reminderNotificationId', 'appLock', 'sheetLastSync', 'sheetLastStatus', 'sheetLastOk'];
+const DEVICE_SETTINGS = ['authUser', 'authSkipped', 'driveLastBackup', 'driveSeenModified', 'driveAskedFor', 'smsLastScan', 'smsReadFrom', 'reminderNotificationId', 'appLock', 'sheetLastSync', 'sheetLastStatus', 'sheetLastOk'];
 const DEVICE_IN = DEVICE_SETTINGS.map(() => '?').join(',');
 
 export async function exportAll(db: SQLiteDatabase) {
@@ -778,6 +778,8 @@ export async function importAll(db: SQLiteDatabase, backup: { app?: string; expo
     const cur = await db.getFirstAsync<{ value: string | null }>("SELECT value FROM settings WHERE key = 'smsLastScan'");
     const scan = smsScanAfterRestore(Number(cur?.value ?? 0) || 0, Number(backup.exportedAt));
     await db.runAsync("INSERT INTO settings (key, value) VALUES ('smsLastScan', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [JSON.stringify(scan)]);
+    // a restore brings the old data back: SMS from before an earlier Reset app may be read again
+    await db.runAsync("DELETE FROM settings WHERE key = 'smsReadFrom'");
   });
   bumpData();
 }
@@ -861,6 +863,11 @@ export type LendingInput = {
   note?: string | null;
   lent_on: number;
   remind_at: number | null;
+  /**
+   * New reminder made from an expense already in Activity (e.g. a bank SMS of the UPI payment to a
+   * friend): that expense is replaced by the lent-out row, which keeps its SMS link so it is not imported again.
+   */
+  from_txn_id?: string | null;
 };
 
 /**
@@ -876,6 +883,8 @@ export async function saveLending(db: SQLiteDatabase, l: LendingInput): Promise<
   const settled = returned >= amount - 0.005 && returned > 0;
   const person = l.person.trim();
   const note = l.note?.trim() || null;
+  const fromRow = l.from_txn_id && !l.id ? await getTxn(db, l.from_txn_id) : null;
+  const from = fromRow && fromRow.type === 'expense' && !fromRow.lending_id ? fromRow : null;
   await db.withTransactionAsync(async () => {
     await db.runAsync(
       `INSERT INTO lendings (id, person, amount, returned, account_id, note, lent_on, remind_at, notification_id, settled_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)
@@ -894,6 +903,18 @@ export async function saveLending(db: SQLiteDatabase, l: LendingInput): Promise<
            merchant=excluded.merchant, updated_at=excluded.updated_at`,
         [txId, amount, l.account_id, l.lent_on, note, person, id, now, now],
       );
+    }
+    if (from) {
+      await db.runAsync('DELETE FROM transactions WHERE id = ?', [from.id]);
+      // a Google Sheet row / auto-added bill: a later sync or bill run must not add it back
+      if (from.id.startsWith('sheet-') || from.id.startsWith('rec-')) await db.runAsync('INSERT OR REPLACE INTO sync_tombstones (id, at) VALUES (?, ?)', [from.id, now]);
+      if (l.account_id) {
+        // the bank SMS now belongs to the lent-out row (late-SMS matching and re-scans see it as added)
+        await db.runAsync('UPDATE transactions SET sms_hash = ?, source = ? WHERE id = ?', [from.sms_hash, from.source, txId]);
+        await db.runAsync('UPDATE sms_messages SET txn_id = ? WHERE txn_id = ?', [txId, from.id]);
+      } else {
+        await db.runAsync("UPDATE sms_messages SET status = 'dismissed', txn_id = NULL WHERE txn_id = ?", [from.id]);
+      }
     }
   });
   bumpData();
@@ -963,12 +984,17 @@ export async function lendingSummary(db: SQLiteDatabase, now = Date.now()) {
 /* ------------------------------------------------------------------ */
 
 /** Everything back to a fresh install: all data and settings removed, default categories + Cash account again. */
-export async function resetAll(db: SQLiteDatabase) {
+/**
+ * Fresh start. Bank SMS still on the phone are not read again: SMS reading starts at the reset time
+ * (smsReadFrom), so only SMS that come after it become entries. "Read older SMS too" on the SMS screen undoes that.
+ */
+export async function resetAll(db: SQLiteDatabase, now = Date.now()) {
   await db.withTransactionAsync(async () => {
     for (const t of ['transactions', 'budgets', 'recurring', 'sms_messages', 'merchant_rules', 'goals', 'lendings', 'notifications', 'sync_tombstones', 'accounts', 'categories', 'settings'])
       await db.runAsync(`DELETE FROM ${t}`);
     await seedDefaults(db);
     await seedSubcategories(db);
+    for (const key of ['smsReadFrom', 'smsLastScan']) await db.runAsync('INSERT INTO settings (key, value) VALUES (?, ?)', [key, JSON.stringify(now)]);
   });
   bumpData();
 }

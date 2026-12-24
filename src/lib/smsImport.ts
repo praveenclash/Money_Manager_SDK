@@ -290,6 +290,17 @@ let scanning = false;
  * Reads new inbox SMS since the last scan (first time: smsHistoryDays back).
  * `full` re-reads the whole history window; duplicates are skipped by hash.
  */
+/**
+ * From when an inbox scan reads: the history window on the first scan (or a full re-scan), else since
+ * the last scan with 1 h overlap (an SMS that came during the last scan is never skipped).
+ * Never before smsReadFrom: the app was reset then, older SMS stay out.
+ */
+export function scanSince(startedAt: number, s: { smsLastScan: number; smsHistoryDays: number; smsReadFrom: number }, opts: { full?: boolean; days?: number } = {}) {
+  const historyFrom = startedAt - (opts.days ?? s.smsHistoryDays) * 86_400_000;
+  const since = opts.full || !s.smsLastScan ? historyFrom : Math.max(historyFrom, s.smsLastScan - 3_600_000);
+  return Math.max(since, s.smsReadFrom || 0);
+}
+
 export async function scanInbox(db: SQLiteDatabase, opts: { full?: boolean; days?: number; from?: number; to?: number } = {}): Promise<ImportResult | null> {
   const s = getSettings();
   if (!smsSupported() || !s.smsEnabled || !SmsReader.hasReadPermission() || scanning) return null;
@@ -299,13 +310,11 @@ export async function scanInbox(db: SQLiteDatabase, opts: { full?: boolean; days
     if (opts.from != null) {
       // Custom date range: read only that window; the incremental sync point is left alone.
       const to = opts.to ?? startedAt;
-      const raws = (await SmsReader.readInbox(opts.from, 10000)).filter((m) => m.date >= opts.from! && m.date < to);
+      const from = Math.max(opts.from, s.smsReadFrom || 0);
+      const raws = (await SmsReader.readInbox(from, 10000)).filter((m) => m.date >= from && m.date < to);
       return await processSmsBatch(db, raws);
     }
-    const historyFrom = startedAt - (opts.days ?? s.smsHistoryDays) * 86_400_000;
-    // 1h overlap so an SMS that arrived during the last scan is never skipped.
-    const since = opts.full || !s.smsLastScan ? historyFrom : Math.max(historyFrom, s.smsLastScan - 3_600_000);
-    const raws = await SmsReader.readInbox(since, 5000);
+    const raws = await SmsReader.readInbox(scanSince(startedAt, s, opts), 5000);
     const res = await processSmsBatch(db, raws);
     await s.set(db, 'smsLastScan', startedAt);
     return res;

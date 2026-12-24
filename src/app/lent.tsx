@@ -1,34 +1,23 @@
 import React, { useState } from 'react';
 import { Alert, Pressable, View } from 'react-native';
 import { useLocalSearchParams } from 'expo-router';
-import { useSQLiteContext, type SQLiteDatabase } from 'expo-sqlite';
+import { useSQLiteContext } from 'expo-sqlite';
 import dayjs from 'dayjs';
 import { Text } from '@/components/AppText';
 import { useTheme } from '@/theme';
 import { useDbQuery, useNow } from '@/hooks/useDbQuery';
-import { deleteLending, getLending, listAccounts, listLendings, receiveLending, reopenLending, saveLending, setLendingNotification } from '@/db/repo';
+import { deleteLending, listAccounts, listLendings, receiveLending, reopenLending, saveLending } from '@/db/repo';
 import type { AccountWithBalance, Lending } from '@/db/types';
 import { evalAmount } from '@/lib/calc';
-import { cancelNotification, scheduleLendReminder } from '@/lib/notify';
-import { Button, Card, Chip, ChipRow, EmptyState, HeroCard, Icon, IconCircle, Input, Screen, Sheet, SwitchRow, T, toast } from '@/components/ui';
+import { cancelNotification, syncLendReminder as syncReminder } from '@/lib/notify';
+import { Button, Card, Chip, ChipRow, EmptyState, HeroCard, Icon, IconCircle, Input, Screen, Sheet, T, toast } from '@/components/ui';
 import { DateTimeField, useMoney } from '@/components/finance';
 import { Calculator } from '@/components/Calculator';
+import { defaultLendRemind as defaultRemind, LendRemindFields } from '@/components/LendRemindFields';
 
 /** account_id undefined = not picked yet: the first account. */
 type Draft = { id?: string; person: string; amount: string; account_id?: string | null; note: string; lent_on: number; remind: boolean; remind_at: number };
 type Receive = { lending: Lending; amount: string; account_id: string | null };
-
-/** Default reminder: a week from now, 10 AM. */
-const defaultRemind = () => dayjs().add(7, 'day').hour(10).minute(0).second(0).millisecond(0).valueOf();
-
-/** (Re)schedules the reminder notification of one lending; none once it is paid back. */
-async function syncReminder(db: SQLiteDatabase, id: string) {
-  const l = await getLending(db, id);
-  if (!l) return;
-  await cancelNotification(l.notification_id);
-  const next = l.settled_at ? null : await scheduleLendReminder(l);
-  await setLendingNotification(db, id, next);
-}
 
 export default function Lent() {
   const t = useTheme();
@@ -230,23 +219,7 @@ export default function Lent() {
             </ChipRow>
             <T v="tiny">{draftAccount ? `${accName(draftAccount) ?? 'The account'} balance goes down now and back up when you get it back.` : 'Balances are not changed (e.g. you lent it before using this app).'}</T>
             <DateTimeField label="Given on" value={draft.lent_on} onChange={(ms) => setDraft({ ...draft, lent_on: ms })} showTime={false} />
-            <SwitchRow icon="bell-ring-outline" title="Remind me to collect" subtitle={draft.remind ? dayjs(draft.remind_at).format('ddd, D MMM · h:mm A') : 'No reminder'} value={draft.remind} onChange={(v) => setDraft({ ...draft, remind: v })} />
-            {draft.remind ? (
-              <>
-                <ChipRow>
-                  {[
-                    { label: 'Tomorrow', at: dayjs().add(1, 'day') },
-                    { label: 'In 3 days', at: dayjs().add(3, 'day') },
-                    { label: '1 week', at: dayjs().add(7, 'day') },
-                    { label: '1 month', at: dayjs().add(1, 'month') },
-                  ].map((o) => {
-                    const at = o.at.hour(10).minute(0).second(0).millisecond(0).valueOf();
-                    return <Chip key={o.label} label={o.label} selected={dayjs(draft.remind_at).isSame(at, 'day')} onPress={() => setDraft({ ...draft, remind_at: at })} />;
-                  })}
-                </ChipRow>
-                <DateTimeField label="Remind on" value={draft.remind_at} onChange={(ms) => setDraft({ ...draft, remind_at: ms })} />
-              </>
-            ) : null}
+            <LendRemindFields remind={draft.remind} remindAt={draft.remind_at} onChange={(remind, remind_at) => setDraft({ ...draft, remind, remind_at })} />
             <Input label="Note" icon="note-text-outline" value={draft.note} onChangeText={(v) => setDraft({ ...draft, note: v })} placeholder="e.g. For his bike repair, return by Pongal" multiline />
             <Button title="Save" icon="check" variant="gradient" onPress={save} />
             {draft.id ? (

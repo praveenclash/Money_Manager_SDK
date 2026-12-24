@@ -183,7 +183,7 @@ export default function Settings() {
         onPress={() =>
           Alert.alert(
             'Reset the app?',
-            'Everything on this phone is deleted: transactions, accounts, categories, budgets, bills, goals, money reminders, SMS history and settings. You are signed out and the app starts fresh, like a new install.\n\nThis cannot be undone. Take a backup first!',
+            'Everything on this phone is deleted: transactions, accounts, categories, budgets, bills, goals, money reminders, SMS history and settings. You are signed out and the app starts fresh, like a new install.\n\nBank SMS already on the phone are not read again: only SMS that come after the reset become entries.\n\nThis cannot be undone. Take a backup first!',
             [
               { text: 'Cancel', style: 'cancel' },
               {

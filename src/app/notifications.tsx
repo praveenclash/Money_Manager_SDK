@@ -96,7 +96,8 @@ export default function Notifications() {
             style: 'destructive',
             onPress: async () => {
               const n = await deleteNotifications(db, scope);
-              if (scope.kind || scope.readOnly) setFilter('all');
+              // back to All: the filter chips hide when the list is empty, so a kind filter could not be undone
+              setFilter('all');
               toast(`${n} ${n === 1 ? 'notification' : 'notifications'} deleted`);
             },
           },

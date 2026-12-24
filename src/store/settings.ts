@@ -38,6 +38,8 @@ export type Settings = {
   smsLastScan: number;
   /** First scan goes back this many days. */
   smsHistoryDays: number;
+  /** SMS older than this are never read (set by Reset app, so bank SMS still on the phone do not come back); 0 = no limit. */
+  smsReadFrom: number;
   /** all = any bank SMS we recognise; only = just the sender IDs in smsSenders. */
   smsSenderMode: 'all' | 'only';
   smsSenders: SmsSenderRule[];
@@ -119,6 +121,7 @@ const DEFAULTS: Omit<Settings, 'loaded'> = {
   smsAutoCreateAccounts: true,
   smsLastScan: 0,
   smsHistoryDays: 60,
+  smsReadFrom: 0,
   smsSenderMode: 'all',
   smsSenders: [],
   smsBlocked: [],

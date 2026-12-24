@@ -72,7 +72,7 @@ import { ACCENTS, buildTheme, luminance, mix, type AccentKey, type BarStyle, typ
 import { evalAmount } from '../src/lib/calc.ts';
 import { guessCategory } from '../src/lib/categorize.ts';
 import { captureNotification, checkBudgetAlerts, notifySmsImport, syncNotificationList } from '../src/lib/notify.ts';
-import { acceptAllPending, acceptPendingSms, linkPendingSms, processSmsBatch, type ImportResult, type SmsDraft } from '../src/lib/smsImport.ts';
+import { acceptAllPending, acceptPendingSms, linkPendingSms, processSmsBatch, scanSince, type ImportResult, type SmsDraft } from '../src/lib/smsImport.ts';
 // @ts-expect-error plain JS shim
 import { sent, setPermission } from './shims/expo-notifications.mjs';
 
@@ -734,6 +734,71 @@ async function main() {
     eq('…only the Cash account again', (await listAccounts(db)).map((a) => a.name), ['Cash']);
     eq('…default categories again', (await listCategories(db)).filter((c) => !c.parent_id).length, 27);
     eq('…settings back to defaults (signed out)', [useSettings.getState().userName, useSettings.getState().authUser, useSettings.getState().authSkipped], ['', null, false]);
+
+    // bank SMS still on the phone must not come back after a reset
+    const T = dayjs('2026-12-24T19:30:00').valueOf();
+    await resetAll(db, T);
+    await useSettings.getState().load(db);
+    eq('reset → SMS are read only from the reset time', [useSettings.getState().smsReadFrom, useSettings.getState().smsLastScan], [T, T]);
+    const st = useSettings.getState();
+    eq('…Sync now (60-day re-scan) does not go before the reset', scanSince(T + 3600e3, st, { full: true }), T);
+    eq('…"90 days" re-scan neither', scanSince(T + 3600e3, st, { full: true, days: 90 }), T);
+    eq('…next auto scan: since last scan − 1 h, not before the reset', scanSince(T + 5 * 3600e3, { ...st, smsLastScan: T + 4 * 3600e3 }, {}), T + 3 * 3600e3);
+    const noLimit = { smsLastScan: 0, smsHistoryDays: 60, smsReadFrom: 0 };
+    eq('without a reset: first scan reads 60 days', scanSince(T, noLimit), T - 60 * 864e5);
+    eq('…"Read older SMS too" (limit 0) → full 60 days again', scanSince(T, { ...st, smsReadFrom: 0 }, { full: true }), T - 60 * 864e5);
+    await useSettings.getState().set(db, 'userName', 'After reset');
+    const after = await exportAll(db);
+    const keys = ((after.data.settings ?? []) as { key: string }[]).map((r) => r.key);
+    eq('…the limit is this phone only (not in a backup)', [keys.length > 0, keys.includes('smsReadFrom'), keys.includes('smsLastScan')], [true, false, false]);
+    await importAll(db, { ...after, exportedAt: T - 864e5 } as never);
+    await useSettings.getState().load(db);
+    eq('…a restore lifts it (old data is back, its SMS may be read again)', useSettings.getState().smsReadFrom, 0);
+  }
+
+  section('money reminder from the add form (and from a bank SMS entry)');
+  {
+    const db = await freshDb();
+    useSettings.setState({ smsEnabled: true, smsAutoImport: true, smsSenderMode: 'all', smsSenders: [], smsBlocked: [], smsAutoCreateAccounts: true, smsNotify: false, currency: 'INR' });
+    const D = dayjs('2026-12-20T10:00:00').valueOf();
+    const sms = { id: 'f1', address: 'JK-IOBCHN-S', body: 'Rs.2000.00 debited from a/c XX0327 on 20-12-2026 to VPA ravi@okaxis UPI Ref 412345670001 -IOB', date: D };
+    const r = await processSmsBatch(db, [sms]);
+    eq('bank SMS of a UPI payment to a friend → expense', r.added, 1);
+    const spent = (await listTxns(db))[0];
+    const iob = spent.account_id!;
+    const bal = async () => (await listAccounts(db)).find((a) => a.id === iob)!.balance;
+    const before = await bal();
+    const p = { from: dayjs('2026-12-01').valueOf(), to: dayjs('2027-01-01').valueOf() };
+    eq('…counted as expense', (await summary(db, p.from, p.to)).expense, 2000);
+
+    // "Money reminder" on in the form → Move to Money reminders
+    const lid = await saveLending(db, { person: 'Ravi', amount: 2000, account_id: iob, lent_on: spent.date, remind_at: D + 7 * 864e5, note: 'bike', from_txn_id: spent.id });
+    const rows = await listTxns(db);
+    eq('…the expense is replaced by one lent-out row', rows.map((x) => [x.type, x.merchant, x.lending_id]), [['transfer', 'Ravi', lid]]);
+    eq('…which keeps the SMS link', [rows[0].sms_hash, rows[0].source], [spent.sms_hash, 'sms']);
+    eq('…SMS log points to it', (await db.getFirstAsync<{ txn_id: string }>('SELECT txn_id FROM sms_messages WHERE id = ?', [spent.sms_hash]))?.txn_id, rows[0].id);
+    eq('…account balance unchanged (money still went out)', await bal(), before);
+    eq('…no longer an expense in reports', (await summary(db, p.from, p.to)).expense, 0);
+    eq('…listed on Money reminders', (await listLendings(db)).map((l) => [l.person, l.amount, l.note, l.remind_at]), [['Ravi', 2000, 'bike', D + 7 * 864e5]]);
+    const again = await processSmsBatch(db, [sms]);
+    eq('…same SMS read again → nothing added', [again.added, again.duplicates, (await listTxns(db)).length], [0, 1, 1]);
+    eq('…got it back → balance back up', (await receiveLending(db, lid, 2000, iob), (await bal()) - before), 2000);
+
+    // only an expense can become a reminder
+    const inc = await saveTxn(db, { type: 'income', amount: 500, date: D, account_id: iob });
+    await saveLending(db, { person: 'Kumar', amount: 500, account_id: null, lent_on: D, remind_at: null, from_txn_id: inc });
+    ok('an income is never replaced', !!(await getTxn(db, inc)));
+    // new one, no account ("Just a note"): nothing else changes
+    const n = (await listTxns(db)).length;
+    await saveLending(db, { person: 'Mani', amount: 300, account_id: null, lent_on: D, remind_at: null });
+    eq('"Just a note" reminder adds no Activity row', (await listTxns(db)).length, n);
+
+    // an expense with no bank account (SMS without account digits) becomes a just-a-note reminder
+    const r2 = await processSmsBatch(db, [{ id: 'f2', address: 'VM-HDFCBK-S', body: 'Sent Rs.300.00 to SURESH on 21-12-26 via UPI Ref 412345670002. -HDFC Bank', date: D + 864e5 }]);
+    const noAcc = (await listTxns(db)).find((x) => x.merchant === 'Suresh');
+    eq('SMS without account digits → expense on no account', [r2.added, noAcc?.account_id ?? null], [1, null]);
+    await saveLending(db, { person: 'Suresh', amount: 300, account_id: null, lent_on: noAcc!.date, remind_at: null, from_txn_id: noAcc!.id });
+    eq('…moved: entry gone, SMS kept as handled', [!!(await getTxn(db, noAcc!.id)), (await processSmsBatch(db, [{ id: 'f2', address: 'VM-HDFCBK-S', body: 'Sent Rs.300.00 to SURESH on 21-12-26 via UPI Ref 412345670002. -HDFC Bank', date: D + 864e5 }])).added], [false, 0]);
   }
 
   section('merchant suggestions: names used before');

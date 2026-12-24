@@ -2,7 +2,7 @@ import { Platform } from 'react-native';
 import * as Notifications from 'expo-notifications';
 import dayjs from 'dayjs';
 import type { SQLiteDatabase } from 'expo-sqlite';
-import { addDueReminders, addNotification, billNotifId, billRemindAt, lendNotifId, listBudgets } from '@/db/repo';
+import { addDueReminders, addNotification, billNotifId, billRemindAt, getLending, lendNotifId, listBudgets, setLendingNotification } from '@/db/repo';
 import type { NotifKind, Recurring } from '@/db/types';
 import type { ImportResult } from './smsImport';
 import { formatMoney, monthPeriod } from './format';
@@ -115,6 +115,15 @@ export async function scheduleLendReminder(l: { id?: string; person: string; amo
     console.warn('scheduleLendReminder', e);
     return null;
   }
+}
+
+/** (Re)schedules the phone reminder of one money reminder; none once it is paid back. */
+export async function syncLendReminder(db: SQLiteDatabase, id: string) {
+  const l = await getLending(db, id);
+  if (!l) return;
+  await cancelNotification(l.notification_id);
+  const next = l.settled_at ? null : await scheduleLendReminder(l);
+  await setLendingNotification(db, id, next);
 }
 
 /** Opened when the user taps a budget alert. */

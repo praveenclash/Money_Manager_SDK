@@ -7,15 +7,19 @@ import dayjs from 'dayjs';
 import { buzz } from '@/lib/haptics';
 import { useTheme } from '@/theme';
 import { useDbQuery } from '@/hooks/useDbQuery';
-import { deleteTxn, findSmsTwins, getTxn, listAccounts, listCategories, listPayees, normMerchant, recategorizeMerchant, saveCategory, saveTxn, upsertRule, type Payee } from '@/db/repo';
+import { deleteTxn, findSmsTwins, getTxn, listAccounts, listCategories, listPayees, normMerchant, recategorizeMerchant, saveCategory, saveLending, saveTxn, upsertRule, type Payee } from '@/db/repo';
 import type { PaymentMode, Transaction, TxnType } from '@/db/types';
 import { PAYMENT_MODES } from '@/lib/format';
 import { evalAmount } from '@/lib/calc';
-import { checkBudgetAlerts } from '@/lib/notify';
+import { checkBudgetAlerts, syncLendReminder } from '@/lib/notify';
 import { Button, Card, Chip, ChipRow, Input, Screen, Segmented, Sheet, SwitchRow, T, toast } from './ui';
 import { CategoryGrid, DateTimeField, useMoney } from './finance';
 import { CalculatorSheet } from './Calculator';
 import { PayeeField } from './PayeeField';
+import { defaultLendRemind, LendRemindFields } from './LendRemindFields';
+
+/** Outside the component: reading the clock is only done on Save. */
+const isPast = (ms: number) => ms <= Date.now();
 
 export function TransactionForm({ id, initialType }: { id?: string; initialType?: TxnType }) {
   const t = useTheme();
@@ -37,6 +41,11 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
   const [mode, setMode] = useState<PaymentMode>('upi');
   const [remember, setRemember] = useState(true);
   const [smsBody, setSmsBody] = useState<string | null>(null);
+  // Money reminder: an expense that is money lent to someone (saved on Money reminders, not as an expense)
+  const [lend, setLend] = useState(false);
+  const [remind, setRemind] = useState(true);
+  const [remindAt, setRemindAt] = useState(defaultLendRemind);
+  const [noteOnly, setNoteOnly] = useState(false);
   const [saving, setSaving] = useState(false);
   // set synchronously: a fast double tap on Save must not add the entry twice
   const busy = useRef(false);
@@ -147,7 +156,68 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
 
   const categoryChangedForMerchant = !!original && !!merchant.trim() && original.category_id !== categoryId && type === 'expense';
 
+  // a new expense, or an expense already in Activity (e.g. the bank SMS of a UPI payment to a friend)
+  const canLend = type === 'expense' && (!id || original?.type === 'expense');
+  const lendMode = lend && canLend;
+  // "Just a note": lent before using the app, so no balance changes (new entries only)
+  const lendAccount = lendMode && noteOnly && !id ? null : accountId;
+  const accName = (aid: string | null) => data?.accs.find((a) => a.id === aid)?.name;
+
+  /** Saves it on Money reminders; `fromTxn` = an entry that a bank SMS already added, which becomes this reminder. */
+  const saveLend = async (another: boolean, checked = false, fromTxn?: Transaction) => {
+    if (busy.current) return;
+    const person = merchant.trim();
+    if (!amount || amount <= 0) return toast('Enter a valid amount', 'error');
+    if (!person) return toast('Who did you give the money to?', 'error');
+    if (remind && isPast(remindAt)) return toast('Pick a reminder time in the future', 'error');
+    // the bank SMS of this payment may have added it as an expense already: use that entry, do not count it twice
+    const bankAcc = data?.accs.find((a) => a.id === lendAccount);
+    if (!id && !checked && bankAcc && bankAcc.type !== 'cash') {
+      const twin = (await findSmsTwins(db, { type: 'expense', amount, date }))[0];
+      if (twin) {
+        Alert.alert(
+          'Already added from SMS?',
+          `A bank SMS already added ${fmt(amount)}${twin.merchant ? ` · ${twin.merchant}` : ''} on ${dayjs(twin.date).format('D MMM, h:mm A')}. Make that entry this money reminder?`,
+          [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Add new', onPress: () => saveLend(another, true) },
+            { text: 'Use that entry', onPress: () => saveLend(another, true, twin) },
+          ],
+        );
+        return;
+      }
+    }
+    const src = fromTxn ?? (id ? original : null);
+    busy.current = true;
+    setSaving(true);
+    try {
+      const lid = await saveLending(db, {
+        person,
+        amount,
+        account_id: fromTxn ? fromTxn.account_id : lendAccount,
+        note,
+        lent_on: fromTxn ? fromTxn.date : date,
+        remind_at: remind ? remindAt : null,
+        from_txn_id: src?.id ?? null,
+      });
+      await syncLendReminder(db, lid);
+      buzz.success();
+      toast(`Saved to Money reminders · collect ${fmt(amount)} from ${person}`);
+      if (another && !id) {
+        setAmountText('');
+        setMerchant('');
+        setNote('');
+      } else close();
+    } catch (e) {
+      toast(`Could not save: ${(e as Error).message}`, 'error');
+    } finally {
+      busy.current = false;
+      setSaving(false);
+    }
+  };
+
   const save = async (another = false, checked = false) => {
+    if (lendMode) return saveLend(another);
     if (busy.current) return;
     if (!amount || amount <= 0) return toast('Enter a valid amount', 'error');
     if (type !== 'transfer' && !categoryId) return toast('Pick a category', 'error');
@@ -273,7 +343,37 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
       </Card>
       <CalculatorSheet visible={calcOpen} initial={amountText} onClose={() => setCalcOpen(false)} onUse={(v) => setAmountText(String(v))} />
 
-      {type !== 'transfer' ? (
+      {canLend ? (
+        <Card style={{ gap: 10 }}>
+          <SwitchRow
+            icon="hand-coin-outline"
+            title="Money reminder"
+            subtitle={lend ? (id ? 'This entry moves to Money reminders' : 'Lent to someone · get it back later') : 'Gave this to a friend? Get a reminder to collect it'}
+            value={lend}
+            onChange={setLend}
+          />
+          {lend ? (
+            <>
+              <Input label="Given to" icon="account-outline" value={merchant} onChangeText={setMerchant} placeholder="Friend's name" />
+              <LendRemindFields
+                remind={remind}
+                remindAt={remindAt}
+                onChange={(on, at) => {
+                  setRemind(on);
+                  setRemindAt(at);
+                }}
+              />
+              <T v="tiny">
+                {lendAccount
+                  ? `Not an expense: ${accName(lendAccount) ?? 'the account'} balance goes down now and back up when you get it back.`
+                  : 'Balances are not changed (e.g. you lent it before using this app).'}
+              </T>
+            </>
+          ) : null}
+        </Card>
+      ) : null}
+
+      {type !== 'transfer' && !lendMode ? (
         <Card style={{ gap: 10 }}>
           <T v="h2">Category</T>
           <CategoryGrid categories={mainCats} value={gridValue} onChange={setCategoryId} />
@@ -317,11 +417,22 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
       ) : null}
 
       <Card style={{ gap: 10 }}>
-        <T v="h2">{type === 'transfer' ? 'From account' : 'Account'}</T>
+        <T v="h2">{type === 'transfer' ? 'From account' : lendMode ? 'Money went out of' : 'Account'}</T>
         <ChipRow>
           {data.accs.map((a) => (
-            <Chip key={a.id} label={a.name} icon={a.icon} color={a.color} selected={accountId === a.id} onPress={() => setAccountId(a.id)} />
+            <Chip
+              key={a.id}
+              label={a.name}
+              icon={a.icon}
+              color={a.color}
+              selected={lendAccount === a.id}
+              onPress={() => {
+                setAccountId(a.id);
+                setNoteOnly(false);
+              }}
+            />
           ))}
+          {lendMode && !id ? <Chip label="Just a note" icon="note-text-outline" selected={!lendAccount} onPress={() => setNoteOnly(true)} /> : null}
           <Chip label="New" icon="plus" onPress={() => router.push('/accounts')} />
         </ChipRow>
         {type === 'transfer' ? (
@@ -335,7 +446,7 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
                 ))}
             </ChipRow>
           </>
-        ) : (
+        ) : lendMode ? null : (
           <>
             <T v="h2">Paid via</T>
             <ChipRow>
@@ -349,7 +460,7 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
 
       <Card style={{ gap: 12 }}>
         <DateTimeField value={date} onChange={setDate} />
-        {type !== 'transfer' ? (
+        {type !== 'transfer' && !lendMode ? (
           <>
             <PayeeField
               label={type === 'income' ? 'From (payer)' : 'Merchant / payee'}
@@ -364,8 +475,8 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
           </>
         ) : null}
         <Input label="Note" icon="note-text-outline" placeholder="Optional" value={note} onChangeText={setNote} multiline />
-        <Input label="Tags" icon="tag-outline" placeholder="trip, office (comma separated)" value={tags} onChangeText={setTags} />
-        {type !== 'transfer' && merchant.trim() ? (
+        {!lendMode ? <Input label="Tags" icon="tag-outline" placeholder="trip, office (comma separated)" value={tags} onChangeText={setTags} /> : null}
+        {type !== 'transfer' && !lendMode && merchant.trim() ? (
           <SwitchRow
             icon="brain"
             title="Remember category for this merchant"
@@ -383,7 +494,7 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
         </Card>
       ) : null}
 
-      <Button title={id ? 'Save changes' : 'Save'} icon="check" variant="gradient" loading={saving} onPress={() => save(false)} />
+      <Button title={id ? (lendMode ? 'Move to Money reminders' : 'Save changes') : 'Save'} icon="check" variant="gradient" loading={saving} onPress={() => save(false)} />
       {!id ? <Button title="Save & add another" variant="secondary" onPress={() => save(true)} /> : null}
       {id ? <Button title="Delete" icon="trash-can-outline" variant="danger" onPress={remove} /> : null}
       <Pressable onPress={close} style={{ alignItems: 'center', padding: 8 }}>
