@@ -9,11 +9,11 @@ import Constants from 'expo-constants';
 import { useSettings } from '@/store/settings';
 import { resetAll, wipeAll } from '@/db/repo';
 import { cancelAllNotifications, cancelNotification, scheduleDailyReminder } from '@/lib/notify';
-import { applyFont } from '@/theme/fonts';
+import { applyFont, FONT_OPTIONS } from '@/theme/fonts';
+import { ACCENTS, type PresetAccent } from '@/theme';
 import { Button, Card, Chip, ChipRow, HeroCard, Icon, Input, Row, Screen, SectionTitle, SwitchRow, T, toast } from '@/components/ui';
 import { Avatar } from '@/components/Avatar';
 import { useDbQuery } from '@/hooks/useDbQuery';
-import { ThemePicker } from '@/components/ThemePicker';
 import { BatterySaverCard } from '@/components/BatterySaverCard';
 import { googleSignOut } from '@/lib/google';
 
@@ -124,9 +124,18 @@ export default function Settings() {
         </ChipRow>
       </Card>
 
-      <Card style={{ gap: 12 }}>
+      <Card style={{ gap: 0 }}>
         <SectionTitle title="Appearance" />
-        <ThemePicker />
+        <Row
+          icon="palette-outline"
+          title="Theme, colours & font"
+          subtitle={[
+            s.themeMode === 'system' ? 'System mode' : s.themeMode === 'dark' ? 'Dark' : 'Light',
+            s.accent === 'custom' ? 'Custom colour' : (ACCENTS[s.accent as PresetAccent]?.name ?? 'Teal'),
+            FONT_OPTIONS.find((f) => f.key === s.fontStyle)?.label ?? 'System',
+          ].join(' · ')}
+          onPress={() => router.push('/appearance')}
+        />
       </Card>
 
       <Card style={{ gap: 0 }}>
@@ -162,14 +171,17 @@ export default function Settings() {
         icon="delete-forever"
         variant="danger"
         onPress={() =>
-          Alert.alert('Delete everything?', 'Transactions, budgets, bills, SMS history and rules are removed. Accounts & categories stay. Take a backup first!', [
+          Alert.alert('Delete everything?', 'Transactions, budgets, bills, SMS history and rules are removed. Accounts & categories stay. Bank SMS already on the phone are not read again. Take a backup first!', [
             { text: 'Cancel', style: 'cancel' },
             {
               text: 'Delete',
               style: 'destructive',
               onPress: async () => {
                 await wipeAll(db);
-                await s.set(db, 'smsLastScan', 0);
+                // bank SMS still on the phone are not read again (SMS screen → "Read older SMS too" undoes it)
+                const now = Date.now();
+                await s.set(db, 'smsReadFrom', now);
+                await s.set(db, 'smsLastScan', now);
                 toast('All data cleared');
               },
             },

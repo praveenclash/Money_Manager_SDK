@@ -23,6 +23,9 @@ import {
   deleteNotification,
   clearNotifications,
   deleteNotifications,
+  lendingRows,
+  repaymentCandidates,
+  receiveLendingTxn,
   setBalanceFromSms,
   updateAccountSmsBalance,
   listPayees,
@@ -71,7 +74,8 @@ import { isSaverOn, saverActive, setPhoneSaver } from '../src/store/battery.ts';
 import { ACCENTS, buildTheme, luminance, mix, type AccentKey, type BarStyle, type BodyStyle, type FooterStyle } from '../src/theme/index.ts';
 import { evalAmount } from '../src/lib/calc.ts';
 import { guessCategory } from '../src/lib/categorize.ts';
-import { captureNotification, checkBudgetAlerts, notifySmsImport, syncNotificationList } from '../src/lib/notify.ts';
+import { captureNotification, checkBudgetAlerts, notifySmsImport, smsImportMessage, syncNotificationList } from '../src/lib/notify.ts';
+import { personIn } from '../src/lib/lendMatch.ts';
 import { acceptAllPending, acceptPendingSms, linkPendingSms, processSmsBatch, scanSince, type ImportResult, type SmsDraft } from '../src/lib/smsImport.ts';
 // @ts-expect-error plain JS shim
 import { sent, setPermission } from './shims/expo-notifications.mjs';
@@ -96,7 +100,7 @@ const assertRejects = async (name: string, fn: () => Promise<unknown>) => {
   }
 };
 
-const emptyRes = (): ImportResult => ({ scanned: 0, added: 0, pending: 0, upcoming: 0, ignored: 0, duplicates: 0, matched: 0, addedTxns: [], matchedTxns: [] });
+const emptyRes = (): ImportResult => ({ scanned: 0, added: 0, pending: 0, upcoming: 0, ignored: 0, duplicates: 0, matched: 0, addedTxns: [], matchedTxns: [], repaid: 0, repaidTxns: [] });
 
 async function freshDb() {
   const db = openTestDb() as unknown as DB;
@@ -718,6 +722,68 @@ async function main() {
     ok('backup includes lendings', Array.isArray((backup.data as Record<string, unknown[]>).lendings) && (backup.data as Record<string, unknown[]>).lendings.length === 2);
     await wipeAll(db);
     eq('delete all transactions also clears reminders', (await listLendings(db)).length, 0);
+  }
+
+  section('money back: a friend pays back part of a money reminder (bank SMS)');
+  {
+    eq('names: "Sasi Kumar" in the UPI credit', personIn('Sasi Kumar', 'from SASI KUMAR-romansasi001-1@okicici(UPI Ref'), true);
+    eq('…"Sasi" is not "Sasikala"', personIn('Sasi', 'from SASIKALA-x@okaxis'), false);
+    eq('…titles ignored ("Mr. Ravi" ↔ RAVI)', personIn('Mr. Ravi', 'credited from RAVI'), true);
+    eq('…every word must be there', personIn('Sasi Kumar', 'from SASI-x@ybl'), false);
+
+    const db = await freshDb();
+    useSettings.setState({ smsEnabled: true, smsAutoImport: true, smsSenderMode: 'all', smsSenders: [], smsBlocked: [], smsAutoCreateAccounts: true, smsNotify: false, currency: '₹', lendSkipped: [] });
+    const D1 = dayjs('2026-12-24T15:50:00').valueOf();
+    const D2 = dayjs('2026-12-25T15:41:28').valueOf();
+    const gave = { id: 'g1', address: 'JK-IOBCHN-S', body: 'Your a/c XXXXX27 debited for payee SASI KUMAR for Rs. 100.00 on 2026-12-24, ref 672427567690.If not you, report to your bank immediately-IOB.', date: D1 };
+    const back80 = { id: 'g2', address: 'JK-IOBCHN-S', body: 'Your a/c no. XXXXX27 is credited by Rs.80.00 on 2026-12-25 15:41:28.180  from SASI KUMAR-romansasi001-1@okicici(UPI Ref no 635994968012)- IOB', date: D2 };
+    await processSmsBatch(db, [gave]);
+    const spent = (await listTxns(db))[0];
+    const iob = spent.account_id!;
+    const lid = await saveLending(db, { person: 'Sasi Kumar', amount: 100, account_id: iob, lent_on: spent.date, remind_at: D1 + 7 * 864e5, from_txn_id: spent.id });
+    const bal = async () => (await listAccounts(db)).find((a) => a.id === iob)!.balance;
+    const before = await bal();
+
+    const r = await processSmsBatch(db, [back80]);
+    eq('₹80 credit from Sasi Kumar → money back, not income', [r.repaid, r.added, r.repaidTxns[0]?.person, r.repaidTxns[0]?.left], [1, 0, 'Sasi Kumar', 20]);
+    const l1 = (await listLendings(db))[0];
+    eq('…reminder: got 80, 20 still due, still open', [l1.returned, l1.amount - l1.returned, l1.settled_at], [80, 20, null]);
+    eq('…bank balance +80', (await bal()) - before, 80);
+    const p = { from: dayjs('2026-12-01').valueOf(), to: dayjs('2027-01-01').valueOf() };
+    eq('…reports: no income, no expense', [(await summary(db, p.from, p.to)).income, (await summary(db, p.from, p.to)).expense], [0, 0]);
+    const tl = (await lendingRows(db)).filter((x) => x.lending_id === lid);
+    eq('…timeline: gave 100 (SMS), got back 80 (SMS) into IOB', tl.map((x) => [x.amount, !!x.sms_hash, x.account_id ? 'out' : 'back', x.to_account_id === iob || x.account_id === iob]), [[100, true, 'out', true], [80, true, 'back', true]]);
+    eq('…same SMS again → nothing twice', [(await processSmsBatch(db, [back80])).duplicates, (await lendingRows(db)).length], [1, 2]);
+    const msg = smsImportMessage(r, '₹');
+    eq('…notification: "Got ₹80 back from Sasi Kumar" → Money reminders', [msg?.title, msg?.body, msg?.url], ['Got ₹80 back from Sasi Kumar', '₹20 still due · counted on Money reminders.', '/lent']);
+
+    const ravi = await processSmsBatch(db, [{ id: 'g3', address: 'JK-IOBCHN-S', body: 'Your a/c no. XXXXX27 is credited by Rs.15.00 on 2026-12-25 16:00:00.000  from RAVI K-ravik@ybl(UPI Ref no 635994968013)- IOB', date: D2 + 1000 }]);
+    eq('credit from someone else → income', [ravi.added, ravi.repaid], [1, 0]);
+    const tooMuch = await processSmsBatch(db, [{ id: 'g4', address: 'JK-IOBCHN-S', body: 'Your a/c no. XXXXX27 is credited by Rs.50.00 on 2026-12-25 17:00:00.000  from SASI KUMAR-romansasi001-1@okicici(UPI Ref no 635994968014)- IOB', date: D2 + 2000 }]);
+    eq('Sasi sends 50 but only 20 is due → income (may be for something else)', [tooMuch.added, tooMuch.repaid], [1, 0]);
+    const rest = await processSmsBatch(db, [{ id: 'g5', address: 'JK-IOBCHN-S', body: 'Your a/c no. XXXXX27 is credited by Rs.20.00 on 2026-12-26 10:00:00.000  from SASI KUMAR-romansasi001-1@okicici(UPI Ref no 635994968015)- IOB', date: D2 + 864e5 }]);
+    eq('last ₹20 → paid back in full', [rest.repaid, rest.repaidTxns[0]?.left, !!(await listLendings(db))[0].settled_at], [1, 0, true]);
+    eq('…notification says so', smsImportMessage(rest, '₹')?.body, 'Sasi Kumar paid back in full 🎉');
+
+    // an income added before the reminder existed (old data): suggested, then linked by hand
+    const db2 = await freshDb();
+    const T0 = dayjs('2026-12-20T10:00:00').valueOf();
+    await processSmsBatch(db2, [{ id: 'm1', address: 'JK-IOBCHN-S', body: 'Your a/c no. XXXXX27 is credited by Rs.300.00 on 2026-12-22 09:00:00.000  from MAL RAJ-malraj@okaxis(UPI Ref no 635994968016)- IOB', date: T0 + 2 * 864e5 }]);
+    const inc = (await listTxns(db2))[0];
+    eq('old credit was added as income', inc.type, 'income');
+    const mal = await saveLending(db2, { person: 'Mal raj', amount: 700, account_id: inc.account_id, lent_on: T0, remind_at: null });
+    let c = await repaymentCandidates(db2);
+    eq('…suggested as money back for Mal raj', c.map((x) => [x.lending_id, x.txn.id]), [[mal, inc.id]]);
+    eq('…"Not this" hides it', (await repaymentCandidates(db2, [`${mal}:${inc.id}`])).length, 0);
+    const res = await receiveLendingTxn(db2, mal, inc.amount, inc.account_id, inc.date, { fromTxnId: inc.id });
+    eq('…linked: 400 still due, income gone', [res.left, !!(await getTxn(db2, inc.id))], [400, false]);
+    const back = (await lendingRows(db2)).find((x) => x.to_account_id);
+    eq('…money-back row keeps date, account and the SMS', [back?.date, back?.to_account_id, !!back?.sms_hash, back?.source], [inc.date, inc.account_id, true, 'sms']);
+    c = await repaymentCandidates(db2);
+    eq('…no more suggestion', c.length, 0);
+    eq('…its SMS read again → nothing twice', (await processSmsBatch(db2, [{ id: 'm1', address: 'JK-IOBCHN-S', body: 'Your a/c no. XXXXX27 is credited by Rs.300.00 on 2026-12-22 09:00:00.000  from MAL RAJ-malraj@okaxis(UPI Ref no 635994968016)- IOB', date: T0 + 2 * 864e5 }])).duplicates, 1);
+    // an income cannot be counted twice
+    eq('…linking the same income again does nothing', (await receiveLendingTxn(db2, mal, 300, null, Date.now(), { fromTxnId: inc.id })).left, 400);
   }
 
   section('reset app');

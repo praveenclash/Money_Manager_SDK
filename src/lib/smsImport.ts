@@ -17,8 +17,12 @@ import {
   updateAccountSmsBalance,
   findSmsMatches,
   linkSmsToTxn,
+  openLendings,
+  receiveLendingTxn,
   type TxnInput,
 } from '@/db/repo';
+import { pickLending } from './lendMatch';
+import { syncLendReminder } from './notify';
 import type { SmsMessage } from '@/db/types';
 import { getSettings, type Settings, type SmsSenderRule } from '@/store/settings';
 import { bumpData } from '@/store/dataVersion';
@@ -34,6 +38,8 @@ export type SmsDraft = TxnInput & {
   matched?: boolean;
   /** Several entries could be this SMS: the user picks one in Review. */
   dupOf?: string[];
+  /** A friend paying back this money reminder (not added as income). */
+  lendingId?: string;
 };
 
 export type UpcomingInfo = {
@@ -56,9 +62,24 @@ export type ImportResult = {
   /** id: the entry, so a notification can open it. */
   addedTxns: { id?: string; amount: number; type: string; merchant?: string }[];
   matchedTxns: { id?: string; amount: number; type: string; merchant?: string }[];
+  /** Credits counted as money back for a money reminder. */
+  repaid: number;
+  repaidTxns: { id?: string; lendingId: string; amount: number; person: string; left: number }[];
 };
 
-export const emptyResult = (): ImportResult => ({ scanned: 0, added: 0, pending: 0, upcoming: 0, ignored: 0, duplicates: 0, matched: 0, addedTxns: [], matchedTxns: [] });
+export const emptyResult = (): ImportResult => ({
+  scanned: 0,
+  added: 0,
+  pending: 0,
+  upcoming: 0,
+  ignored: 0,
+  duplicates: 0,
+  matched: 0,
+  addedTxns: [],
+  matchedTxns: [],
+  repaid: 0,
+  repaidTxns: [],
+});
 
 export const smsHash = (address: string, body: string) => hashString(`${senderCode(address) ?? address}|${body.replace(/\s+/g, ' ').trim()}`);
 
@@ -194,6 +215,19 @@ export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: 
         draft.dupOf = matches.map((x) => x.id);
       }
 
+      // A friend paying back a money reminder (name in the SMS, not more than is due): count it there, not as income.
+      if (type === 'income' && autoAdd && !draft.dupOf) {
+        const lend = pickLending(await openLendings(db), { amount: t.amount, date: when, text: `${t.merchant ?? ''} ${sms.body}` });
+        if (lend) {
+          const { left, txnId } = await receiveLendingTxn(db, lend.id, t.amount, accountId, when, { smsHash: id, source: 'sms' });
+          await insertSms(db, { id, sms_id: sms.id, address: sms.address, body: sms.body, date: when, status: 'imported', parsed: JSON.stringify({ ...draft, lendingId: lend.id }), txn_id: txnId });
+          await syncLendReminder(db, lend.id).catch(() => {});
+          res.repaid++;
+          res.repaidTxns.push({ id: txnId ?? undefined, lendingId: lend.id, amount: t.amount, person: lend.person, left });
+          continue;
+        }
+      }
+
       if (autoAdd && !draft.dupOf) {
         const txnId = await saveTxn(db, draft, { silent: true });
         await insertSms(db, { id, sms_id: sms.id, address: sms.address, body: sms.body, date: when, status: 'imported', parsed: JSON.stringify(draft), txn_id: txnId });
@@ -207,7 +241,7 @@ export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: 
       console.warn('SMS import failed', e);
     }
   }
-  if (res.added || res.pending || res.upcoming || res.matched) bumpData();
+  if (res.added || res.pending || res.upcoming || res.matched || res.repaid) bumpData();
   return res;
 }
 

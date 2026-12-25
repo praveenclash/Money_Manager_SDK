@@ -21,6 +21,7 @@ export async function refreshAll(db: SQLiteDatabase): Promise<string> {
     const r = await scanInbox(db);
     if (r?.added) parts.push(`${r.added} from SMS`);
     if (r?.matched) parts.push(`${r.matched} SMS matched`);
+    if (r?.repaid) parts.push(`${r.repaid} money back`);
     if (r?.pending) parts.push(`${r.pending} to review`);
   } catch (e) {
     console.warn('refresh: sms', e);

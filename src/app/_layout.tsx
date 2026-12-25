@@ -172,6 +172,7 @@ function Bootstrap() {
           <Stack.Screen name="rules" options={{ title: 'Merchant rules' }} />
           <Stack.Screen name="data" options={{ title: 'CSV & backup' }} />
           <Stack.Screen name="settings" options={{ title: 'Profile' }} />
+          <Stack.Screen name="appearance" options={{ title: 'Appearance' }} />
           <Stack.Screen name="sheets" options={{ title: 'Google Sheets' }} />
           <Stack.Screen name="goals" options={{ title: 'Savings goals' }} />
           <Stack.Screen name="lent" options={{ title: 'Money reminders' }} />
@@ -294,8 +295,9 @@ function AppServices() {
       const res = await scanInbox(db);
       // SMS that came while the app was closed are now imported: swap their alerts for one summary
       if (res) SmsReader.clearNotifications();
-      const notified = res && (res.added || res.pending || res.matched) ? await notifySmsImport(res, db) : false;
+      const notified = res && (res.added || res.pending || res.matched || res.repaid) ? await notifySmsImport(res, db) : false;
       if (!notified && res?.added) toast(`${res.added} transaction${res.added > 1 ? 's' : ''} added from SMS`);
+      else if (!notified && res?.repaid) toast(`${res.repaid} money reminder${res.repaid > 1 ? 's' : ''} paid back (from SMS)`);
       else if (!notified && res?.matched) toast(`${res.matched} SMS matched entries you added`, 'info');
       else if (!notified && res?.pending) toast(`${res.pending} bank SMS waiting for review`, 'info');
       if (bills || res?.added) await checkBudgetAlerts(db);
@@ -335,6 +337,7 @@ function AppServices() {
       const first = r.addedTxns[0];
       if (first) toast(`${first.type === 'income' ? 'Credited' : 'Spent'} ${formatMoney(first.amount, currency)}${first.merchant ? ` · ${first.merchant}` : ''}`);
       else if (r.matched) toast('Bank SMS matched the entry you added', 'info');
+      else if (r.repaidTxns[0]) toast(`Got ${formatMoney(r.repaidTxns[0].amount, currency)} back from ${r.repaidTxns[0].person}`);
       else if (r.pending) toast('New bank SMS waiting for review', 'info');
       else if (r.upcoming) toast('Upcoming auto-debit detected', 'info');
       if (r.added) await checkBudgetAlerts(db);

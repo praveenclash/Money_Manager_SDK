@@ -40,6 +40,8 @@ export type Settings = {
   smsHistoryDays: number;
   /** SMS older than this are never read (set by Reset app, so bank SMS still on the phone do not come back); 0 = no limit. */
   smsReadFrom: number;
+  /** "lendingId:txnId" incomes the user said are not money back for that money reminder (no suggestion again). */
+  lendSkipped: string[];
   /** all = any bank SMS we recognise; only = just the sender IDs in smsSenders. */
   smsSenderMode: 'all' | 'only';
   smsSenders: SmsSenderRule[];
@@ -122,6 +124,7 @@ const DEFAULTS: Omit<Settings, 'loaded'> = {
   smsLastScan: 0,
   smsHistoryDays: 60,
   smsReadFrom: 0,
+  lendSkipped: [],
   smsSenderMode: 'all',
   smsSenders: [],
   smsBlocked: [],

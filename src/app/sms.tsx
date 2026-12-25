@@ -62,7 +62,10 @@ export default function SmsScreen() {
 
   const report = (r: Awaited<ReturnType<typeof processSmsBatch>> | null) => {
     if (!r) return toast('SMS reading is off or not permitted', 'error');
-    toast(`Scanned ${r.scanned}: ${r.added} added${r.matched ? `, ${r.matched} matched your entries` : ''}, ${r.pending} to review, ${r.upcoming} upcoming`, r.added || r.pending || r.matched ? 'success' : 'info');
+    toast(
+      `Scanned ${r.scanned}: ${r.added} added${r.matched ? `, ${r.matched} matched your entries` : ''}${r.repaid ? `, ${r.repaid} money back` : ''}, ${r.pending} to review, ${r.upcoming} upcoming`,
+      r.added || r.pending || r.matched || r.repaid ? 'success' : 'info',
+    );
     if (r.added) checkBudgetAlerts(db).catch(() => {});
   };
 

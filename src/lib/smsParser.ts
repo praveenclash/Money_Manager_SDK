@@ -200,6 +200,9 @@ function findMerchant(body: string, kind: 'debit' | 'credit'): string | undefine
   // SBI: "trf to NAME Refno"
   const trf = body.match(new RegExp(`trf\\s+to\\s+(.+?)${MERCHANT_STOP}`, 'i'));
   if (trf) return cleanMerchant(trf[1]);
+  // IOB UPI credit: "from SASI KUMAR-romansasi001-1@okicici(UPI Ref…": the name written before the UPI id
+  const named = body.match(/(?:\bfrom|\bto)\s+([A-Za-z][A-Za-z .']{1,40}?)\s*-\s*[A-Za-z0-9._-]+@[A-Za-z]+/i);
+  if (named) return cleanMerchant(named[1]);
   if (kind === 'debit') {
     const vpa = body.match(/(?:to|vpa)\s+([a-z0-9._-]+@[a-z]+)/i);
     if (vpa) return cleanMerchant(vpa[1]);

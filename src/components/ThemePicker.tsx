@@ -7,7 +7,7 @@ import { ACCENTS, buildTheme, useTheme, type BarStyle, type BodyStrength, type B
 import { ColorSheet } from './ColorSheet';
 import { useSettings } from '@/store/settings';
 import { familyFor, FONT_OPTIONS, loadFontPreviews, TEXT_SIZE_OPTIONS } from '@/theme/fonts';
-import { Chip, Grid, Icon, Segmented, T, tapFeedback } from './ui';
+import { Card, Chip, Grid, Icon, SectionTitle, Segmented, T, tapFeedback } from './ui';
 
 type PickTarget = 'accent' | 'header' | 'footer' | 'body';
 
@@ -42,8 +42,19 @@ const FOOTER_OPTIONS: { key: FooterStyle; label: string }[] = [
   { key: 'custom', label: 'Custom' },
 ];
 
-/** Light / dark / system, gradient theme, header + footer colours, with a live preview. */
-export function ThemePicker() {
+/** On the Appearance page each group is its own card; elsewhere the options run in one column. */
+function Section({ page, title, children }: { page?: boolean; title: string; children: React.ReactNode }) {
+  if (!page) return <>{children}</>;
+  return (
+    <Card style={{ gap: 12 }}>
+      <SectionTitle title={title} />
+      {children}
+    </Card>
+  );
+}
+
+/** Light / dark / system, gradient theme, header + footer colours, with a live preview. `page`: the full Appearance screen. */
+export function ThemePicker({ page }: { page?: boolean } = {}) {
   const t = useTheme();
   const db = useSQLiteContext();
   const s = useSettings();
@@ -68,102 +79,112 @@ export function ThemePicker() {
 
   return (
     <View style={{ gap: 14 }}>
-      <Preview t={t} />
+      <Section page={page} title="Preview">
+        <Preview t={t} />
+      </Section>
 
-      <T v="small">Mode</T>
-      <Segmented
-        value={s.themeMode}
-        onChange={(v) => s.set(db, 'themeMode', v)}
-        options={[
-          { key: 'system', label: 'System' },
-          { key: 'light', label: 'Light' },
-          { key: 'dark', label: 'Dark' },
-        ]}
-      />
+      <Section page={page} title="Mode & colour">
+        <T v="small">Mode</T>
+        <Segmented
+          value={s.themeMode}
+          onChange={(v) => s.set(db, 'themeMode', v)}
+          options={[
+            { key: 'system', label: 'System' },
+            { key: 'light', label: 'Light' },
+            { key: 'dark', label: 'Dark' },
+          ]}
+        />
 
-      <T v="small">Colour theme</T>
-      <Grid minItemWidth={74} gap={10}>
-        {(Object.keys(ACCENTS) as PresetAccent[]).map((k) => {
-          const g = buildTheme(t.dark, k).gradient;
-          const sel = k === s.accent;
-          return (
-            <Pressable
-              key={k}
-              onPress={() => {
-                tapFeedback();
-                s.set(db, 'accent', k);
-              }}
-              style={{ gap: 6, alignItems: 'stretch' }}
-            >
-              {/* ring sits outside the swatch so selecting does not shrink it */}
-              <View style={{ borderRadius: 18, padding: 3, borderWidth: 2, borderColor: sel ? t.primary : 'transparent' }}>
-                <LinearGradient colors={g} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={{ height: 48, borderRadius: 13, alignItems: 'center', justifyContent: 'center' }}>
-                  {sel ? <Icon name="check" color="#fff" size={22} /> : null}
-                </LinearGradient>
-              </View>
-              <Text numberOfLines={1} style={{ textAlign: 'center', color: sel ? t.text : t.textMuted, fontSize: 12, fontWeight: sel ? '700' : '500' }}>
-                {ACCENTS[k].name}
-              </Text>
-            </Pressable>
-          );
-        })}
-        <Pressable
-          key="custom"
-          onPress={() => {
-            tapFeedback();
-            setPick('accent');
-          }}
-          style={{ gap: 6, alignItems: 'stretch' }}
-        >
-          <View style={{ borderRadius: 18, padding: 3, borderWidth: 2, borderColor: s.accent === 'custom' ? t.primary : 'transparent' }}>
-            <LinearGradient
-              colors={s.accent === 'custom' ? buildTheme(t.dark, 'custom', { accentColor: s.accentColor }).gradient : ['#F43F5E', '#F59E0B', '#10B981', '#3B82F6', '#A855F7']}
-              start={{ x: 0, y: 0 }}
-              end={{ x: 1, y: 1 }}
-              style={{ height: 48, borderRadius: 13, alignItems: 'center', justifyContent: 'center' }}
-            >
-              <Icon name={s.accent === 'custom' ? 'check' : 'eyedropper-variant'} color="#fff" size={22} />
-            </LinearGradient>
+        <T v="small">Colour theme</T>
+        <Grid minItemWidth={74} gap={10}>
+          {(Object.keys(ACCENTS) as PresetAccent[]).map((k) => {
+            const g = buildTheme(t.dark, k).gradient;
+            const sel = k === s.accent;
+            return (
+              <Pressable
+                key={k}
+                onPress={() => {
+                  tapFeedback();
+                  s.set(db, 'accent', k);
+                }}
+                style={{ gap: 6, alignItems: 'stretch' }}
+              >
+                {/* ring sits outside the swatch so selecting does not shrink it */}
+                <View style={{ borderRadius: 18, padding: 3, borderWidth: 2, borderColor: sel ? t.primary : 'transparent' }}>
+                  <LinearGradient colors={g} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={{ height: 48, borderRadius: 13, alignItems: 'center', justifyContent: 'center' }}>
+                    {sel ? <Icon name="check" color="#fff" size={22} /> : null}
+                  </LinearGradient>
+                </View>
+                <Text numberOfLines={1} style={{ textAlign: 'center', color: sel ? t.text : t.textMuted, fontSize: 12, fontWeight: sel ? '700' : '500' }}>
+                  {ACCENTS[k].name}
+                </Text>
+              </Pressable>
+            );
+          })}
+          <Pressable
+            key="custom"
+            onPress={() => {
+              tapFeedback();
+              setPick('accent');
+            }}
+            style={{ gap: 6, alignItems: 'stretch' }}
+          >
+            <View style={{ borderRadius: 18, padding: 3, borderWidth: 2, borderColor: s.accent === 'custom' ? t.primary : 'transparent' }}>
+              <LinearGradient
+                colors={s.accent === 'custom' ? buildTheme(t.dark, 'custom', { accentColor: s.accentColor }).gradient : ['#F43F5E', '#F59E0B', '#10B981', '#3B82F6', '#A855F7']}
+                start={{ x: 0, y: 0 }}
+                end={{ x: 1, y: 1 }}
+                style={{ height: 48, borderRadius: 13, alignItems: 'center', justifyContent: 'center' }}
+              >
+                <Icon name={s.accent === 'custom' ? 'check' : 'eyedropper-variant'} color="#fff" size={22} />
+              </LinearGradient>
+            </View>
+            <Text numberOfLines={1} style={{ textAlign: 'center', color: s.accent === 'custom' ? t.text : t.textMuted, fontSize: 12, fontWeight: s.accent === 'custom' ? '700' : '500' }}>
+              Any colour
+            </Text>
+          </Pressable>
+        </Grid>
+      </Section>
+
+      <Section page={page} title="Background">
+        <T v="small">Background (body)</T>
+        <Grid minItemWidth={96} gap={8}>
+          {BODY_OPTIONS.map((o) => (
+            <Chip key={o.key} label={o.label} icon={o.icon} selected={s.bodyStyle === o.key} onPress={() => (o.key === 'custom' ? setPick('body') : s.set(db, 'bodyStyle', o.key))} />
+          ))}
+        </Grid>
+        {s.bodyStyle === 'custom' ? <Swatches value={s.bodyColor} onChange={(c) => s.set(db, 'bodyColor', c)} t={t} onMore={() => setPick('body')} /> : null}
+        {s.bodyStyle === 'tint' || s.bodyStyle === 'custom' ? (
+          <View style={{ gap: 6 }}>
+            <T v="tiny">Colour strength</T>
+            <Segmented value={s.bodyStrength} onChange={(v) => s.set(db, 'bodyStrength', v)} options={STRENGTH_OPTIONS} />
           </View>
-          <Text numberOfLines={1} style={{ textAlign: 'center', color: s.accent === 'custom' ? t.text : t.textMuted, fontSize: 12, fontWeight: s.accent === 'custom' ? '700' : '500' }}>
-            Any colour
-          </Text>
-        </Pressable>
-      </Grid>
+        ) : null}
+      </Section>
 
-      <T v="small">Background (body)</T>
-      <Grid minItemWidth={96} gap={8}>
-        {BODY_OPTIONS.map((o) => (
-          <Chip key={o.key} label={o.label} icon={o.icon} selected={s.bodyStyle === o.key} onPress={() => (o.key === 'custom' ? setPick('body') : s.set(db, 'bodyStyle', o.key))} />
-        ))}
-      </Grid>
-      {s.bodyStyle === 'custom' ? <Swatches value={s.bodyColor} onChange={(c) => s.set(db, 'bodyColor', c)} t={t} onMore={() => setPick('body')} /> : null}
-      {s.bodyStyle === 'tint' || s.bodyStyle === 'custom' ? (
-        <View style={{ gap: 6 }}>
-          <T v="tiny">Colour strength</T>
-          <Segmented value={s.bodyStrength} onChange={(v) => s.set(db, 'bodyStrength', v)} options={STRENGTH_OPTIONS} />
-        </View>
-      ) : null}
+      <Section page={page} title="Header & footer">
+        <T v="small">Header (top bar & cards)</T>
+        <Segmented value={s.headerStyle} onChange={(v) => s.set(db, 'headerStyle', v)} options={HEADER_OPTIONS} />
+        <T v="tiny">
+          {s.headerStyle === 'glass'
+            ? 'Frosted top bar, theme gradient on cards.'
+            : s.headerStyle === 'gradient'
+              ? 'Theme gradient on the top bar and cards.'
+              : s.headerStyle === 'solid'
+                ? 'One flat theme colour.'
+                : 'Pick your own colour below.'}
+        </T>
+        {s.headerStyle === 'custom' ? <Swatches value={s.headerColor} onChange={(c) => s.set(db, 'headerColor', c)} t={t} onMore={() => setPick('header')} /> : null}
 
-      <T v="small">Header (top bar & cards)</T>
-      <Segmented value={s.headerStyle} onChange={(v) => s.set(db, 'headerStyle', v)} options={HEADER_OPTIONS} />
-      <T v="tiny">
-        {s.headerStyle === 'glass'
-          ? 'Frosted top bar, theme gradient on cards.'
-          : s.headerStyle === 'gradient'
-            ? 'Theme gradient on the top bar and cards.'
-            : s.headerStyle === 'solid'
-              ? 'One flat theme colour.'
-              : 'Pick your own colour below.'}
-      </T>
-      {s.headerStyle === 'custom' ? <Swatches value={s.headerColor} onChange={(c) => s.set(db, 'headerColor', c)} t={t} onMore={() => setPick('header')} /> : null}
+        <T v="small">Footer (bottom tab bar)</T>
+        <Segmented value={s.footerStyle} onChange={(v) => s.set(db, 'footerStyle', v)} options={FOOTER_OPTIONS} />
+        {s.footerStyle === 'dark' && !t.dark ? <T v="tiny">Dark bar shows in dark mode; light mode uses glass.</T> : null}
+        {s.footerStyle === 'custom' ? <Swatches value={s.footerColor} onChange={(c) => s.set(db, 'footerColor', c)} t={t} onMore={() => setPick('footer')} /> : null}
+      </Section>
 
-      <T v="small">Footer (bottom tab bar)</T>
-      <Segmented value={s.footerStyle} onChange={(v) => s.set(db, 'footerStyle', v)} options={FOOTER_OPTIONS} />
-      {s.footerStyle === 'dark' && !t.dark ? <T v="tiny">Dark bar shows in dark mode; light mode uses glass.</T> : null}
-      {s.footerStyle === 'custom' ? <Swatches value={s.footerColor} onChange={(c) => s.set(db, 'footerColor', c)} t={t} onMore={() => setPick('footer')} /> : null}
-
-      <FontPicker />
+      <Section page={page} title="Font & text size">
+        <FontPicker />
+      </Section>
 
       {s.headerStyle !== 'glass' || s.footerStyle !== 'glass' || s.accent !== 'teal' || s.bodyStyle !== 'soft' ? (
         <Pressable

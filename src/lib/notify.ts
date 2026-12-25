@@ -176,7 +176,7 @@ export const SMS_NOTIFY_URL = '/sms';
  */
 /** Title, text and the screen to open for what an SMS read did (one entry → that entry; review → SMS screen). */
 export function smsImportMessage(r: ImportResult, currency: string): { title: string; body: string; url: string } | null {
-  if (!r.added && !r.pending && !r.upcoming && !r.matched) return null;
+  if (!r.added && !r.pending && !r.upcoming && !r.matched && !r.repaid) return null;
   const money = (n: number) => formatMoney(n, currency);
   const line = (x: ImportResult['addedTxns'][number]) =>
     `${x.type === 'income' ? 'Credited' : 'Spent'} ${money(x.amount)}${x.merchant ? ` · ${x.merchant}` : ''}`;
@@ -184,7 +184,18 @@ export function smsImportMessage(r: ImportResult, currency: string): { title: st
   let title: string;
   let body: string;
   let url: string;
-  if (r.added === 1 && r.addedTxns[0]) {
+  const back = (x: ImportResult['repaidTxns'][number]) => `Got ${money(x.amount)} back from ${x.person}`;
+  if (r.repaid && !r.added) {
+    const x = r.repaidTxns[0];
+    title = r.repaid === 1 && x ? back(x) : `${r.repaid} money reminders paid back`;
+    body =
+      r.repaid === 1 && x
+        ? x.left > 0
+          ? `${money(x.left)} still due · counted on Money reminders.`
+          : `${x.person} paid back in full 🎉`
+        : r.repaidTxns.slice(0, 3).map(back).join('\n');
+    url = LEND_NOTIFY_URL;
+  } else if (r.added === 1 && r.addedTxns[0]) {
     title = line(r.addedTxns[0]);
     body = 'Added from bank SMS. Tap to see it.';
     url = r.addedTxns[0].id ? `/transaction/${r.addedTxns[0].id}` : '/transactions';
@@ -206,6 +217,7 @@ export function smsImportMessage(r: ImportResult, currency: string): { title: st
     url = BILL_NOTIFY_URL;
   }
   if (r.added && r.matched) body += `\n${r.matched} more matched entries you added.`;
+  if (r.added && r.repaid) body += `\n${r.repaidTxns.map(back).join('\n')}`;
   if ((r.added || r.matched) && r.pending) body += `\n${r.pending} more waiting for review.`;
   return { title, body, url };
 }

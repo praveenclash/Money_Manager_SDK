@@ -1,13 +1,13 @@
 import React, { useState } from 'react';
 import { Alert, Pressable, View } from 'react-native';
-import { useLocalSearchParams } from 'expo-router';
 import { useSQLiteContext } from 'expo-sqlite';
 import dayjs from 'dayjs';
 import { Text } from '@/components/AppText';
-import { useTheme } from '@/theme';
+import { useTheme, withAlpha, type Theme } from '@/theme';
+import { useSettings } from '@/store/settings';
 import { useDbQuery, useNow } from '@/hooks/useDbQuery';
-import { deleteLending, listAccounts, listLendings, receiveLending, reopenLending, saveLending } from '@/db/repo';
-import type { AccountWithBalance, Lending } from '@/db/types';
+import { deleteLending, lendingRows, listAccounts, listLendings, receiveLending, receiveLendingTxn, reopenLending, repaymentCandidates, saveLending, type RepaymentCandidate } from '@/db/repo';
+import type { AccountWithBalance, Lending, Transaction } from '@/db/types';
 import { evalAmount } from '@/lib/calc';
 import { cancelNotification, syncLendReminder as syncReminder } from '@/lib/notify';
 import { Button, Card, Chip, ChipRow, EmptyState, HeroCard, Icon, IconCircle, Input, Screen, Sheet, T, toast } from '@/components/ui';
@@ -24,21 +24,47 @@ export default function Lent() {
   const db = useSQLiteContext();
   const now = useNow();
   const { fmt } = useMoney();
-  const params = useLocalSearchParams<{ new?: string }>();
   const blank = (): Draft => ({ person: '', amount: '', note: '', lent_on: Date.now(), remind: true, remind_at: defaultRemind() });
-  // Opened from the + button (?new=1): start a new one straight away.
-  const [draft, setDraft] = useState<Draft | null>(() => (params.new ? blank() : null));
+  // the add popup opens only from the "Reminder to someone" button
+  const [draft, setDraft] = useState<Draft | null>(null);
   const [calc, setCalc] = useState(false);
   const [receive, setReceive] = useState<Receive | null>(null);
   const [showDone, setShowDone] = useState(false);
+  // money reminders whose timeline is open
+  const [shown, setShown] = useState<string[]>([]);
+  const lendSkipped = useSettings((s) => s.lendSkipped);
+  const setSetting = useSettings((s) => s.set);
   const { data } = useDbQuery(
     async (db) => {
-      const [items, accounts] = await Promise.all([listLendings(db), listAccounts(db)]);
-      return { items, accounts };
+      const [items, accounts, rows, cands] = await Promise.all([listLendings(db), listAccounts(db), lendingRows(db), repaymentCandidates(db, lendSkipped)]);
+      return { items, accounts, rows, cands };
     },
-    [],
-    { items: [] as Lending[], accounts: [] as AccountWithBalance[] },
+    [lendSkipped],
+    { items: [] as Lending[], accounts: [] as AccountWithBalance[], rows: [] as Transaction[], cands: [] as RepaymentCandidate[] },
   );
+  const toggleTimeline = (id: string) => setShown((v) => (v.includes(id) ? v.filter((x) => x !== id) : [...v, id]));
+
+  /** An income that is really this friend paying back: move it onto the money reminder. */
+  const linkBack = (l: Lending, x: Transaction) => {
+    const due = l.amount - l.returned;
+    const left = Math.max(0, due - x.amount);
+    Alert.alert(
+      `Money back from ${l.person}?`,
+      `${fmt(x.amount)} on ${dayjs(x.date).format('D MMM, h:mm A')} is counted here instead of as income. ${left > 0.005 ? `${fmt(left)} stays due.` : 'Paid back in full.'}`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Count it',
+          onPress: async () => {
+            const r = await receiveLendingTxn(db, l.id, x.amount, x.account_id, x.date, { fromTxnId: x.id });
+            await syncReminder(db, l.id);
+            toast(r.left > 0 ? `Got ${fmt(x.amount)} back · ${fmt(r.left)} still due` : `${l.person} paid back in full 🎉`);
+          },
+        },
+      ],
+    );
+  };
+  const notThis = (l: Lending, x: Transaction) => setSetting(db, 'lendSkipped', [...lendSkipped, `${l.id}:${x.id}`].slice(-300));
 
   const open = data.items.filter((l) => !l.settled_at);
   const done = data.items.filter((l) => l.settled_at);
@@ -134,7 +160,7 @@ export default function Lent() {
       </HeroCard>
 
       <Button
-        title="Lent money to someone"
+        title="Reminder to someone"
         icon="plus"
         variant="gradient"
         onPress={() => {
@@ -157,18 +183,24 @@ export default function Lent() {
           </Pressable>
           {showDone
             ? done.map((l) => (
-                <View key={l.id} style={{ flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 6 }}>
-                  <IconCircle icon="check-circle" color={t.income} size={34} />
-                  <View style={{ flex: 1, minWidth: 0 }}>
-                    <T v="label" numberOfLines={1}>
-                      {l.person} · {fmt(l.amount)}
-                    </T>
-                    <T v="tiny">Paid back {dayjs(l.settled_at!).format('D MMM YYYY')}</T>
+                <View key={l.id} style={{ gap: 4, paddingVertical: 6 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                    <Pressable onPress={() => toggleTimeline(l.id)} style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 10 }} accessibilityLabel={`Timeline of ${l.person}`}>
+                      <IconCircle icon="check-circle" color={t.income} size={34} />
+                      <View style={{ flex: 1, minWidth: 0 }}>
+                        <T v="label" numberOfLines={1}>
+                          {l.person} · {fmt(l.amount)}
+                        </T>
+                        <T v="tiny">Paid back {dayjs(l.settled_at!).format('D MMM YYYY')} · Timeline</T>
+                      </View>
+                      <Icon name={shown.includes(l.id) ? 'chevron-up' : 'chevron-down'} size={18} color={t.textMuted} />
+                    </Pressable>
+                    <Button title="Undo" small variant="secondary" onPress={() => undo(l)} />
+                    <Pressable onPress={() => remove(l)} hitSlop={8} accessibilityLabel={`Delete ${l.person}`}>
+                      <Icon name="delete-outline" color={t.textMuted} />
+                    </Pressable>
                   </View>
-                  <Button title="Undo" small variant="secondary" onPress={() => undo(l)} />
-                  <Pressable onPress={() => remove(l)} hitSlop={8} accessibilityLabel={`Delete ${l.person}`}>
-                    <Icon name="delete-outline" color={t.textMuted} />
-                  </Pressable>
+                  {shown.includes(l.id) ? <Timeline l={l} rows={data.rows} accName={accName} fmt={fmt} t={t} /> : null}
                 </View>
               ))
             : null}
@@ -297,12 +329,44 @@ export default function Lent() {
             📝 {l.note}
           </T>
         ) : null}
+        {l.returned ? (
+          <View style={{ gap: 4 }}>
+            <View style={{ height: 6, borderRadius: 3, backgroundColor: t.cardAlt, overflow: 'hidden' }}>
+              <View style={{ width: `${Math.min(100, (l.returned / l.amount) * 100)}%`, height: 6, borderRadius: 3, backgroundColor: t.income }} />
+            </View>
+            <T v="tiny">
+              Got back {fmt(l.returned)} of {fmt(l.amount)} · {fmt(due)} still due
+            </T>
+          </View>
+        ) : null}
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
           <Icon name={l.remind_at ? 'bell-ring-outline' : 'bell-off-outline'} size={14} color={late ? t.danger : t.textMuted} />
-          <T v="tiny" color={late ? t.danger : undefined}>
+          <T v="tiny" color={late ? t.danger : undefined} style={{ flex: 1 }}>
             {l.remind_at ? `${late ? 'Reminder was' : 'Remind'} ${dayjs(l.remind_at).format('ddd, D MMM · h:mm A')}` : 'No reminder'}
           </T>
+          <Pressable onPress={() => toggleTimeline(l.id)} hitSlop={8} style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }} accessibilityLabel={`Timeline of ${l.person}`}>
+            <T v="tiny" color={t.primary}>
+              Timeline
+            </T>
+            <Icon name={shown.includes(l.id) ? 'chevron-up' : 'chevron-down'} size={16} color={t.primary} />
+          </Pressable>
         </View>
+        {shown.includes(l.id) ? <Timeline l={l} rows={data.rows} accName={accName} fmt={fmt} t={t} /> : null}
+        {data.cands
+          .filter((c) => c.lending_id === l.id)
+          .slice(0, 2)
+          .map(({ txn: x }) => (
+            <View key={x.id} style={{ gap: 8, padding: 10, borderRadius: 14, backgroundColor: withAlpha(t.income, t.dark ? 0.16 : 0.1) }}>
+              <T v="small">
+                Money back? {fmt(x.amount)} came in on {dayjs(x.date).format('D MMM, h:mm A')}
+                {x.account_id ? ` to ${accName(x.account_id) ?? 'an account'}` : ''} and was added as income.
+              </T>
+              <ChipRow>
+                <Chip label={`Yes, from ${l.person}`} icon="link-variant" onPress={() => linkBack(l, x)} />
+                <Chip label="Not this" icon="close" onPress={() => notThis(l, x)} />
+              </ChipRow>
+            </View>
+          ))}
         <View style={{ flexDirection: 'row', gap: 8 }}>
           <Button title="Got it back" icon="hand-coin" small style={{ flex: 1 }} onPress={() => setReceive({ lending: l, amount: String(due), account_id: l.account_id ?? data.accounts[0]?.id ?? null })} />
           <Button title="Edit" icon="pencil-outline" small variant="secondary" style={{ flex: 1 }} onPress={() => edit(l)} />
@@ -310,4 +374,60 @@ export default function Lent() {
       </Card>
     );
   }
+}
+
+type TimelineProps = { l: Lending; rows: Transaction[]; accName: (id: string | null) => string | undefined; fmt: (n: number) => string; t: Theme };
+
+/** What happened to one money reminder: given, each money back (bank SMS or by hand), what is still due. */
+function Timeline({ l, rows, accName, fmt, t }: TimelineProps) {
+  const mine = rows.filter((r) => r.lending_id === l.id);
+  // lent out = money left an account (account_id); money back = into an account (to_account_id)
+  const out = mine.find((r) => r.account_id && !r.to_account_id);
+  const backs = mine.filter((r) => r !== out);
+  const noAccount = Math.round((l.returned - backs.reduce((s, r) => s + r.amount, 0)) * 100) / 100;
+  const when = (ms: number) => dayjs(ms).format('D MMM YYYY, h:mm A');
+  const items: { key: string; icon: string; color: string; title: string; sub: string }[] = [
+    {
+      key: 'out',
+      icon: 'arrow-top-right',
+      color: t.expense,
+      title: `Gave ${fmt(l.amount)}`,
+      sub: `${when(out?.date ?? l.lent_on)} · ${l.account_id ? `from ${accName(l.account_id) ?? 'an account'}` : 'just a note'}${out?.sms_hash ? ' · bank SMS' : ''}`,
+    },
+    ...backs.map((r) => ({
+      key: r.id,
+      icon: 'arrow-bottom-left',
+      color: t.income,
+      title: `Got back ${fmt(r.amount)}`,
+      sub: `${when(r.date)} · into ${accName(r.to_account_id) ?? 'an account'}${r.sms_hash ? ' · bank SMS' : ''}`,
+    })),
+    ...(noAccount > 0.005 ? [{ key: 'na', icon: 'arrow-bottom-left', color: t.income, title: `Got back ${fmt(noAccount)}`, sub: 'Not added to an account' }] : []),
+    l.settled_at
+      ? { key: 'end', icon: 'check-circle', color: t.income, title: 'Paid back in full', sub: when(l.settled_at) }
+      : {
+          key: 'end',
+          icon: 'timer-sand',
+          color: t.warning,
+          title: `${fmt(l.amount - l.returned)} still due`,
+          sub: l.remind_at ? `Reminder ${dayjs(l.remind_at).format('ddd, D MMM · h:mm A')}` : 'No reminder set',
+        },
+  ];
+  return (
+    <View style={{ paddingLeft: 4, paddingTop: 2 }}>
+      {items.map((it, i) => (
+        <View key={it.key} style={{ flexDirection: 'row', gap: 10 }}>
+          <View style={{ alignItems: 'center', width: 26 }}>
+            <View style={{ width: 26, height: 26, borderRadius: 13, alignItems: 'center', justifyContent: 'center', backgroundColor: withAlpha(it.color, t.dark ? 0.24 : 0.14) }}>
+              <Icon name={it.icon} size={15} color={it.color} />
+            </View>
+            {i < items.length - 1 ? <View style={{ width: 2, flex: 1, minHeight: 10, backgroundColor: t.glassBorder }} /> : null}
+          </View>
+          <View style={{ flex: 1, minWidth: 0, paddingBottom: i < items.length - 1 ? 10 : 0 }}>
+            <T v="label">{it.title}</T>
+            <T v="tiny">{it.sub}</T>
+          </View>
+        </View>
+      ))}
+    </View>
+  );
 }

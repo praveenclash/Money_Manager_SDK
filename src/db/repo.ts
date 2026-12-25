@@ -27,6 +27,7 @@ import type {
 import { roundMoney } from '@/lib/format';
 import { seedDefaults, seedSubcategories } from './schema';
 import { smsScanAfterRestore } from '@/lib/driveSync';
+import { pickLending } from '@/lib/lendMatch';
 
 const LOCAL_DAY = `strftime('%Y-%m-%d', t.date / 1000, 'unixepoch', 'localtime')`;
 const LOCAL_MONTH = `strftime('%Y-%m', t.date / 1000, 'unixepoch', 'localtime')`;
@@ -930,25 +931,106 @@ export async function setLendingNotification(db: SQLiteDatabase, id: string, not
  * Never more than what is still due. Fully paid back marks it settled. Returns what is still due.
  */
 export async function receiveLending(db: SQLiteDatabase, id: string, got: number, accountId: string | null, date = Date.now()) {
+  return (await receiveLendingTxn(db, id, got, accountId, date)).left;
+}
+
+export type ReceiveOptions = {
+  /** The bank SMS of this money back (its log row is linked to the new money-back row). */
+  smsHash?: string | null;
+  source?: TxnSource;
+  /**
+   * An income already in Activity that is really this money back (e.g. the credit SMS was added
+   * as income): it is replaced by the money-back row, keeping its account, SMS link and date.
+   */
+  fromTxnId?: string | null;
+};
+
+/**
+ * Records money got back for a money reminder (never more than is due). Returns what is still due
+ * and the money-back row (null when it went into no account).
+ */
+export async function receiveLendingTxn(
+  db: SQLiteDatabase,
+  id: string,
+  got: number,
+  accountId: string | null,
+  date = Date.now(),
+  opts: ReceiveOptions = {},
+): Promise<{ left: number; txnId: string | null }> {
   const l = await getLending(db, id);
-  if (!l) return 0;
-  const take = Math.min(roundMoney(Math.abs(got)), roundMoney(l.amount - l.returned));
-  if (take <= 0) return roundMoney(l.amount - l.returned);
+  if (!l) return { left: 0, txnId: null };
+  const fromRow = opts.fromTxnId ? await getTxn(db, opts.fromTxnId) : null;
+  const from = fromRow && fromRow.type === 'income' && !fromRow.lending_id ? fromRow : null;
+  if (opts.fromTxnId && !from) return { left: roundMoney(l.amount - l.returned), txnId: null };
+  const into = from ? from.account_id : accountId;
+  const when = from ? from.date : date;
+  const smsHash = from ? from.sms_hash : (opts.smsHash ?? null);
+  const source = from ? from.source : (opts.source ?? 'manual');
+  const take = Math.min(roundMoney(Math.abs(from ? from.amount : got)), roundMoney(l.amount - l.returned));
+  if (take <= 0) return { left: roundMoney(l.amount - l.returned), txnId: null };
   const returned = roundMoney(l.returned + take);
   const settled = returned >= l.amount - 0.005;
   const now = Date.now();
+  const txnId = into ? randomUUID() : null;
   await db.withTransactionAsync(async () => {
     await db.runAsync('UPDATE lendings SET returned = ?, settled_at = ? WHERE id = ?', [returned, settled ? now : null, id]);
-    if (accountId) {
+    // the income goes first: its SMS link (sms_hash is unique) moves to the money-back row
+    if (from) {
+      await db.runAsync('DELETE FROM transactions WHERE id = ?', [from.id]);
+      if (from.id.startsWith('sheet-') || from.id.startsWith('rec-')) await db.runAsync('INSERT OR REPLACE INTO sync_tombstones (id, at) VALUES (?, ?)', [from.id, now]);
+    }
+    if (txnId) {
       await db.runAsync(
-        `INSERT INTO transactions (id, type, amount, category_id, account_id, to_account_id, date, note, merchant, payment_mode, source, lending_id, created_at, updated_at)
-         VALUES (?, 'transfer', ?, NULL, NULL, ?, ?, ?, ?, 'other', 'manual', ?, ?, ?)`,
-        [randomUUID(), take, accountId, date, settled ? 'Paid back in full' : 'Part payment', l.person, id, now, now],
+        `INSERT INTO transactions (id, type, amount, category_id, account_id, to_account_id, date, note, merchant, payment_mode, source, sms_hash, lending_id, created_at, updated_at)
+         VALUES (?, 'transfer', ?, NULL, NULL, ?, ?, ?, ?, 'other', ?, ?, ?, ?, ?)`,
+        [txnId, take, into, when, settled ? 'Paid back in full' : 'Part payment', l.person, source, smsHash, id, now, now],
       );
+    }
+    if (from) {
+      if (txnId) await db.runAsync('UPDATE sms_messages SET txn_id = ? WHERE txn_id = ?', [txnId, from.id]);
+      else await db.runAsync("UPDATE sms_messages SET status = 'dismissed', txn_id = NULL WHERE txn_id = ?", [from.id]);
     }
   });
   bumpData();
-  return roundMoney(l.amount - returned);
+  return { left: roundMoney(l.amount - returned), txnId };
+}
+
+/** Money reminders still to collect, oldest first (credits are matched to them in this order). */
+export async function openLendings(db: SQLiteDatabase) {
+  return db.getAllAsync<Lending>('SELECT * FROM lendings WHERE settled_at IS NULL ORDER BY lent_on');
+}
+
+/** Every money-reminder row (lent out / money back), oldest first: the timeline of each reminder. */
+export async function lendingRows(db: SQLiteDatabase) {
+  return db.getAllAsync<Transaction>('SELECT * FROM transactions WHERE lending_id IS NOT NULL ORDER BY date, created_at');
+}
+
+export type RepaymentCandidate = { lending_id: string; txn: Transaction };
+
+/**
+ * Incomes that look like a friend paying back an open money reminder (added before the app matched
+ * them, or by hand): the person's name is in the payer / note / bank SMS, the amount is within what is
+ * due, and it came after the money was given. `skip` = "lendingId:txnId" pairs the user said are not it.
+ */
+export async function repaymentCandidates(db: SQLiteDatabase, skip: string[] = []): Promise<RepaymentCandidate[]> {
+  const open = await openLendings(db);
+  if (!open.length) return [];
+  const since = Math.min(...open.map((l) => l.lent_on)) - 864e5;
+  const incomes = await db.getAllAsync<Transaction & { sms_body: string | null }>(
+    `SELECT t.*, s.body AS sms_body FROM transactions t LEFT JOIN sms_messages s ON s.id = t.sms_hash
+     WHERE t.type = 'income' AND t.lending_id IS NULL AND t.date >= ? ORDER BY t.date LIMIT 300`,
+    [since],
+  );
+  const out: RepaymentCandidate[] = [];
+  for (const l of open) {
+    for (const x of incomes) {
+      if (skip.includes(`${l.id}:${x.id}`)) continue;
+      if (pickLending([l], { amount: x.amount, date: x.date, text: `${x.merchant ?? ''} ${x.note ?? ''} ${x.sms_body ?? ''}` })) {
+        out.push({ lending_id: l.id, txn: x });
+      }
+    }
+  }
+  return out;
 }
 
 /** Undo "got it back": removes the money-back rows, so it is fully due again. */

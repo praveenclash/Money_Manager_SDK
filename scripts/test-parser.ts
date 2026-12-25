@@ -10,6 +10,17 @@ const cases: Case[] = [
     expect: { status: 'txn', kind: 'credit', amount: 390, accountTail: '0327', balance: 1111, merchant: 'Swiggy', bank: 'IOB', mode: 'netbanking' },
   },
   {
+    // IOB UPI credit: name before the UPI id
+    address: 'JK-IOBCHN-S',
+    body: 'Your a/c no. XXXXX27 is credited by Rs.80.00 on 2026-12-25 15:41:28.180  from SASI KUMAR-romansasi001-1@okicici(UPI Ref no 635994968012)- IOB',
+    expect: { status: 'txn', kind: 'credit', amount: 80, accountTail: '27', merchant: 'Sasi Kumar', bank: 'IOB', mode: 'upi' },
+  },
+  {
+    address: 'JK-IOBCHN-S',
+    body: 'Your a/c XXXXX27 debited for payee SASI KUMAR for Rs. 100.00 on 2026-12-24, ref 672427567690.If not you, report to your bank immediately-IOB.',
+    expect: { status: 'txn', kind: 'debit', amount: 100, accountTail: '27', merchant: 'Sasi Kumar', bank: 'IOB' },
+  },
+  {
     // "credited by Rs." must not make "Rs" the payee
     address: 'JK-IOBCHN-S',
     body: 'Your a/c no. XXXXXXXX0327 is credited by Rs.1,111.00 on 24-12-2026 by UPI ref no 412345678901 from RAVI. Avl Bal Rs.11,111.00 -IOB',
