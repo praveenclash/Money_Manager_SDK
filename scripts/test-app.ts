@@ -66,7 +66,7 @@ import { isExactPayee, rankPayees } from '../src/lib/payees.ts';
 import { isOwnBackup, smsScanAfterRestore } from '../src/lib/driveSync.ts';
 import { backupDue, describePlan, lastSlot, nextSlot, type BackupPlan } from '../src/lib/backupSchedule.ts';
 import { importTransactionRows, importTransactionsCsvText, parseCsv, toCsv, transactionTable } from '../src/lib/csv.ts';
-import { processDueRecurring } from '../src/lib/recurring.ts';
+import { advanceDate, processDueRecurring, saveBill, skipRecurring } from '../src/lib/recurring.ts';
 import { compactMoney, formatMoney, roundMoney } from '../src/lib/format.ts';
 import { sheetCsvUrl, sheetLinkKind, syncSheet, sheetSyncDue } from '../src/lib/sheets.ts';
 import { useSettings } from '../src/store/settings.ts';
@@ -76,6 +76,7 @@ import { evalAmount } from '../src/lib/calc.ts';
 import { guessCategory } from '../src/lib/categorize.ts';
 import { captureNotification, checkBudgetAlerts, notifySmsImport, smsImportMessage, syncNotificationList } from '../src/lib/notify.ts';
 import { personIn } from '../src/lib/lendMatch.ts';
+import type { Recurring } from '../src/db/types.ts';
 import { acceptAllPending, acceptPendingSms, linkPendingSms, processSmsBatch, scanSince, type ImportResult, type SmsDraft } from '../src/lib/smsImport.ts';
 // @ts-expect-error plain JS shim
 import { sent, setPermission } from './shims/expo-notifications.mjs';
@@ -114,7 +115,7 @@ async function main() {
   {
     const db = await freshDb();
     const subTotal = Object.values(DEFAULT_SUBCATEGORIES).reduce((n, l) => n + l.length, 0);
-    eq('fresh db is v8', (await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 8);
+    eq('fresh db is v9', (await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 9);
     ok('notifications.deleted_at exists', (await db.getAllAsync<{ name: string }>('PRAGMA table_info(notifications)')).some((c) => c.name === 'deleted_at'));
     ok('notifications table exists', !!(await db.getFirstAsync("SELECT 1 FROM sqlite_master WHERE name='notifications'")));
     eq('accounts get SMS-balance columns', (await db.getAllAsync<{ name: string }>('PRAGMA table_info(accounts)')).filter((c) => ['sms_balance_hash', 'balance_from_sms'].includes(c.name)).length, 2);
@@ -129,7 +130,8 @@ async function main() {
     await seedDefaults(old);
     await old.execAsync('PRAGMA user_version = 1');
     await migrateDb(old);
-    eq('v1 → v8 upgrade', (await old.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 8);
+    eq('v1 → v9 upgrade', (await old.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 9);
+    ok('upgrade adds recurring.due_day', (await old.getAllAsync<{ name: string }>('PRAGMA table_info(recurring)')).some((c) => c.name === 'due_day'));
     ok('upgrade adds transactions.lending_id', (await old.getAllAsync<{ name: string }>('PRAGMA table_info(transactions)')).some((c) => c.name === 'lending_id'));
     eq('upgrade adds EMI types under EMI & Loans', (await old.getFirstAsync<{ n: number }>("SELECT COUNT(*) n FROM categories c JOIN categories p ON p.id = c.parent_id WHERE p.name = 'EMI & Loans'"))?.n, 9);
     eq('accounts.sort added on upgrade', (await listAccounts(old))[0].sort, 0);
@@ -801,25 +803,18 @@ async function main() {
     eq('…default categories again', (await listCategories(db)).filter((c) => !c.parent_id).length, 27);
     eq('…settings back to defaults (signed out)', [useSettings.getState().userName, useSettings.getState().authUser, useSettings.getState().authSkipped], ['', null, false]);
 
-    // bank SMS still on the phone must not come back after a reset
-    const T = dayjs('2026-12-24T19:30:00').valueOf();
-    await resetAll(db, T);
+    // after a reset, Sync now reads the bank SMS on the phone now, like a new install
+    const T = dayjs('2026-12-25T19:30:00').valueOf();
+    await useSettings.getState().set(db, 'smsLastScan', T - 864e5);
+    await resetAll(db);
     await useSettings.getState().load(db);
-    eq('reset → SMS are read only from the reset time', [useSettings.getState().smsReadFrom, useSettings.getState().smsLastScan], [T, T]);
     const st = useSettings.getState();
-    eq('…Sync now (60-day re-scan) does not go before the reset', scanSince(T + 3600e3, st, { full: true }), T);
-    eq('…"90 days" re-scan neither', scanSince(T + 3600e3, st, { full: true, days: 90 }), T);
-    eq('…next auto scan: since last scan − 1 h, not before the reset', scanSince(T + 5 * 3600e3, { ...st, smsLastScan: T + 4 * 3600e3 }, {}), T + 3 * 3600e3);
-    const noLimit = { smsLastScan: 0, smsHistoryDays: 60, smsReadFrom: 0 };
-    eq('without a reset: first scan reads 60 days', scanSince(T, noLimit), T - 60 * 864e5);
-    eq('…"Read older SMS too" (limit 0) → full 60 days again', scanSince(T, { ...st, smsReadFrom: 0 }, { full: true }), T - 60 * 864e5);
-    await useSettings.getState().set(db, 'userName', 'After reset');
-    const after = await exportAll(db);
-    const keys = ((after.data.settings ?? []) as { key: string }[]).map((r) => r.key);
-    eq('…the limit is this phone only (not in a backup)', [keys.length > 0, keys.includes('smsReadFrom'), keys.includes('smsLastScan')], [true, false, false]);
-    await importAll(db, { ...after, exportedAt: T - 864e5 } as never);
-    await useSettings.getState().load(db);
-    eq('…a restore lifts it (old data is back, its SMS may be read again)', useSettings.getState().smsReadFrom, 0);
+    eq('reset → SMS sync point cleared', st.smsLastScan, 0);
+    eq('…Sync now reads the last 60 days of SMS on the phone', scanSince(T, st), T - 60 * 864e5);
+    eq('…"90 days" re-scan reads 90 days', scanSince(T, st, { full: true, days: 90 }), T - 90 * 864e5);
+    eq('…after that sync: since last scan − 1 h', scanSince(T + 5 * 3600e3, { ...st, smsLastScan: T }), T - 3600e3);
+    const rows = await db.getAllAsync<{ key: string }>('SELECT key FROM settings');
+    eq('…no SMS limit left in settings', rows.map((r) => r.key).filter((k) => /^sms/.test(k)), []);
   }
 
   section('money reminder from the add form (and from a bank SMS entry)');
@@ -1140,6 +1135,80 @@ async function main() {
     eq('back + C', [keys(['1', '2', 'back']), keys(['1', '2', 'C'])], ['1', '']);
     eq('cannot start with ×', keys(['*', '3']), '3');
     eq('rounds to paise', keys(['1', '0', '/', '3', '=']), '3.33');
+  }
+
+  section('code review fixes (25 Dec)');
+  {
+    // monthly bill on the 31st keeps its day after February
+    let d = dayjs('2027-01-31T09:00').valueOf();
+    const seen: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      seen.push(dayjs(d).format('D MMM'));
+      d = advanceDate(d, 'monthly', 31);
+    }
+    eq('bill on the 31st: 31 Jan → 28 Feb → 31 Mar → 30 Apr', seen, ['31 Jan', '28 Feb', '31 Mar', '30 Apr']);
+    eq('…yearly on 29 Feb: 28 Feb 2027, back to 29 Feb in 2028', [dayjs(advanceDate(dayjs('2026-02-28').valueOf(), 'yearly', 29)).format('D MMM YYYY'), dayjs(advanceDate(dayjs('2027-02-28').valueOf(), 'yearly', 29)).format('D MMM YYYY')], ['28 Feb 2027', '29 Feb 2028']);
+    eq('…weekly bills are not touched', dayjs(advanceDate(dayjs('2027-01-31').valueOf(), 'weekly', 31)).format('D MMM'), '7 Feb');
+    const db = await freshDb();
+    const billId = await saveBill(db, { title: 'Rent', amount: 9000, next_date: dayjs('2027-01-31T09:00').valueOf(), frequency: 'monthly' });
+    const bill = async () => (await db.getFirstAsync<Recurring>('SELECT * FROM recurring WHERE id = ?', [billId]))!;
+    eq('…a saved bill remembers its day', (await bill()).due_day, 31);
+    await skipRecurring(db, await bill());
+    await skipRecurring(db, await bill());
+    eq('…skip twice → 31 Mar', dayjs((await bill()).next_date).format('D MMM'), '31 Mar');
+    // migration: bills from before v9 take the day of their next date
+    const old = await freshDb();
+    await old.runAsync("INSERT INTO recurring (id, title, amount, type, frequency, next_date, remind_days_before, auto_add, active, created_at) VALUES ('b1','EMI',100,'expense','monthly',?,1,0,1,0)", [dayjs('2027-03-30T10:00').valueOf()]);
+    await old.runAsync('UPDATE recurring SET due_day = NULL');
+    await old.execAsync('PRAGMA user_version = 8');
+    await migrateDb(old);
+    eq('…upgrade to v9 fills due_day', (await old.getFirstAsync<{ due_day: number }>("SELECT due_day FROM recurring WHERE id = 'b1'"))?.due_day, 30);
+
+    // bank SMS balance: a hand entry linked to an earlier SMS, saved after a later balance SMS
+    const acc = await saveAccount(db, { name: 'IOB', type: 'bank', last4: '27' });
+    const t0 = dayjs('2027-01-10T10:00').valueOf();
+    const hand = await saveTxn(db, { type: 'expense', amount: 100, account_id: acc, date: t0 + 30 * 60e3, payment_mode: 'upi' });
+    await insertSms(db, { id: 'rv-sms1', sms_id: null, address: 'JK-IOBCHN-S', body: 'debited 100 bal 900', date: t0, status: 'imported', parsed: '{}', txn_id: hand });
+    await linkSmsToTxn(db, hand, 'rv-sms1');
+    await updateAccountSmsBalance(db, acc, 900, t0, 'rv-sms1');
+    const sal = await saveTxn(db, { type: 'income', amount: 50, account_id: acc, date: t0 + 15 * 60e3, source: 'sms', sms_hash: 'rv-sms2' });
+    await insertSms(db, { id: 'rv-sms2', sms_id: null, address: 'JK-IOBCHN-S', body: 'credited 50 bal 950', date: t0 + 15 * 60e3, status: 'imported', parsed: '{}', txn_id: sal });
+    await updateAccountSmsBalance(db, acc, 950, t0 + 15 * 60e3, 'rv-sms2');
+    const bal = async () => (await listAccounts(db)).find((a) => a.id === acc)!.balance;
+    eq('balance = bank SMS 950 (hand entry dated 10:30 for the 10:00 SMS is not counted again)', await bal(), 950);
+    await saveTxn(db, { type: 'expense', amount: 20, account_id: acc, date: t0 + 60 * 60e3, payment_mode: 'cash' });
+    eq('…a later entry still counts (930)', await bal(), 930);
+
+    // undo "got it back" keeps bank-SMS money as income
+    const lid = await saveLending(db, { person: 'Sasi Kumar', amount: 100, account_id: acc, lent_on: t0, remind_at: null });
+    const before = await bal();
+    const back = await receiveLendingTxn(db, lid, 80, acc, t0 + 3 * 3600e3, { smsHash: 'rv-sms3', source: 'sms' });
+    await insertSms(db, { id: 'rv-sms3', sms_id: null, address: 'JK-IOBCHN-S', body: 'credited 80 from SASI KUMAR', date: t0 + 3 * 3600e3, status: 'imported', parsed: '{}', txn_id: back.txnId });
+    await receiveLendingTxn(db, lid, 20, acc, t0 + 4 * 3600e3);
+    eq('…paid back (80 SMS + 20 by hand)', (await listLendings(db)).find((l) => l.id === lid)?.settled_at != null, true);
+    const kept = await reopenLending(db, lid);
+    const l = (await listLendings(db)).find((x) => x.id === lid)!;
+    const inc = await getTxn(db, back.txnId!);
+    eq('undo → due again', [l.returned, l.settled_at], [0, null]);
+    eq('…the bank-SMS ₹80 stays as income in IOB', [kept, inc?.type, inc?.account_id, inc?.lending_id, inc?.sms_hash], [[back.txnId], 'income', acc, null, 'rv-sms3']);
+    eq('…the hand ₹20 is gone, balance = before + 80', await bal(), roundMoney(before + 80));
+    eq('…its SMS stays linked (not read again)', (await db.getFirstAsync<{ txn_id: string }>("SELECT txn_id FROM sms_messages WHERE id = 'rv-sms3'"))?.txn_id, back.txnId);
+
+    // suggestions: an old reminder with many small credits since still finds the recent payback
+    const db2 = await freshDb();
+    const a2 = await saveAccount(db2, { name: 'SBI', type: 'bank' });
+    const oldDay = dayjs('2026-01-01').valueOf();
+    const l2 = await saveLending(db2, { person: 'Ravi', amount: 500, account_id: a2, lent_on: oldDay, remind_at: null });
+    for (let i = 0; i < 301; i++) await saveTxn(db2, { type: 'income', amount: 1, account_id: a2, date: oldDay + (i + 1) * 3600e3, merchant: 'Ravi' }, { silent: true });
+    await saveTxn(db2, { type: 'income', amount: 9000, account_id: a2, date: dayjs('2026-12-01').valueOf(), merchant: 'Ravi' });
+    const payback = await saveTxn(db2, { type: 'income', amount: 200, account_id: a2, date: dayjs('2026-12-20').valueOf(), merchant: 'Ravi' });
+    const cands = await repaymentCandidates(db2);
+    eq('suggestion found after 300+ older credits, newest first', [cands.some((c) => c.lending_id === l2 && c.txn.id === payback), cands[0]?.txn.id], [true, payback]);
+    eq('…a credit bigger than any due amount is not suggested', cands.some((c) => c.txn.amount === 9000), false);
+
+    // notification: money back + review queue both told
+    const msg = smsImportMessage({ ...emptyRes(), repaid: 1, repaidTxns: [{ lendingId: 'x', amount: 80, person: 'Sasi Kumar', left: 20 }], pending: 2 }, '₹');
+    eq('repaid + review: review count kept', msg?.body.includes('2 more waiting for review'), true);
   }
 
   section('calculator');

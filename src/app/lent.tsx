@@ -135,12 +135,14 @@ export default function Lent() {
     );
 
   const undo = (l: Lending) =>
-    Alert.alert('Mark as not paid back?', `${fmt(l.amount)} from ${l.person} becomes due again; the money-back entries are removed.`, [
+    Alert.alert('Mark as not paid back?', `${fmt(l.amount)} from ${l.person} becomes due again. Money-back entries you added are removed; ones from a bank SMS stay in the account as income.`, [
       { text: 'Cancel', style: 'cancel' },
       {
         text: 'Mark due',
         onPress: async () => {
-          await reopenLending(db, l.id);
+          const kept = await reopenLending(db, l.id);
+          // those incomes are not this money back: no "Money back?" for them again
+          if (kept.length) await setSetting(db, 'lendSkipped', [...lendSkipped, ...kept.map((x) => `${l.id}:${x}`)].slice(-300));
           await syncReminder(db, l.id);
           toast('Due again');
         },

@@ -218,7 +218,8 @@ export function smsImportMessage(r: ImportResult, currency: string): { title: st
   }
   if (r.added && r.matched) body += `\n${r.matched} more matched entries you added.`;
   if (r.added && r.repaid) body += `\n${r.repaidTxns.map(back).join('\n')}`;
-  if ((r.added || r.matched) && r.pending) body += `\n${r.pending} more waiting for review.`;
+  if (r.repaid && !r.added && r.matched) body += `\n${r.matched} SMS matched entries you added.`;
+  if ((r.added || r.matched || r.repaid) && r.pending) body += `\n${r.pending} more waiting for review.`;
   return { title, body, url };
 }
 

@@ -13,7 +13,12 @@ export const FREQUENCIES: { key: Frequency; label: string }[] = [
 
 const UNIT: Record<Frequency, dayjs.ManipulateType> = { daily: 'day', weekly: 'week', monthly: 'month', yearly: 'year' };
 
-export const advanceDate = (ms: number, f: Frequency) => dayjs(ms).add(1, UNIT[f]).valueOf();
+/** One period later. Monthly / yearly bills keep their due day: 31 Jan → 28 Feb → 31 Mar (not 28 Mar). */
+export function advanceDate(ms: number, f: Frequency, dueDay?: number | null) {
+  const next = dayjs(ms).add(1, UNIT[f]);
+  if (!dueDay || (f !== 'monthly' && f !== 'yearly')) return next.valueOf();
+  return next.date(Math.min(dueDay, next.daysInMonth())).valueOf();
+}
 
 async function reschedule(db: SQLiteDatabase, r: Recurring, nextDate: number) {
   await cancelNotification(r.notification_id);
@@ -33,18 +38,19 @@ export async function markRecurringPaid(db: SQLiteDatabase, r: Recurring, paidAt
     merchant: r.title,
     source: 'recurring',
   });
-  await reschedule(db, r, advanceDate(r.next_date, r.frequency));
+  await reschedule(db, r, advanceDate(r.next_date, r.frequency, r.due_day));
 }
 
 export async function skipRecurring(db: SQLiteDatabase, r: Recurring) {
-  await reschedule(db, r, advanceDate(r.next_date, r.frequency));
+  await reschedule(db, r, advanceDate(r.next_date, r.frequency, r.due_day));
 }
 
 /** Saves a bill and (re)schedules its reminder. */
 export async function saveBill(db: SQLiteDatabase, r: Partial<Recurring> & { title: string; amount: number; next_date: number }) {
   await cancelNotification(r.notification_id);
   const notificationId = (r.active ?? 1) ? await scheduleBillReminder({ id: r.id, title: r.title, amount: r.amount, next_date: r.next_date, remind_days_before: r.remind_days_before ?? 1 }) : null;
-  return saveRecurring(db, { ...r, notification_id: notificationId });
+  // the date the user picked sets the day it is due every month / year
+  return saveRecurring(db, { ...r, due_day: dayjs(r.next_date).date(), notification_id: notificationId });
 }
 
 /** On app open: auto-add due bills that have auto_add on (catches up missed periods). */
@@ -76,7 +82,7 @@ async function runDue(db: SQLiteDatabase) {
         await saveTxn(db, { id, type: r.type, amount: r.amount, category_id: r.category_id, account_id: r.account_id, date: next, note: r.title, merchant: r.title, source: 'recurring' }, { silent: true });
         added++;
       }
-      next = advanceDate(next, r.frequency);
+      next = advanceDate(next, r.frequency, r.due_day);
     }
     await reschedule(db, r, next);
   }

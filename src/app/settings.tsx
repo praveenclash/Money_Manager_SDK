@@ -171,17 +171,14 @@ export default function Settings() {
         icon="delete-forever"
         variant="danger"
         onPress={() =>
-          Alert.alert('Delete everything?', 'Transactions, budgets, bills, SMS history and rules are removed. Accounts & categories stay. Bank SMS already on the phone are not read again. Take a backup first!', [
+          Alert.alert('Delete everything?', 'Transactions, budgets, bills, SMS history and rules are removed. Accounts & categories stay. Bank SMS on the phone are read again on the next sync. Take a backup first!', [
             { text: 'Cancel', style: 'cancel' },
             {
               text: 'Delete',
               style: 'destructive',
               onPress: async () => {
                 await wipeAll(db);
-                // bank SMS still on the phone are not read again (SMS screen → "Read older SMS too" undoes it)
-                const now = Date.now();
-                await s.set(db, 'smsReadFrom', now);
-                await s.set(db, 'smsLastScan', now);
+                await s.set(db, 'smsLastScan', 0);
                 toast('All data cleared');
               },
             },
@@ -195,7 +192,7 @@ export default function Settings() {
         onPress={() =>
           Alert.alert(
             'Reset the app?',
-            'Everything on this phone is deleted: transactions, accounts, categories, budgets, bills, goals, money reminders, SMS history and settings. You are signed out and the app starts fresh, like a new install.\n\nBank SMS already on the phone are not read again: only SMS that come after the reset become entries.\n\nThis cannot be undone. Take a backup first!',
+            'Everything on this phone is deleted: transactions, accounts, categories, budgets, bills, goals, money reminders, SMS history and settings. You are signed out and the app starts fresh, like a new install.\n\nBank SMS on the phone now (last 60 days) are read again on the next sync.\n\nThis cannot be undone. Take a backup first!',
             [
               { text: 'Cancel', style: 'cancel' },
               {

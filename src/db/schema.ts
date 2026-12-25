@@ -1,7 +1,7 @@
 import type { SQLiteDatabase } from 'expo-sqlite';
 import { randomUUID } from 'expo-crypto';
 
-const DB_VERSION = 8;
+const DB_VERSION = 9;
 
 /** v2: savings goals, account order, and ids of sheet rows the user deleted (so a refresh does not bring them back). */
 const SCHEMA_V2 = `
@@ -429,6 +429,16 @@ async function migrateV8(db: SQLiteDatabase) {
   if (!cols.includes('deleted_at')) await db.execAsync('ALTER TABLE notifications ADD COLUMN deleted_at INTEGER');
 }
 
+/**
+ * v9: the day of the month a bill is due (31 → 28 Feb → 31 Mar). Without it a monthly bill on the 29th–31st
+ * moved to the 28th after February and stayed there. Existing bills take the day of their next date.
+ */
+async function migrateV9(db: SQLiteDatabase) {
+  const cols = (await db.getAllAsync<{ name: string }>('PRAGMA table_info(recurring)')).map((c) => c.name);
+  if (!cols.includes('due_day')) await db.execAsync('ALTER TABLE recurring ADD COLUMN due_day INTEGER');
+  await db.execAsync("UPDATE recurring SET due_day = CAST(strftime('%d', next_date / 1000, 'unixepoch', 'localtime') AS INTEGER) WHERE due_day IS NULL");
+}
+
 export async function migrateDb(db: SQLiteDatabase) {
   const row = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
   const current = row?.user_version ?? 0;
@@ -451,6 +461,7 @@ export async function migrateDb(db: SQLiteDatabase) {
   // v7: in-app notification list (Notifications screen) + account balance from bank SMS
   if (current < 7) await migrateV7(db);
   if (current < 8) await migrateV8(db);
+  if (current < 9) await migrateV9(db);
 
   await db.execAsync(`PRAGMA user_version = ${DB_VERSION}`);
 }

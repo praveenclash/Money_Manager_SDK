@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Alert, Linking, View } from 'react-native';
+import { Linking, View } from 'react-native';
 import { router } from 'expo-router';
 import { useSQLiteContext } from 'expo-sqlite';
 import dayjs from 'dayjs';
@@ -94,19 +94,6 @@ export default function SmsScreen() {
     }
   };
 
-  /** Undo the Reset app limit: bank SMS from before the reset are read again (history window) and added. */
-  const readOlder = () =>
-    Alert.alert('Read older SMS too?', `Bank SMS from before the reset (last ${s.smsHistoryDays} days) are read again and become entries. Already added ones are skipped.`, [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Read them',
-        onPress: async () => {
-          await s.set(db, 'smsReadFrom', 0);
-          await rescan();
-        },
-      },
-    ]);
-
   const readRange = async () => {
     const from = Math.min(rangeFrom, rangeTo);
     const to = dayjs(Math.max(rangeFrom, rangeTo)).add(1, 'day').startOf('day').valueOf();
@@ -161,16 +148,6 @@ export default function SmsScreen() {
                 <Chip key={d} label={`${d} days`} onPress={() => rescan(d)} />
               ))}
             </ChipRow>
-            {s.smsReadFrom ? (
-              <View style={{ gap: 8, padding: 12, borderRadius: 14, backgroundColor: withAlpha(t.warning, 0.12) }}>
-                <T v="small">
-                  Only SMS after {dayjs(s.smsReadFrom).format('D MMM YYYY, h:mm A')} are read: the app was reset then, so older bank SMS on the phone stay out.
-                </T>
-                <ChipRow>
-                  <Chip label="Read older SMS too" icon="history" onPress={readOlder} />
-                </ChipRow>
-              </View>
-            ) : null}
           </>
         ) : null}
       </Card>

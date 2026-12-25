@@ -121,6 +121,8 @@ export type Recurring = {
   account_id: string | null;
   frequency: Frequency;
   next_date: number;
+  /** Day of the month it is due (monthly / yearly bills keep it: 31 Jan → 28 Feb → 31 Mar). */
+  due_day: number | null;
   remind_days_before: number;
   auto_add: number;
   active: number;

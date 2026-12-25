@@ -43,8 +43,13 @@ const PLAIN_BALANCE_SQL = `
   - COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.account_id = a.id AND t.type IN ('expense','transfer')), 0)
   + COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.to_account_id = a.id AND t.type = 'transfer'), 0)`;
 
-/** Entries after the bank SMS balance; the SMS's own entry (even a hand-added one it was linked to) is already in it. */
-const AFTER_SMS = `t.date > a.sms_balance_at AND (a.sms_balance_hash IS NULL OR t.sms_hash IS NULL OR t.sms_hash != a.sms_balance_hash)`;
+/**
+ * Entries after the bank SMS balance; the SMS's own entry (even a hand-added one it was linked to) is already in it.
+ * An entry linked to a bank SMS counts from that SMS's time, not the time typed on it: a hand entry saved at 10:30
+ * for a 10:00 SMS is already inside a 10:15 balance.
+ */
+const AFTER_SMS = `COALESCE((SELECT s.date FROM sms_messages s WHERE t.sms_hash IS NOT NULL AND s.id = t.sms_hash), t.date) > a.sms_balance_at
+  AND (a.sms_balance_hash IS NULL OR t.sms_hash IS NULL OR t.sms_hash != a.sms_balance_hash)`;
 
 /** True when the account follows its bank SMS balance (bank / wallet accounts; card SMS show a limit, not a balance). */
 const FOLLOWS_SMS = `a.balance_from_sms = 1 AND a.sms_balance IS NOT NULL AND a.sms_balance_at IS NOT NULL AND a.type != 'card'`;
@@ -585,10 +590,10 @@ export async function listRecurring(db: SQLiteDatabase) {
 export async function saveRecurring(db: SQLiteDatabase, r: Partial<Recurring> & { title: string; amount: number; next_date: number }) {
   const id = r.id ?? randomUUID();
   await db.runAsync(
-    `INSERT INTO recurring (id, title, amount, type, category_id, account_id, frequency, next_date, remind_days_before, auto_add, active, notification_id, created_at)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `INSERT INTO recurring (id, title, amount, type, category_id, account_id, frequency, next_date, due_day, remind_days_before, auto_add, active, notification_id, created_at)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
      ON CONFLICT(id) DO UPDATE SET title=excluded.title, amount=excluded.amount, type=excluded.type, category_id=excluded.category_id,
-       account_id=excluded.account_id, frequency=excluded.frequency, next_date=excluded.next_date,
+       account_id=excluded.account_id, frequency=excluded.frequency, next_date=excluded.next_date, due_day=excluded.due_day,
        remind_days_before=excluded.remind_days_before, auto_add=excluded.auto_add, active=excluded.active, notification_id=excluded.notification_id`,
     [
       id,
@@ -599,6 +604,7 @@ export async function saveRecurring(db: SQLiteDatabase, r: Partial<Recurring> & 
       r.account_id ?? null,
       r.frequency ?? 'monthly',
       r.next_date,
+      r.due_day ?? dayjs(r.next_date).date(),
       r.remind_days_before ?? 1,
       r.auto_add ?? 0,
       r.active ?? 1,
@@ -745,7 +751,7 @@ export async function recategorizeMerchant(db: SQLiteDatabase, merchant: string,
 const BACKUP_TABLES = ['accounts', 'categories', 'transactions', 'budgets', 'recurring', 'merchant_rules', 'goals', 'lendings', 'settings'] as const;
 
 /** Settings that belong to this phone / login, never taken from (or put in) a backup. */
-const DEVICE_SETTINGS = ['authUser', 'authSkipped', 'driveLastBackup', 'driveSeenModified', 'driveAskedFor', 'smsLastScan', 'smsReadFrom', 'reminderNotificationId', 'appLock', 'sheetLastSync', 'sheetLastStatus', 'sheetLastOk'];
+const DEVICE_SETTINGS = ['authUser', 'authSkipped', 'driveLastBackup', 'driveSeenModified', 'driveAskedFor', 'smsLastScan', 'reminderNotificationId', 'appLock', 'sheetLastSync', 'sheetLastStatus', 'sheetLastOk'];
 const DEVICE_IN = DEVICE_SETTINGS.map(() => '?').join(',');
 
 export async function exportAll(db: SQLiteDatabase) {
@@ -779,8 +785,6 @@ export async function importAll(db: SQLiteDatabase, backup: { app?: string; expo
     const cur = await db.getFirstAsync<{ value: string | null }>("SELECT value FROM settings WHERE key = 'smsLastScan'");
     const scan = smsScanAfterRestore(Number(cur?.value ?? 0) || 0, Number(backup.exportedAt));
     await db.runAsync("INSERT INTO settings (key, value) VALUES ('smsLastScan', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [JSON.stringify(scan)]);
-    // a restore brings the old data back: SMS from before an earlier Reset app may be read again
-    await db.runAsync("DELETE FROM settings WHERE key = 'smsReadFrom'");
   });
   bumpData();
 }
@@ -1016,10 +1020,12 @@ export async function repaymentCandidates(db: SQLiteDatabase, skip: string[] = [
   const open = await openLendings(db);
   if (!open.length) return [];
   const since = Math.min(...open.map((l) => l.lent_on)) - 864e5;
+  const maxDue = Math.max(...open.map((l) => l.amount - l.returned)) + 0.005;
+  // newest first: an old reminder with many small credits since must still find the recent payback
   const incomes = await db.getAllAsync<Transaction & { sms_body: string | null }>(
     `SELECT t.*, s.body AS sms_body FROM transactions t LEFT JOIN sms_messages s ON s.id = t.sms_hash
-     WHERE t.type = 'income' AND t.lending_id IS NULL AND t.date >= ? ORDER BY t.date LIMIT 300`,
-    [since],
+     WHERE t.type = 'income' AND t.lending_id IS NULL AND t.date >= ? AND t.amount <= ? ORDER BY t.date DESC LIMIT 300`,
+    [since, maxDue],
   );
   const out: RepaymentCandidate[] = [];
   for (const l of open) {
@@ -1033,13 +1039,24 @@ export async function repaymentCandidates(db: SQLiteDatabase, skip: string[] = [
   return out;
 }
 
-/** Undo "got it back": removes the money-back rows, so it is fully due again. */
-export async function reopenLending(db: SQLiteDatabase, id: string) {
+/**
+ * Undo "got it back": it is fully due again. Money-back rows added by hand are removed; ones that came from a
+ * bank SMS stay in their account as income (the money did reach the bank). Returns the ids of those incomes.
+ */
+export async function reopenLending(db: SQLiteDatabase, id: string): Promise<string[]> {
+  const kept = await db.getAllAsync<{ id: string }>('SELECT id FROM transactions WHERE lending_id = ? AND id != ? AND sms_hash IS NOT NULL AND to_account_id IS NOT NULL', [id, lendOutId(id)]);
+  const other = await db.getFirstAsync<{ id: string }>("SELECT id FROM categories WHERE type = 'income' AND lower(name) = 'other income' ORDER BY archived LIMIT 1");
   await db.withTransactionAsync(async () => {
+    for (const k of kept)
+      await db.runAsync(
+        "UPDATE transactions SET type = 'income', account_id = to_account_id, to_account_id = NULL, lending_id = NULL, category_id = ?, note = 'Bank SMS', updated_at = ? WHERE id = ?",
+        [other?.id ?? null, Date.now(), k.id],
+      );
     await db.runAsync('DELETE FROM transactions WHERE lending_id = ? AND id != ?', [id, lendOutId(id)]);
     await db.runAsync('UPDATE lendings SET returned = 0, settled_at = NULL WHERE id = ?', [id]);
   });
   bumpData();
+  return kept.map((k) => k.id);
 }
 
 /** Deletes the reminder and its transfer rows: balances go back to as if it never happened. */
@@ -1065,18 +1082,16 @@ export async function lendingSummary(db: SQLiteDatabase, now = Date.now()) {
 /* Reset                                                                */
 /* ------------------------------------------------------------------ */
 
-/** Everything back to a fresh install: all data and settings removed, default categories + Cash account again. */
 /**
- * Fresh start. Bank SMS still on the phone are not read again: SMS reading starts at the reset time
- * (smsReadFrom), so only SMS that come after it become entries. "Read older SMS too" on the SMS screen undoes that.
+ * Everything back to a fresh install: all data and settings removed, default categories + Cash account again.
+ * The SMS sync point goes too, so the next scan reads the bank SMS on the phone now (last smsHistoryDays), like a new install.
  */
-export async function resetAll(db: SQLiteDatabase, now = Date.now()) {
+export async function resetAll(db: SQLiteDatabase) {
   await db.withTransactionAsync(async () => {
     for (const t of ['transactions', 'budgets', 'recurring', 'sms_messages', 'merchant_rules', 'goals', 'lendings', 'notifications', 'sync_tombstones', 'accounts', 'categories', 'settings'])
       await db.runAsync(`DELETE FROM ${t}`);
     await seedDefaults(db);
     await seedSubcategories(db);
-    for (const key of ['smsReadFrom', 'smsLastScan']) await db.runAsync('INSERT INTO settings (key, value) VALUES (?, ?)', [key, JSON.stringify(now)]);
   });
   bumpData();
 }
