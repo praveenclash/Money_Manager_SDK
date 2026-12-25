@@ -767,11 +767,13 @@ export async function importAll(db: SQLiteDatabase, backup: { app?: string; expo
     for (const t of BACKUP_TABLES) {
       const rows = backup.data![t];
       if (!Array.isArray(rows)) continue;
+      // a backup from a newer app version may have columns this one does not know yet: skip them, keep the rest
+      const known = new Set((await db.getAllAsync<{ name: string }>(`PRAGMA table_info(${t})`)).map((c) => c.name));
       if (t === 'settings') await db.runAsync(`DELETE FROM settings WHERE key NOT IN (${DEVICE_IN})`, DEVICE_SETTINGS);
       else await db.runAsync(`DELETE FROM ${t}`);
       for (const row of rows) {
         if (t === 'settings' && DEVICE_SETTINGS.includes(String(row.key))) continue;
-        const cols = Object.keys(row).filter((k) => /^[a-z_0-9]+$/.test(k));
+        const cols = Object.keys(row).filter((k) => /^[a-z_0-9]+$/.test(k) && known.has(k));
         if (!cols.length) continue;
         await db.runAsync(
           `INSERT OR REPLACE INTO ${t} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`,

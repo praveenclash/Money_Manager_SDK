@@ -69,6 +69,24 @@ export async function backupToDrive(db: SQLiteDatabase, known?: DriveFile | null
   return file;
 }
 
+/**
+ * Deletes the backup from Google Drive: every "Money Manager Backup.json" goes to Drive's Trash (Google deletes
+ * it for good after 30 days; until then it can be put back on drive.google.com). Data on the phone is not touched.
+ * Returns how many files were removed (0 = there was none).
+ */
+export async function deleteDriveBackup(db: SQLiteDatabase): Promise<number> {
+  const q = encodeURIComponent(`name = '${FILE_NAME}' and trashed = false`);
+  const res = await call(`${API}?q=${q}&spaces=drive&pageSize=50&fields=files(id)`);
+  const files = ((await res.json()) as { files?: { id: string }[] }).files ?? [];
+  for (const f of files)
+    await call(`${API}/${f.id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ trashed: true }) });
+  // nothing in Drive now: no "backup from another phone" prompt, and the next backup makes a new file
+  const s = useSettings.getState();
+  await s.set(db, 'driveSeenModified', '');
+  await s.set(db, 'driveAskedFor', '');
+  return files.length;
+}
+
 /** Replaces local data with the Drive backup. Returns null if there is none. */
 export async function restoreFromDrive(db: SQLiteDatabase): Promise<DriveFile | null> {
   const file = await findBackup();

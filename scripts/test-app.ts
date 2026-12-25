@@ -1209,6 +1209,14 @@ async function main() {
     // notification: money back + review queue both told
     const msg = smsImportMessage({ ...emptyRes(), repaid: 1, repaidTxns: [{ lendingId: 'x', amount: 80, person: 'Sasi Kumar', left: 20 }], pending: 2 }, '₹');
     eq('repaid + review: review count kept', msg?.body.includes('2 more waiting for review'), true);
+
+    // a backup from a newer app version (a column this version does not have) still restores
+    const newer = await exportAll(db);
+    for (const r of newer.data.recurring as Record<string, unknown>[]) r.future_col = 'x';
+    for (const r of newer.data.transactions as Record<string, unknown>[]) r.another_new = 1;
+    const db3 = await freshDb();
+    await importAll(db3, newer as never);
+    eq('backup with unknown columns restores (bills + entries kept)', [(await db3.getAllAsync('SELECT id FROM recurring')).length, (await listTxns(db3)).length], [(await db.getAllAsync('SELECT id FROM recurring')).length, (await listTxns(db)).length]);
   }
 
   section('calculator');

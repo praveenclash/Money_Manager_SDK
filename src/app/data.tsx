@@ -14,7 +14,7 @@ import {
   shareCsvTemplate,
   type CsvImportResult,
 } from '@/lib/csv';
-import { backupToDrive, driveBackupStatus, restoreFromDrive, type DriveFile } from '@/lib/drive';
+import { backupToDrive, deleteDriveBackup, driveBackupStatus, restoreFromDrive, type DriveFile } from '@/lib/drive';
 import { googleUnavailableReason } from '@/lib/google';
 import { BackupSchedule } from '@/components/BackupSchedule';
 import { Button, Card, Chip, ChipRow, Row, Screen, SectionTitle, T, toast } from '@/components/ui';
@@ -27,7 +27,9 @@ export default function DataScreen() {
   const lastBackup = useSettings((s) => s.driveLastBackup);
   // a backup from another phone / an earlier install was found: auto backup will not overwrite it
   const autoPaused = useSettings((s) => !!s.driveAskedFor && s.driveAskedFor !== s.driveSeenModified);
-  const [driveBusy, setDriveBusy] = useState<'up' | 'down' | null>(null);
+  const autoBackup = useSettings((s) => s.driveAutoBackup);
+  const setSetting = useSettings((s) => s.set);
+  const [driveBusy, setDriveBusy] = useState<'up' | 'down' | 'delete' | null>(null);
   const driveBlocked = !user ? 'Sign in with Google (Settings) to use Drive backup.' : googleUnavailableReason();
 
   const upload = async (known: DriveFile | null) => {
@@ -80,6 +82,34 @@ export default function DataScreen() {
         },
       },
     ]);
+
+  /** Removes the backup from Google Drive (to its Trash). Auto backup on: it would make a new one at the next time, so offer to stop it. */
+  const deleteDrive = () => {
+    const remove = async (stopAuto: boolean) => {
+      setDriveBusy('delete');
+      await run(async () => {
+        const n = await deleteDriveBackup(db);
+        if (stopAuto) await setSetting(db, 'driveAutoBackup', false);
+        if (n) toast(stopAuto ? 'Drive backup deleted · auto backup off' : 'Drive backup deleted');
+        else toast('No backup found in your Google Drive', 'info');
+      });
+      setDriveBusy(null);
+    };
+    Alert.alert(
+      'Delete the Drive backup?',
+      `"Money Manager Backup.json" goes to your Google Drive trash (Google deletes it for good after 30 days). Data on this phone is not touched.${autoBackup ? '\n\nAuto backup is on: it makes a new backup at the next scheduled time unless you stop it.' : ''}`,
+      autoBackup
+        ? [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Delete only', style: 'destructive', onPress: () => remove(false) },
+            { text: 'Delete & stop auto', style: 'destructive', onPress: () => remove(true) },
+          ]
+        : [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Delete', style: 'destructive', onPress: () => remove(false) },
+          ],
+    );
+  };
   const [result, setResult] = useState<(CsvImportResult & { existing?: number }) | null>(null);
 
   const run = async (fn: () => Promise<unknown>, ok?: string) => {
@@ -111,6 +141,7 @@ export default function DataScreen() {
           <Button title="Back up now" icon="cloud-upload" small variant="gradient" style={{ flex: 1 }} loading={driveBusy === 'up'} disabled={!!driveBlocked || !!driveBusy} onPress={backupNow} />
           <Button title="Restore" icon="cloud-download" small variant="secondary" style={{ flex: 1 }} loading={driveBusy === 'down'} disabled={!!driveBlocked || !!driveBusy} onPress={restoreDrive} />
         </View>
+        <Button title="Delete Drive backup" icon="trash-can-outline" small variant="danger" loading={driveBusy === 'delete'} disabled={!!driveBlocked || !!driveBusy} onPress={deleteDrive} />
         <BackupSchedule disabled={!user} />
       </Card>
 
