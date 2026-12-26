@@ -27,7 +27,7 @@ import type {
 import { roundMoney } from '@/lib/format';
 import { seedDefaults, seedSubcategories } from './schema';
 import { smsScanAfterRestore } from '@/lib/driveSync';
-import { pickLending } from '@/lib/lendMatch';
+import { personIn, pickLending } from '@/lib/lendMatch';
 
 const LOCAL_DAY = `strftime('%Y-%m-%d', t.date / 1000, 'unixepoch', 'localtime')`;
 const LOCAL_MONTH = `strftime('%Y-%m', t.date / 1000, 'unixepoch', 'localtime')`;
@@ -1041,19 +1041,80 @@ export async function repaymentCandidates(db: SQLiteDatabase, skip: string[] = [
   return out;
 }
 
+export type AutoRepayment = { id?: string; lendingId: string; amount: number; person: string; left: number };
+
+/**
+ * Bank-SMS credits that went in as income before their money reminder existed (both SMS read in one sync, or the
+ * reminder was made later) and are that friend paying back: counted on the reminder now, oldest credit first.
+ * Same rule as a new credit SMS (pickLending: name, not more than is due, after it was given). Incomes typed by
+ * hand stay "Money back?" suggestions. `skip` = "lendingId:txnId" pairs the user said are not it.
+ */
+export async function applySmsRepayments(db: SQLiteDatabase, skip: string[] = []): Promise<AutoRepayment[]> {
+  const cands = (await repaymentCandidates(db, skip)).filter((c) => c.txn.sms_hash && c.txn.account_id).sort((a, b) => a.txn.date - b.txn.date);
+  const done: AutoRepayment[] = [];
+  const used = new Set<string>();
+  // a credit that fits two reminders goes to the older one (candidates list reminders oldest first; sort is stable)
+  for (const c of cands) {
+    if (used.has(c.txn.id)) continue;
+    const l = await getLending(db, c.lending_id);
+    if (!l || l.settled_at || c.txn.amount > l.amount - l.returned + 0.005) continue;
+    const r = await receiveLendingTxn(db, l.id, c.txn.amount, c.txn.account_id, c.txn.date, { fromTxnId: c.txn.id });
+    used.add(c.txn.id);
+    if (r.txnId) done.push({ id: r.txnId, lendingId: l.id, amount: c.txn.amount, person: l.person, left: r.left });
+  }
+  return done;
+}
+
+/**
+ * The bank-SMS expense that is this money given: same amount, not already a reminder, and the person's name in it
+ * (up to 30 days before "Given on"), else any within 2 days of it. A reminder made from it takes its date and
+ * account, so the money is not taken twice and later credits from that person match it.
+ */
+export async function findLendTwins(db: SQLiteDatabase, m: { person: string; amount: number; date: number }) {
+  const rows = await db.getAllAsync<Transaction & { sms_body: string | null }>(
+    `SELECT t.*, s.body AS sms_body FROM transactions t LEFT JOIN sms_messages s ON s.id = t.sms_hash
+     WHERE t.sms_hash IS NOT NULL AND t.type = 'expense' AND t.lending_id IS NULL AND ABS(t.amount - ?) < 0.005 AND t.date BETWEEN ? AND ?
+     ORDER BY ABS(t.date - ?) LIMIT 50`,
+    [Math.abs(m.amount), m.date - 30 * 864e5, m.date + SMS_MATCH_WINDOW_MS, m.date],
+  );
+  const named = rows.filter((r) => personIn(m.person, `${r.merchant ?? ''} ${r.sms_body ?? ''}`));
+  const strip = ({ sms_body: _b, ...t }: Transaction & { sms_body: string | null }): Transaction => t;
+  return (named.length ? named : rows.filter((r) => Math.abs(r.date - m.date) <= SMS_MATCH_WINDOW_MS)).slice(0, 3).map(strip);
+}
+
+const TO_INCOME_SQL =
+  "UPDATE transactions SET type = 'income', account_id = to_account_id, to_account_id = NULL, lending_id = NULL, category_id = ?, note = 'Bank SMS', updated_at = ? WHERE id = ?";
+const otherIncomeId = async (db: SQLiteDatabase) =>
+  (await db.getFirstAsync<{ id: string }>("SELECT id FROM categories WHERE type = 'income' AND lower(name) = 'other income' ORDER BY archived LIMIT 1"))?.id ?? null;
+
+/**
+ * "Not this": one money back comes off its reminder and that much is due again. One from a bank SMS stays in
+ * its account as income (the money did reach the bank); one added by hand is removed. Returns the reminder and
+ * the kept income's id (so it is not matched to that reminder again), or null when it is not a money-back row.
+ */
+export async function unlinkRepayment(db: SQLiteDatabase, txnId: string): Promise<{ lendingId: string; keptId: string | null } | null> {
+  const r = await db.getFirstAsync<Transaction>('SELECT * FROM transactions WHERE id = ? AND lending_id IS NOT NULL AND account_id IS NULL AND to_account_id IS NOT NULL', [txnId]);
+  const l = r?.lending_id ? await getLending(db, r.lending_id) : null;
+  if (!r || !l) return null;
+  const other = r.sms_hash ? await otherIncomeId(db) : null;
+  await db.withTransactionAsync(async () => {
+    if (r.sms_hash) await db.runAsync(TO_INCOME_SQL, [other, Date.now(), r.id]);
+    else await db.runAsync('DELETE FROM transactions WHERE id = ?', [r.id]);
+    await db.runAsync('UPDATE lendings SET returned = ?, settled_at = NULL WHERE id = ?', [Math.max(0, roundMoney(l.returned - r.amount)), l.id]);
+  });
+  bumpData();
+  return { lendingId: l.id, keptId: r.sms_hash ? r.id : null };
+}
+
 /**
  * Undo "got it back": it is fully due again. Money-back rows added by hand are removed; ones that came from a
  * bank SMS stay in their account as income (the money did reach the bank). Returns the ids of those incomes.
  */
 export async function reopenLending(db: SQLiteDatabase, id: string): Promise<string[]> {
   const kept = await db.getAllAsync<{ id: string }>('SELECT id FROM transactions WHERE lending_id = ? AND id != ? AND sms_hash IS NOT NULL AND to_account_id IS NOT NULL', [id, lendOutId(id)]);
-  const other = await db.getFirstAsync<{ id: string }>("SELECT id FROM categories WHERE type = 'income' AND lower(name) = 'other income' ORDER BY archived LIMIT 1");
+  const other = await otherIncomeId(db);
   await db.withTransactionAsync(async () => {
-    for (const k of kept)
-      await db.runAsync(
-        "UPDATE transactions SET type = 'income', account_id = to_account_id, to_account_id = NULL, lending_id = NULL, category_id = ?, note = 'Bank SMS', updated_at = ? WHERE id = ?",
-        [other?.id ?? null, Date.now(), k.id],
-      );
+    for (const k of kept) await db.runAsync(TO_INCOME_SQL, [other, Date.now(), k.id]);
     await db.runAsync('DELETE FROM transactions WHERE lending_id = ? AND id != ?', [id, lendOutId(id)]);
     await db.runAsync('UPDATE lendings SET returned = 0, settled_at = NULL WHERE id = ?', [id]);
   });

@@ -19,6 +19,8 @@ import {
   linkSmsToTxn,
   openLendings,
   receiveLendingTxn,
+  applySmsRepayments,
+  type AutoRepayment,
   type TxnInput,
 } from '@/db/repo';
 import { pickLending } from './lendMatch';
@@ -241,8 +243,26 @@ export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: 
       console.warn('SMS import failed', e);
     }
   }
+  // credits read before their money reminder was made (e.g. both SMS in one sync): count them there now
+  try {
+    const later = await applyBankRepayments(db);
+    res.repaid += later.length;
+    res.repaidTxns.push(...later);
+  } catch (e) {
+    console.warn('Money back check failed', e);
+  }
   if (res.added || res.pending || res.upcoming || res.matched || res.repaid) bumpData();
   return res;
+}
+
+/**
+ * Bank-SMS incomes that are a friend paying back an open money reminder (the credit came in before the reminder
+ * was made): moved onto the reminder, its notification updated. Runs after every SMS sync and when a reminder is saved.
+ */
+export async function applyBankRepayments(db: SQLiteDatabase): Promise<AutoRepayment[]> {
+  const done = await applySmsRepayments(db, getSettings().lendSkipped);
+  for (const id of new Set(done.map((d) => d.lendingId))) await syncLendReminder(db, id).catch(() => {});
+  return done;
 }
 
 /** Accept a pending SMS from the review queue (optionally edited). */
@@ -256,11 +276,23 @@ export async function acceptPendingSms(
   msg: SmsMessage,
   override: Partial<SmsDraft> = {},
   opts: { addNew?: boolean } = {},
-): Promise<{ id: string; linked: boolean }> {
+): Promise<{ id: string; linked: boolean; repaid?: AutoRepayment }> {
   const { matched: _m, dupOf: _d, ...draft } = { ...(JSON.parse(msg.parsed ?? '{}') as SmsDraft), ...override };
   if (!opts.addNew) {
     const matches = await findSmsMatches(db, { type: draft.type, amount: draft.amount, date: draft.date, account_id: draft.account_id });
     if (matches.length === 1) return { id: await linkPendingSms(db, msg, matches[0].id), linked: true };
+  }
+  // a friend paying back a money reminder: counted there, as a new credit SMS would be
+  if (draft.type === 'income' && draft.account_id) {
+    const lend = pickLending(await openLendings(db), { amount: draft.amount, date: draft.date, text: `${draft.merchant ?? ''} ${msg.body}` });
+    if (lend) {
+      const { left, txnId } = await receiveLendingTxn(db, lend.id, draft.amount, draft.account_id, draft.date, { smsHash: msg.id, source: 'sms' });
+      if (txnId) {
+        await setSmsStatus(db, msg.id, 'imported', txnId);
+        await syncLendReminder(db, lend.id).catch(() => {});
+        return { id: txnId, linked: false, repaid: { id: txnId, lendingId: lend.id, amount: draft.amount, person: lend.person, left } };
+      }
+    }
   }
   const txnId = await saveTxn(db, { ...draft, source: 'sms', sms_hash: msg.id });
   await setSmsStatus(db, msg.id, 'imported', txnId);
@@ -283,6 +315,7 @@ export async function acceptAllPending(db: SQLiteDatabase, list: SmsMessage[]) {
   let added = 0;
   let linked = 0;
   let skipped = 0;
+  let repaid = 0;
   for (const m of list) {
     try {
       if ((JSON.parse(m.parsed ?? '{}') as SmsDraft).dupOf?.length) {
@@ -291,12 +324,13 @@ export async function acceptAllPending(db: SQLiteDatabase, list: SmsMessage[]) {
       }
       const r = await acceptPendingSms(db, m);
       if (r.linked) linked++;
+      else if (r.repaid) repaid++;
       else added++;
     } catch (e) {
       console.warn(e);
     }
   }
-  return { added, linked, skipped };
+  return { added, linked, skipped, repaid };
 }
 
 /* ------------------------------------------------------------------ */

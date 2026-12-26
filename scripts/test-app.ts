@@ -60,6 +60,8 @@ import {
   linkSmsToTxn,
   resetAll,
   wipeAll,
+  findLendTwins,
+  unlinkRepayment,
 } from '../src/db/repo.ts';
 import { pressKey } from '../src/lib/calcKeys.ts';
 import { isExactPayee, rankPayees } from '../src/lib/payees.ts';
@@ -77,7 +79,7 @@ import { guessCategory } from '../src/lib/categorize.ts';
 import { captureNotification, checkBudgetAlerts, notifySmsImport, smsImportMessage, syncNotificationList } from '../src/lib/notify.ts';
 import { personIn } from '../src/lib/lendMatch.ts';
 import type { Recurring } from '../src/db/types.ts';
-import { acceptAllPending, acceptPendingSms, linkPendingSms, processSmsBatch, scanSince, type ImportResult, type SmsDraft } from '../src/lib/smsImport.ts';
+import { acceptAllPending, acceptPendingSms, applyBankRepayments, linkPendingSms, processSmsBatch, scanSince, type ImportResult, type SmsDraft } from '../src/lib/smsImport.ts';
 // @ts-expect-error plain JS shim
 import { sent, setPermission } from './shims/expo-notifications.mjs';
 
@@ -786,6 +788,82 @@ async function main() {
     eq('…its SMS read again → nothing twice', (await processSmsBatch(db2, [{ id: 'm1', address: 'JK-IOBCHN-S', body: 'Your a/c no. XXXXX27 is credited by Rs.300.00 on 2026-12-22 09:00:00.000  from MAL RAJ-malraj@okaxis(UPI Ref no 635994968016)- IOB', date: T0 + 2 * 864e5 }])).duplicates, 1);
     // an income cannot be counted twice
     eq('…linking the same income again does nothing', (await receiveLendingTxn(db2, mal, 300, null, Date.now(), { fromTxnId: inc.id })).left, 400);
+  }
+
+  section('money back read before the reminder was made (26 Dec bug: 100 sent, 80 back, still showed 100)');
+  {
+    eq('names: "Sasikumar" ↔ "SASI KUMAR"', personIn('Sasikumar', 'from SASI KUMAR-romansasi001-1@okicici(UPI Ref'), true);
+    eq('…"Sasi Kumar" ↔ "SASIKUMAR"', personIn('Sasi Kumar', 'from SASIKUMAR-x@ybl'), true);
+    eq('…"Arun" is not in "KARUNAKARAN"', personIn('Arun', 'from KARUNAKARAN-k@ybl'), false);
+    eq('…"Sasikala" is not "SASI KUMAR"', personIn('Sasikala', 'from SASI KUMAR-x@ybl'), false);
+
+    useSettings.setState({ smsEnabled: true, smsAutoImport: true, smsSenderMode: 'all', smsSenders: [], smsBlocked: [], smsAutoCreateAccounts: true, smsNotify: false, currency: '₹', lendSkipped: [] });
+    const D1 = dayjs('2026-12-24T15:50:00').valueOf();
+    const D2 = dayjs('2026-12-25T15:41:28').valueOf();
+    const gave = { id: 'n1', address: 'JK-IOBCHN-S', body: 'Your a/c XXXXX27 debited for payee SASI KUMAR for Rs. 100.00 on 2026-12-24, ref 672427567690.If not you, report to your bank immediately-IOB.', date: D1 };
+    const back80 = { id: 'n2', address: 'JK-IOBCHN-S', body: 'Your a/c no. XXXXX27 is credited by Rs.80.00 on 2026-12-25 15:41:28.180  from SASI KUMAR-romansasi001-1@okicici(UPI Ref no 635994968012)- IOB', date: D2 };
+
+    // reset / new install: one sync reads both SMS, then "Move to Money reminders" on the ₹100 expense
+    const db = await freshDb();
+    const first = await processSmsBatch(db, [gave, back80]);
+    eq('one sync, no reminder yet: ₹100 expense + ₹80 income', [first.added, first.repaid], [2, 0]);
+    const spent = (await listTxns(db)).find((x) => x.type === 'expense')!;
+    const iob = spent.account_id!;
+    const bal = async () => (await listAccounts(db)).find((a) => a.id === iob)!.balance;
+    const before = await bal();
+    const lid = await saveLending(db, { person: spent.merchant!, amount: 100, account_id: iob, lent_on: spent.date, remind_at: null, from_txn_id: spent.id });
+    const auto = await applyBankRepayments(db);
+    eq('reminder made from the ₹100 → the ₹80 credit is counted, 20 still due', auto.map((x) => [x.lendingId, x.amount, x.left]), [[lid, 80, 20]]);
+    const l = (await listLendings(db))[0];
+    eq('…reminder: got 80 of 100', [l.returned, l.amount - l.returned, l.settled_at], [80, 20, null]);
+    eq('…timeline: gave 100 on 24 Dec, got back 80 on 25 Dec, both bank SMS', (await lendingRows(db)).map((x) => [x.amount, x.date, !!x.sms_hash]), [[100, D1, true], [80, D2, true]]);
+    eq('…the ₹80 is no longer income, balance unchanged', [(await listTxns(db)).filter((x) => x.type === 'income').length, await bal()], [0, before]);
+    eq('…the credit SMS now opens the money back', (await db.getFirstAsync<{ txn_id: string }>("SELECT txn_id FROM sms_messages WHERE body LIKE '%Rs.80.00%'"))?.txn_id, auto[0].id);
+    eq('…next sync: nothing twice', [(await processSmsBatch(db, [gave, back80])).repaid, (await lendingRows(db)).length], [0, 2]);
+
+    // reminder typed on Money reminders days later ("Given on" = that day): the ₹100 SMS entry is found by name
+    const db2 = await freshDb();
+    await processSmsBatch(db2, [gave, back80]);
+    const D3 = dayjs('2026-12-28T11:00:00').valueOf();
+    const twins = await findLendTwins(db2, { person: 'Sasi', amount: 100, date: D3 });
+    eq('reminder typed 4 days later: the ₹100 bank SMS to Sasi Kumar is offered', twins.map((x) => [x.amount, x.date, x.merchant]), [[100, D1, 'Sasi Kumar']]);
+    eq('…another amount: nothing', (await findLendTwins(db2, { person: 'Sasi', amount: 150, date: D3 })).length, 0);
+    eq('…someone else, days away: nothing', (await findLendTwins(db2, { person: 'Ravi', amount: 100, date: D3 })).length, 0);
+    await saveLending(db2, { person: 'Sasi', amount: 100, account_id: twins[0].account_id, lent_on: twins[0].date, remind_at: null, from_txn_id: twins[0].id });
+    const sync = await processSmsBatch(db2, []);
+    eq('…"Use that entry", next sync counts the ₹80', [sync.repaid, sync.repaidTxns[0]?.left, (await listLendings(db2))[0].returned], [1, 20, 80]);
+    eq('…notification: "Got ₹80 back from Sasi"', smsImportMessage(sync, '₹')?.title, 'Got ₹80 back from Sasi');
+    eq('…the ₹100 left the account once', (await listTxns(db2)).filter((x) => x.amount === 100).map((x) => x.type), ['transfer']);
+
+    // "Not this", hand-typed incomes, the timeline undo
+    const db3 = await freshDb();
+    await processSmsBatch(db3, [gave, back80]);
+    const smsInc = (await listTxns(db3)).find((x) => x.type === 'income')!;
+    const acc3 = smsInc.account_id!;
+    const hand = await saveTxn(db3, { type: 'income', amount: 10, account_id: acc3, date: D2 + 60e3, merchant: 'Sasi Kumar' });
+    const l3 = await saveLending(db3, { person: 'Sasi Kumar', amount: 100, account_id: null, lent_on: D1, remind_at: null });
+    useSettings.setState({ lendSkipped: [`${l3}:${smsInc.id}`] });
+    eq('said "Not this" before → not counted', (await applyBankRepayments(db3)).length, 0);
+    useSettings.setState({ lendSkipped: [] });
+    const a3 = await applyBankRepayments(db3);
+    eq('bank-SMS credit counted; a hand-typed income stays a suggestion', [a3.map((x) => x.amount), (await repaymentCandidates(db3)).map((c) => c.txn.id)], [[80], [hand]]);
+    const u = await unlinkRepayment(db3, a3[0].id!);
+    const inc3 = await getTxn(db3, a3[0].id!);
+    eq('timeline "Not this": the ₹80 is income again in IOB, 100 due', [u?.keptId, inc3?.type, inc3?.account_id, inc3?.lending_id, (await listLendings(db3))[0].returned], [a3[0].id, 'income', acc3, null, 0]);
+    useSettings.setState({ lendSkipped: [`${l3}:${u!.keptId}`] });
+    eq('…not matched to it again on the next sync', (await processSmsBatch(db3, [])).repaid, 0);
+    eq('…an entry that is not money back: nothing', await unlinkRepayment(db3, hand), null);
+
+    // review mode: accepting the credit counts it on the reminder
+    const db4 = await freshDb();
+    useSettings.setState({ smsAutoImport: false, lendSkipped: [] });
+    await saveLending(db4, { person: 'Sasi Kumar', amount: 100, account_id: null, lent_on: D1, remind_at: null });
+    const r4 = await processSmsBatch(db4, [back80]);
+    eq('review mode: the ₹80 credit waits', [r4.pending, r4.repaid], [1, 0]);
+    const acc4 = await acceptPendingSms(db4, (await listSms(db4, ['pending']))[0]);
+    eq('…"Add" → money back, 20 due, no income', [acc4.repaid?.amount, acc4.repaid?.left, (await listTxns(db4)).filter((x) => x.type === 'income').length], [80, 20, 0]);
+    eq('…its SMS is linked to the money back', (await listSms(db4, ['imported']))[0]?.txn_id, acc4.id);
+    useSettings.setState({ smsAutoImport: true });
   }
 
   section('reset app');

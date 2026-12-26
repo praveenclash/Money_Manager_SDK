@@ -15,12 +15,27 @@ export function nameWords(s: string | null | undefined): string[] {
     .filter((w) => w.length >= 2 && !TITLES.has(w));
 }
 
-/** Every word of the name is a word of the text ("Sasi Kumar" in "from SASI KUMAR-…@okicici", not "Sasi" in "Sasikala"). */
+/**
+ * Every word of the name is a word of the text ("Sasi Kumar" in "from SASI KUMAR-…@okicici", not "Sasi" in "Sasikala"),
+ * or the same name written with / without the space ("Sasikumar" ↔ "SASI KUMAR", "Sasi Kumar" ↔ "SASIKUMAR").
+ */
 export function personIn(person: string, text: string | null | undefined): boolean {
   const want = nameWords(person);
   if (!want.length) return false;
-  const have = new Set(nameWords(text));
-  return want.every((w) => have.has(w));
+  const words = nameWords(text);
+  const have = new Set(words);
+  if (want.every((w) => have.has(w))) return true;
+  const joined = want.join('');
+  if (joined.length < 5) return false;
+  // up to 3 words next to each other in the text that join into the whole name
+  for (let i = 0; i < words.length; i++) {
+    let s = '';
+    for (let j = i; j < Math.min(words.length, i + 3) && s.length < joined.length; j++) {
+      s += words[j];
+      if (s === joined) return true;
+    }
+  }
+  return false;
 }
 
 /** A day of slack: "Given on" may be just a date (midnight) while the money went later that day. */

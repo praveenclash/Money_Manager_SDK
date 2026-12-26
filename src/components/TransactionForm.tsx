@@ -7,11 +7,27 @@ import dayjs from 'dayjs';
 import { buzz } from '@/lib/haptics';
 import { useTheme } from '@/theme';
 import { useDbQuery } from '@/hooks/useDbQuery';
-import { deleteTxn, findSmsTwins, getTxn, listAccounts, listCategories, listPayees, normMerchant, recategorizeMerchant, saveCategory, saveLending, saveTxn, upsertRule, type Payee } from '@/db/repo';
+import {
+  deleteTxn,
+  findLendTwins,
+  findSmsTwins,
+  getTxn,
+  listAccounts,
+  listCategories,
+  listPayees,
+  normMerchant,
+  recategorizeMerchant,
+  saveCategory,
+  saveLending,
+  saveTxn,
+  upsertRule,
+  type Payee,
+} from '@/db/repo';
 import type { PaymentMode, Transaction, TxnType } from '@/db/types';
 import { PAYMENT_MODES } from '@/lib/format';
 import { evalAmount } from '@/lib/calc';
 import { checkBudgetAlerts, syncLendReminder } from '@/lib/notify';
+import { applyBankRepayments } from '@/lib/smsImport';
 import { Button, Card, Chip, ChipRow, Input, Screen, Segmented, Sheet, SwitchRow, T, toast } from './ui';
 import { CategoryGrid, DateTimeField, useMoney } from './finance';
 import { CalculatorSheet } from './Calculator';
@@ -173,7 +189,7 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
     // the bank SMS of this payment may have added it as an expense already: use that entry, do not count it twice
     const bankAcc = data?.accs.find((a) => a.id === lendAccount);
     if (!id && !checked && bankAcc && bankAcc.type !== 'cash') {
-      const twin = (await findSmsTwins(db, { type: 'expense', amount, date }))[0];
+      const twin = (await findLendTwins(db, { person, amount, date }))[0];
       if (twin) {
         Alert.alert(
           'Already added from SMS?',
@@ -200,9 +216,16 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
         remind_at: remind ? remindAt : null,
         from_txn_id: src?.id ?? null,
       });
+      // money back from bank SMS that came in before this reminder was made
+      const back = (await applyBankRepayments(db)).filter((x) => x.lendingId === lid);
       await syncLendReminder(db, lid);
       buzz.success();
-      toast(`Saved to Money reminders · collect ${fmt(amount)} from ${person}`);
+      const got = back.reduce((s, x) => s + x.amount, 0);
+      toast(
+        got > 0
+          ? `Saved to Money reminders · ${fmt(got)} already back (bank SMS) · collect ${fmt(back[back.length - 1].left)} from ${person}`
+          : `Saved to Money reminders · collect ${fmt(amount)} from ${person}`,
+      );
       if (another && !id) {
         setAmountText('');
         setMerchant('');

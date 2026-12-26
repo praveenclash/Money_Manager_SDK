@@ -6,10 +6,24 @@ import { Text } from '@/components/AppText';
 import { useTheme, withAlpha, type Theme } from '@/theme';
 import { useSettings } from '@/store/settings';
 import { useDbQuery, useNow } from '@/hooks/useDbQuery';
-import { deleteLending, lendingRows, listAccounts, listLendings, receiveLending, receiveLendingTxn, reopenLending, repaymentCandidates, saveLending, type RepaymentCandidate } from '@/db/repo';
+import {
+  deleteLending,
+  findLendTwins,
+  lendingRows,
+  listAccounts,
+  listLendings,
+  receiveLending,
+  receiveLendingTxn,
+  reopenLending,
+  repaymentCandidates,
+  saveLending,
+  unlinkRepayment,
+  type RepaymentCandidate,
+} from '@/db/repo';
 import type { AccountWithBalance, Lending, Transaction } from '@/db/types';
 import { evalAmount } from '@/lib/calc';
 import { cancelNotification, syncLendReminder as syncReminder } from '@/lib/notify';
+import { applyBankRepayments } from '@/lib/smsImport';
 import { Button, Card, Chip, ChipRow, EmptyState, HeroCard, Icon, IconCircle, Input, Screen, Sheet, T, toast } from '@/components/ui';
 import { DateTimeField, useMoney } from '@/components/finance';
 import { Calculator } from '@/components/Calculator';
@@ -18,6 +32,8 @@ import { defaultLendRemind as defaultRemind, LendRemindFields } from '@/componen
 /** account_id undefined = not picked yet: the first account. */
 type Draft = { id?: string; person: string; amount: string; account_id?: string | null; note: string; lent_on: number; remind: boolean; remind_at: number };
 type Receive = { lending: Lending; amount: string; account_id: string | null };
+
+const isPast = (ms: number) => ms <= Date.now();
 
 export default function Lent() {
   const t = useTheme();
@@ -66,6 +82,28 @@ export default function Lent() {
   };
   const notThis = (l: Lending, x: Transaction) => setSetting(db, 'lendSkipped', [...lendSkipped, `${l.id}:${x.id}`].slice(-300));
 
+  /** A money back on the timeline that is not from this person (e.g. same name, but for something else). */
+  const unlink = (l: Lending, r: Transaction) =>
+    Alert.alert(
+      `Not money back from ${l.person}?`,
+      `${r.sms_hash ? `${fmt(r.amount)} stays in ${accName(r.to_account_id) ?? 'the account'} as income` : `This ${fmt(r.amount)} entry is removed`}, and ${fmt(r.amount)} is due again.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Not from them',
+          style: 'destructive',
+          onPress: async () => {
+            const u = await unlinkRepayment(db, r.id);
+            if (!u) return;
+            // the income stays: never match it to this reminder again
+            if (u.keptId) await setSetting(db, 'lendSkipped', [...lendSkipped, `${l.id}:${u.keptId}`].slice(-300));
+            await syncReminder(db, l.id);
+            toast(`${fmt(r.amount)} is due again`);
+          },
+        },
+      ],
+    );
+
   const open = data.items.filter((l) => !l.settled_at);
   const done = data.items.filter((l) => l.settled_at);
   const totalDue = open.reduce((s, l) => s + (l.amount - l.returned), 0);
@@ -79,28 +117,61 @@ export default function Lent() {
     setDraft({ id: l.id, person: l.person, amount: String(l.amount), account_id: l.account_id, note: l.note ?? '', lent_on: l.lent_on, remind: l.remind_at != null, remind_at: l.remind_at ?? defaultRemind() });
   };
 
-  const save = async () => {
+  /** `fromTxn` = the expense a bank SMS already added for this money: it becomes the reminder (its date and account). */
+  const save = async (checked = false, fromTxn?: Transaction) => {
     if (!draft) return;
     const amount = evalAmount(draft.amount);
     if (!draft.person.trim()) return toast('Who did you give the money to?', 'error');
     if (!amount || amount <= 0) return toast('Enter the amount', 'error');
-    if (draft.remind && draft.remind_at <= Date.now()) return toast('Pick a reminder time in the future', 'error');
+    if (draft.remind && isPast(draft.remind_at)) return toast('Pick a reminder time in the future', 'error');
     const prev = draft.id ? data.items.find((x) => x.id === draft.id) : null;
     if (prev && amount < prev.returned) return toast(`${fmt(prev.returned)} is already paid back: the amount can't be less`, 'error');
+    // the bank SMS of this payment may be in Activity already: use that entry, do not take the money twice
+    const bank = data.accounts.find((a) => a.id === draftAccount);
+    if (!draft.id && !checked && bank && bank.type !== 'cash') {
+      const twin = (await findLendTwins(db, { person: draft.person, amount, date: draft.lent_on }))[0];
+      if (twin) {
+        Alert.alert(
+          'Already added from SMS?',
+          `A bank SMS already added ${fmt(amount)}${twin.merchant ? ` · ${twin.merchant}` : ''} on ${dayjs(twin.date).format('D MMM, h:mm A')}. Make that entry this money reminder?`,
+          [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Add new', onPress: () => save(true) },
+            { text: 'Use that entry', onPress: () => save(true, twin) },
+          ],
+        );
+        return;
+      }
+    }
+    const accountId = fromTxn ? fromTxn.account_id : draftAccount;
     const id = await saveLending(db, {
       id: draft.id,
       person: draft.person,
       amount,
-      account_id: draftAccount,
+      account_id: accountId,
       note: draft.note,
-      lent_on: draft.lent_on,
+      lent_on: fromTxn ? fromTxn.date : draft.lent_on,
       remind_at: draft.remind ? draft.remind_at : null,
+      from_txn_id: fromTxn?.id ?? null,
     });
+    // money back from bank SMS that came in before this reminder was made
+    const back = (await applyBankRepayments(db)).filter((x) => x.lendingId === id);
     await syncReminder(db, id);
     setDraft(null);
     setCalc(false);
-    const acc = accName(draftAccount);
-    toast(draft.id ? 'Reminder updated' : acc ? `Saved · ${fmt(amount)} taken from ${acc}` : 'Saved');
+    const acc = accName(accountId);
+    const got = back.reduce((s, x) => s + x.amount, 0);
+    toast(
+      got > 0
+        ? `Saved · ${fmt(got)} already back (bank SMS) · ${fmt(back[back.length - 1].left)} still due`
+        : draft.id
+          ? 'Reminder updated'
+          : fromTxn
+            ? 'Saved · the bank SMS entry is now this reminder'
+            : acc
+              ? `Saved · ${fmt(amount)} taken from ${acc}`
+              : 'Saved',
+    );
   };
 
   const confirmReceive = async () => {
@@ -202,7 +273,7 @@ export default function Lent() {
                       <Icon name="delete-outline" color={t.textMuted} />
                     </Pressable>
                   </View>
-                  {shown.includes(l.id) ? <Timeline l={l} rows={data.rows} accName={accName} fmt={fmt} t={t} /> : null}
+                  {shown.includes(l.id) ? <Timeline l={l} rows={data.rows} accName={accName} fmt={fmt} t={t} onNotThis={(r) => unlink(l, r)} /> : null}
                 </View>
               ))
             : null}
@@ -255,7 +326,7 @@ export default function Lent() {
             <DateTimeField label="Given on" value={draft.lent_on} onChange={(ms) => setDraft({ ...draft, lent_on: ms })} showTime={false} />
             <LendRemindFields remind={draft.remind} remindAt={draft.remind_at} onChange={(remind, remind_at) => setDraft({ ...draft, remind, remind_at })} />
             <Input label="Note" icon="note-text-outline" value={draft.note} onChangeText={(v) => setDraft({ ...draft, note: v })} placeholder="e.g. For his bike repair, return by Pongal" multiline />
-            <Button title="Save" icon="check" variant="gradient" onPress={save} />
+            <Button title="Save" icon="check" variant="gradient" onPress={() => save()} />
             {draft.id ? (
               <Button
                 title="Delete reminder"
@@ -353,7 +424,7 @@ export default function Lent() {
             <Icon name={shown.includes(l.id) ? 'chevron-up' : 'chevron-down'} size={16} color={t.primary} />
           </Pressable>
         </View>
-        {shown.includes(l.id) ? <Timeline l={l} rows={data.rows} accName={accName} fmt={fmt} t={t} /> : null}
+        {shown.includes(l.id) ? <Timeline l={l} rows={data.rows} accName={accName} fmt={fmt} t={t} onNotThis={(r) => unlink(l, r)} /> : null}
         {data.cands
           .filter((c) => c.lending_id === l.id)
           .slice(0, 2)
@@ -378,17 +449,25 @@ export default function Lent() {
   }
 }
 
-type TimelineProps = { l: Lending; rows: Transaction[]; accName: (id: string | null) => string | undefined; fmt: (n: number) => string; t: Theme };
+type TimelineProps = {
+  l: Lending;
+  rows: Transaction[];
+  accName: (id: string | null) => string | undefined;
+  fmt: (n: number) => string;
+  t: Theme;
+  /** A money back that is not from this person: off the reminder. */
+  onNotThis: (r: Transaction) => void;
+};
 
 /** What happened to one money reminder: given, each money back (bank SMS or by hand), what is still due. */
-function Timeline({ l, rows, accName, fmt, t }: TimelineProps) {
+function Timeline({ l, rows, accName, fmt, t, onNotThis }: TimelineProps) {
   const mine = rows.filter((r) => r.lending_id === l.id);
   // lent out = money left an account (account_id); money back = into an account (to_account_id)
   const out = mine.find((r) => r.account_id && !r.to_account_id);
   const backs = mine.filter((r) => r !== out);
   const noAccount = Math.round((l.returned - backs.reduce((s, r) => s + r.amount, 0)) * 100) / 100;
   const when = (ms: number) => dayjs(ms).format('D MMM YYYY, h:mm A');
-  const items: { key: string; icon: string; color: string; title: string; sub: string }[] = [
+  const items: { key: string; icon: string; color: string; title: string; sub: string; row?: Transaction }[] = [
     {
       key: 'out',
       icon: 'arrow-top-right',
@@ -402,6 +481,7 @@ function Timeline({ l, rows, accName, fmt, t }: TimelineProps) {
       color: t.income,
       title: `Got back ${fmt(r.amount)}`,
       sub: `${when(r.date)} · into ${accName(r.to_account_id) ?? 'an account'}${r.sms_hash ? ' · bank SMS' : ''}`,
+      row: r,
     })),
     ...(noAccount > 0.005 ? [{ key: 'na', icon: 'arrow-bottom-left', color: t.income, title: `Got back ${fmt(noAccount)}`, sub: 'Not added to an account' }] : []),
     l.settled_at
@@ -428,6 +508,13 @@ function Timeline({ l, rows, accName, fmt, t }: TimelineProps) {
             <T v="label">{it.title}</T>
             <T v="tiny">{it.sub}</T>
           </View>
+          {it.row ? (
+            <Pressable onPress={() => onNotThis(it.row!)} hitSlop={8} style={{ paddingTop: 2 }} accessibilityLabel={`Not money back from ${l.person}`}>
+              <T v="tiny" color={t.primary}>
+                Not this
+              </T>
+            </Pressable>
+          ) : null}
         </View>
       ))}
     </View>

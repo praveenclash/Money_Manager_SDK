@@ -35,6 +35,8 @@ export default function SmsScreen() {
   const t = useTheme();
   const db = useSQLiteContext();
   const { fmt } = useMoney();
+  const moneyBackText = (r: { amount: number; person: string; left: number }) =>
+    r.left > 0.005 ? `Got ${fmt(r.amount)} back from ${r.person} · ${fmt(r.left)} still due` : `${r.person} paid back in full 🎉`;
   const s = useSettings();
   const granted = useSmsPermission((x) => x.granted);
   const supported = smsSupported();
@@ -220,7 +222,12 @@ export default function SmsScreen() {
           onPress={async () => {
             const n = await acceptAllPending(db, data!.list);
             toast(
-              [`${n.added} added`, n.linked ? `${n.linked} matched your entries` : '', n.skipped ? `${n.skipped} possible duplicates left for you` : '']
+              [
+                n.added || !n.repaid ? `${n.added} added` : '',
+                n.repaid ? `${n.repaid} money back on Money reminders` : '',
+                n.linked ? `${n.linked} matched your entries` : '',
+                n.skipped ? `${n.skipped} possible duplicates left for you` : '',
+              ]
                 .filter(Boolean)
                 .join(' · '),
               n.skipped ? 'info' : 'success',
@@ -362,7 +369,7 @@ export default function SmsScreen() {
               style={{ flex: 1 }}
               onPress={async () => {
                 const r = await acceptPendingSms(db, m, {}, { addNew: dups.length > 0 });
-                toast(r.linked ? 'Matched the entry you added' : 'Added');
+                toast(r.repaid ? moneyBackText(r.repaid) : r.linked ? 'Matched the entry you added' : 'Added');
               }}
             />
             <Button
@@ -373,7 +380,11 @@ export default function SmsScreen() {
               style={{ flex: 1 }}
               onPress={async () => {
                 const r = await acceptPendingSms(db, m, {}, { addNew: dups.length > 0 });
-                router.push({ pathname: '/transaction/[id]', params: { id: r.id } });
+                // money back is edited on its money reminder, not as a transaction
+                if (r.repaid) {
+                  toast(moneyBackText(r.repaid));
+                  router.push('/lent');
+                } else router.push({ pathname: '/transaction/[id]', params: { id: r.id } });
               }}
             />
             <Button title="Ignore" icon="close" small variant="danger" style={{ flex: 1 }} onPress={() => setSmsStatus(db, m.id, 'ignored')} />
