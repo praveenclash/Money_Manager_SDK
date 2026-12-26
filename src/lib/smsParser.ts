@@ -23,6 +23,8 @@ export type ParsedTxn = {
   bank?: string;
   /** Date written inside the SMS body (ms), if any. */
   bodyDate?: number;
+  /** Spent in another currency ("USD 11.80 spent…"): `amount` is in that currency, not rupees. */
+  currency?: string;
 };
 
 export type SmsClassification =
@@ -71,6 +73,26 @@ const BANK_CODES: [RegExp, string][] = [
   [/RBL/, 'RBL Bank'],
   [/AMEX/, 'Amex'],
   [/SCB|STANCH/, 'Standard Chartered'],
+  [/SIBSMS|SIBANK/, 'South Indian Bank'],
+  [/UCOBNK|UCOBANK/, 'UCO Bank'],
+  [/CENTBK|CBOI/, 'Central Bank of India'],
+  [/BDNSMS|BANDHN|BANDHAN/, 'Bandhan Bank'],
+  [/DOPBNK|IPPB/, 'India Post'],
+  [/DHANBK/, 'Dhanlaxmi Bank'],
+  [/EQUTAS|EQUITAS/, 'Equitas'],
+  [/JKBANK/, 'J&K Bank'],
+  [/JANABK/, 'Jana Bank'],
+  [/KBLBNK/, 'Karnataka Bank'],
+  [/KELBNK/, 'Kerala Bank'],
+  [/KGBANK/, 'Kerala Gramin Bank'],
+  [/PSBANK/, 'Punjab & Sind Bank'],
+  [/SARBNK|SARASWAT/, 'Saraswat Bank'],
+  [/SSFBNK|SURYOD/, 'Suryoday Bank'],
+  [/SVCBNK|^SVC$/, 'SVC Bank'],
+  [/SLCBNK|SLCEIT|SLICEIT/, 'Slice'],
+  [/ONECRD/, 'OneCard'],
+  [/JTEDGE/, 'Jupiter'],
+  [/JIOPAY/, 'JioPay'],
 ];
 
 /** "JK-IOBCHN-S" → "IOBCHN". Returns undefined for phone numbers. */
@@ -110,7 +132,10 @@ export function bankFromSms(address: string, body: string): string | undefined {
 const num = (s: string) => parseFloat(s.replace(/,/g, ''));
 
 const CUR = String.raw`(?:rs\.?|inr|₹)`;
-const AMT = String.raw`(\d[\d,]*(?:\.\d{1,2})?)`;
+// "Rs..50" (UCO) = 50 paise
+const AMT = String.raw`(\d[\d,]*(?:\.\d{1,2})?|\.\d{1,2}(?!\d))`;
+/** Card spends abroad: "USD 11.80 spent using ICICI Bank Card". */
+const FOREIGN_RE = /\b(USD|EUR|GBP|AED|SGD|AUD|CAD|JPY|CHF|SAR|QAR|MYR|THB|HKD|NZD|LKR)\s*\$?\s*(\d[\d,]*(?:\.\d{1,2})?)/;
 
 /** Words that, right before an amount, mean "this is a balance / limit, not the txn". */
 const NOT_TXN_AMOUNT_BEFORE = /(bal|balance|avl|available|limit|clr|lmt|total due|min(imum)? due)[\s.:a-z]*$/i;
@@ -129,6 +154,9 @@ function findAmounts(body: string): { value: number; index: number }[] {
 }
 
 function findTxnAmount(body: string): number | undefined {
+  // the amount right before the verb wins: "auto pay … for Rs. 75000 … An initial amount of Rs. 2.00 has been debited"
+  const direct = body.match(new RegExp(`${CUR}\\s*${AMT}\\s*(?:\\/-)?\\s*(?:has been|have been|was|is)\\s+(?:debited|credited)`, 'i'));
+  if (direct && num(direct[1]) > 0) return num(direct[1]);
   const withCurrency = findAmounts(body);
   if (withCurrency.length) return withCurrency[0].value;
   // SBI style: "debited by 20.0", IOB AutoPay: "Alert: 139.00 will be"
@@ -141,13 +169,23 @@ function findTxnAmount(body: string): number | undefined {
   return undefined;
 }
 
+/** Long numbers keep their last 4 digits ("XXXXXXXX00341234" → 1234); matching is by suffix anyway. */
+const tail4 = (d: string) => (d.length > 4 ? d.slice(-4) : d);
+/** "Sender A/c XXXX9108" is the other person's account, not yours. */
+const OTHER_PARTY_BEFORE = /(sender|remitter|beneficiary|payer|benef)[\s\w'./]{0,6}$/i;
+
 function findAccountTail(body: string): string | undefined {
-  const masked = body.match(/(?:a\/?c|acct|account|card|sb|ca|od)[\s\-:.no]*?(?:[x*]+|\.{2,})\s*-?(\d{2,6})/i);
-  if (masked) return masked[1];
-  const anyMasked = body.match(/[x*]{2,}(\d{2,6})\b/i);
-  if (anyMasked) return anyMasked[1];
+  for (const m of body.matchAll(/(?:a\/?c|acct|account|card|sb|ca|od)[\s\-:.no]*?(?:[x*]+|\.{2,})\s*-?(\d{2,})/gi)) {
+    if (!OTHER_PARTY_BEFORE.test(body.slice(Math.max(0, (m.index ?? 0) - 20), m.index))) return tail4(m[1]);
+  }
+  for (const m of body.matchAll(/[x*]{2,}(\d{2,})\b/gi)) {
+    if (!OTHER_PARTY_BEFORE.test(body.slice(Math.max(0, (m.index ?? 0) - 30), m.index))) return tail4(m[1]);
+  }
   const ending = body.match(/ending\s*(?:with|in)?\s*(\d{4})/i);
   if (ending) return ending[1];
+  // "on Federal Bank Debit Card 3456" (no mask)
+  const card = body.match(/\b(?:debit|credit) card\s+(\d{4})\b/i);
+  if (card) return card[1];
   return undefined;
 }
 
@@ -176,6 +214,7 @@ function cleanMerchant(s: string | undefined): string | undefined {
     .trim();
   // drop company suffixes that banks truncate
   m = m.replace(/\b(pvt|private|ltd|limited|lim|llp|inc)\b\.?/gi, '').trim();
+  m = m.replace(/^(?:sender|remitter)\s+/i, '').trim();
   if (!m || m.length < 2 || /^\d+$/.test(m)) return undefined;
   // a currency word is never the payee ("credited by Rs.500")
   if (/^(rs|inr|rupees?)$/i.test(m)) return undefined;
@@ -270,6 +309,18 @@ export function findBodyDate(body: string): number | undefined {
 const IGNORE_RULES: [RegExp, string][] = [
   [/\b(otp|one[\s-]?time[\s-]?password|verification code)\b.*\b(is|for)\b|\bis your otp\b/i, 'otp'],
   [/\b(failed|declined|unsuccessful|could not be processed|has been rejected)\b/i, 'failed'],
+  // "…not processed as bill already paid", unless the same SMS says the money was debited
+  [/^(?!.*\b(?:has been|is|was) debited\b)(?=.*\bnot (?:been )?processed\b)/i, 'failed'],
+  // the card issuer saying your card bill was paid: the bank debit SMS already has it, it is not income
+  [/\b(?:re)?payment\b.{0,80}\b(?:received|credited)\b.{0,60}card|\breceived\b.{0,40}\bpayment\b.{0,40}\b(?:against|towards|for|on) (?:your|the)\b.{0,40}card/i, 'card-bill-paid'],
+  // PhonePe / GPay copies of a UPI payment: the bank's own SMS has it
+  [/\bfrom your (?:linked )?bank (?:account|a\/c)\b/i, 'app-copy'],
+  // outgoing NEFT copy for the sender ("…credited to the beneficiary account")
+  [/\bcredited to the beneficiary\b/i, 'beneficiary-copy'],
+  [/\bmandate\b.{0,120}\b(?:received (?:today )?for processing|has been (?:successfully )?(?:registered|created|activated))\b/i, 'mandate-setup'],
+  // FD / RD interest goes into the deposit, not the savings account
+  [/\binterest\b.{0,40}\bpaid on your\b.{0,30}\bdeposit\b/i, 'deposit-interest'],
+  [/\bretention of funds\b/i, 'staff-alert'],
   [/\b(pre-?approved|apply now|click here to apply|get up to|upto \d+% off|flat \d+% off|win |congratulations|offer valid|loan of)\b/i, 'promo'],
   [/\b(monthly average balance|minimum (?:contracted )?(?:monthly )?(?:average )?balance|\bmab\b)/i, 'balance-rule'],
   [/\b(requested money|has requested|collect request|payment request)\b/i, 'collect-request'],
@@ -277,15 +328,29 @@ const IGNORE_RULES: [RegExp, string][] = [
 
 const UPCOMING_RE = /\b(will be (?:debited|deducted|charged|auto[- ]?debited)|autopay alert|is due on|due date|payment due|scheduled for|mandate.*(?:will|scheduled)|upcoming)\b/i;
 
-const DEBIT_RE = /\b(debited|debit(?:ed)? (?:for|by|with)|spent|withdrawn|withdrawal|paid|sent|deducted|purchase|transferred to|txn of|dr\.?)\b/i;
-const CREDIT_RE = /\b(credited|received|deposited|refund(?:ed)?|cashback credited|cr\.?)\b/i;
+// (?<![a-z]) instead of \b before the verb: "Rs.1100credited" (Federal) has no space
+const DEBIT_RES = [
+  /(?<![a-z])(debited|debit(?:ed)? (?:for|by|with)|spent|withdrawn|withdrawal|paid|sent|deducted|purchase|transferred (?:to|from)|txn of|dr\.?)\b/i,
+  /\b(?:debit\s*:\s*(?:inr\s*)?(?:rs\.?|inr|₹)|debit with amount|debit of (?:rs\.?|inr|₹))/i, // SIB "UPI debit:Rs.599", DOP, StanChart
+  /\b(?:payment successful|processed successfully|done at)\b/i, // HDFC NetBanking, Federal e-mandate, SBI debit card
+  /\btransaction of (?:rs\.?|inr|₹).{0,120}?\b(?:is successful|was made|was done|has been made)\b/i, // Slice, HDFC Pixel
+  /\byou'?ve\b(?![^.]{0,30}\b(?:received|got|earned|won)\b)[^.]{0,50}?\b(?:for|of)\s+(?:rs\.?|inr|₹)/i, // OneCard "You've fueled up for Rs."
+  /\bhas received (?:rs\.?|inr|₹).{0,40}?\bfrom your (?:a\/?c|account)\b/i, // Federal: "X has received Rs 21 from your A/c" = money out
+];
+const CREDIT_RES = [
+  /(?<![a-z])(credited|received|deposited|refund(?:ed)?|reversed|reversal|cashback credited|cr\.?)\b/i,
+  /\b(?:credit\s*:\s*(?:inr\s*)?(?:rs\.?|inr|₹)|credit with amount|credit of (?:rs\.?|inr|₹))/i,
+  /\bsent to your (?:[\w-]+ ){0,3}(?:a\/?c|account)\b/i, // Kotak "Cashback … has been sent to your Kotak Bank A/c"
+];
+const firstAt = (text: string, res: RegExp[]) => Math.min(...res.map((r) => text.search(r)).map((i) => (i < 0 ? Infinity : i)));
 
 /**
  * `trusted`: the user added this sender ID themselves, so promo ("-P") and
  * phone-number senders are read too (OTP / failed / promo text is still skipped).
  */
 export function classifySms(address: string, body: string, opts: { trusted?: boolean } = {}): SmsClassification {
-  const text = (body || '').replace(/\s+/g, ' ').trim();
+  // NFKC: "𝗌𝗉𝖾𝗇𝗍" (SBI Card's styled letters) → "spent"
+  const text = (body || '').normalize('NFKC').replace(/\s+/g, ' ').trim();
   if (!text) return { status: 'ignore', reason: 'empty' };
   if (!opts.trusted && isPromoSender(address)) return { status: 'ignore', reason: 'promo-sender' };
   // Banks never send alerts from a personal 10-digit number: treat as spoof / chat.
@@ -309,13 +374,23 @@ export function classifySms(address: string, body: string, opts: { trusted?: boo
     };
   }
 
-  const d = text.search(DEBIT_RE);
-  const c = text.search(CREDIT_RE);
-  if (d < 0 && c < 0) return { status: 'ignore', reason: 'no-txn-verb' };
-  // Earliest verb wins: "Rs 500 debited from A/c X and credited to VPA" is a debit.
-  const kind: 'debit' | 'credit' = d >= 0 && (c < 0 || d < c) ? 'debit' : 'credit';
+  // "X has received Rs 6000 from your A/c" is a debit: its pattern starts at "has", before "received"
+  const d = firstAt(text, DEBIT_RES);
+  const c = firstAt(text, CREDIT_RES);
+  if (d === Infinity && c === Infinity) return { status: 'ignore', reason: 'no-txn-verb' };
+  // Earliest verb wins: "Rs 500 debited from A/c X and credited to VPA" is a debit (a tie is a credit:
+  // "Cashback … sent to your A/c").
+  const kind: 'debit' | 'credit' = d < c ? 'debit' : 'credit';
 
-  const amount = findTxnAmount(text);
+  let amount = findTxnAmount(text);
+  let currency: string | undefined;
+  if (!amount) {
+    const f = text.match(FOREIGN_RE);
+    if (f && num(f[2]) > 0) {
+      amount = num(f[2]);
+      currency = f[1].toUpperCase();
+    }
+  }
   if (!amount) return { status: 'ignore', reason: 'no-amount' };
 
   return {
@@ -323,6 +398,7 @@ export function classifySms(address: string, body: string, opts: { trusted?: boo
     txn: {
       kind,
       amount,
+      ...(currency ? { currency } : {}),
       accountTail: findAccountTail(text),
       merchant: findMerchant(text, kind),
       balance: findBalance(text),

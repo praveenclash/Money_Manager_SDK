@@ -318,12 +318,20 @@ export default function SmsScreen() {
             <T v="small">{[catName(d.category_id), d.bank, d.accountTail ? `••${d.accountTail}` : null, dayjs(m.date).format('D MMM, h:mm A')].filter(Boolean).join(' · ')}</T>
           </View>
           <T v="h2" color={color}>
-            {fmt(d.type === 'income' ? d.amount : -d.amount, { sign: d.type === 'income' })}
+            {d.currency && tab === 'pending' ? `${d.currency} ${d.amount}` : fmt(d.type === 'income' ? d.amount : -d.amount, { sign: d.type === 'income' })}
           </T>
         </View>
         <T v="tiny" numberOfLines={3}>
           {m.address}: {m.body}
         </T>
+        {tab === 'pending' && d.currency ? (
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, padding: 10, borderRadius: 12, backgroundColor: withAlpha(t.warning, 0.12) }}>
+            <Icon name="currency-usd" size={16} color={t.warning} />
+            <T v="small" style={{ flex: 1 }}>
+              Spent in {d.currency}. Tap Edit and enter the ₹ amount from your card statement.
+            </T>
+          </View>
+        ) : null}
         {tab === 'imported' && d.matched ? (
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
             <Icon name="link-variant" size={14} color={t.income} />
@@ -362,16 +370,18 @@ export default function SmsScreen() {
         ) : null}
         {tab === 'pending' ? (
           <View style={{ flexDirection: 'row', gap: 8 }}>
-            <Button
-              title={dups.length ? 'Add as new' : 'Add'}
-              icon="check"
-              small
-              style={{ flex: 1 }}
-              onPress={async () => {
-                const r = await acceptPendingSms(db, m, {}, { addNew: dups.length > 0 });
-                toast(r.repaid ? moneyBackText(r.repaid) : r.linked ? 'Matched the entry you added' : 'Added');
-              }}
-            />
+            {d.currency ? null : (
+              <Button
+                title={dups.length ? 'Add as new' : 'Add'}
+                icon="check"
+                small
+                style={{ flex: 1 }}
+                onPress={async () => {
+                  const r = await acceptPendingSms(db, m, {}, { addNew: dups.length > 0 });
+                  toast(r.repaid ? moneyBackText(r.repaid) : r.linked ? 'Matched the entry you added' : 'Added');
+                }}
+              />
+            )}
             <Button
               title="Edit"
               icon="pencil"

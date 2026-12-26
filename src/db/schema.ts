@@ -1,7 +1,7 @@
 import type { SQLiteDatabase } from 'expo-sqlite';
 import { randomUUID } from 'expo-crypto';
 
-const DB_VERSION = 9;
+const DB_VERSION = 10;
 
 /** v2: savings goals, account order, and ids of sheet rows the user deleted (so a refresh does not bring them back). */
 const SCHEMA_V2 = `
@@ -439,6 +439,24 @@ async function migrateV9(db: SQLiteDatabase) {
   await db.execAsync("UPDATE recurring SET due_day = CAST(strftime('%d', next_date / 1000, 'unixepoch', 'localtime') AS INTEGER) WHERE due_day IS NULL");
 }
 
+/**
+ * v10: bills / receipts kept with an entry (photos, PDFs, CSV, other files). The file itself is copied into the
+ * app's documents folder (attachments/<path>); only its name is stored, since that folder's full path can change.
+ */
+async function migrateV10(db: SQLiteDatabase) {
+  await db.execAsync(`CREATE TABLE IF NOT EXISTS attachments (
+    id TEXT PRIMARY KEY NOT NULL,
+    txn_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    mime TEXT,
+    kind TEXT NOT NULL,
+    size INTEGER,
+    path TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_attachments_txn ON attachments(txn_id);`);
+}
+
 export async function migrateDb(db: SQLiteDatabase) {
   const row = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
   const current = row?.user_version ?? 0;
@@ -462,6 +480,7 @@ export async function migrateDb(db: SQLiteDatabase) {
   if (current < 7) await migrateV7(db);
   if (current < 8) await migrateV8(db);
   if (current < 9) await migrateV9(db);
+  if (current < 10) await migrateV10(db);
 
   await db.execAsync(`PRAGMA user_version = ${DB_VERSION}`);
 }

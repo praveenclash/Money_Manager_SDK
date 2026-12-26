@@ -26,13 +26,14 @@ export default function Settings() {
   const user = s.authUser;
   const { data: stats } = useDbQuery(
     async (db) => {
-      const r = await db.getFirstAsync<{ txns: number; accounts: number }>(
-        'SELECT (SELECT COUNT(*) FROM transactions) AS txns, (SELECT COUNT(*) FROM accounts WHERE archived = 0) AS accounts',
+      const r = await db.getFirstAsync<{ txns: number; accounts: number; files: number }>(
+        `SELECT (SELECT COUNT(*) FROM transactions) AS txns, (SELECT COUNT(*) FROM accounts WHERE archived = 0) AS accounts,
+                (SELECT COUNT(*) FROM attachments x JOIN transactions t ON t.id = x.txn_id) AS files`,
       );
-      return r ?? { txns: 0, accounts: 0 };
+      return r ?? { txns: 0, accounts: 0, files: 0 };
     },
     [],
-    { txns: 0, accounts: 0 },
+    { txns: 0, accounts: 0, files: 0 },
   );
 
   const signOut = () =>
@@ -162,6 +163,12 @@ export default function Settings() {
       <Card style={{ gap: 0 }}>
         <SectionTitle title="Data" />
         <Row icon="message-processing-outline" title="SMS auto-import" subtitle="Permissions, review queue" onPress={() => router.push('/sms')} />
+        <Row
+          icon="paperclip"
+          title="Bills & receipts"
+          subtitle={stats.files ? `${stats.files} file${stats.files === 1 ? '' : 's'} · photos, PDF, CSV` : 'Photos, PDF and CSV you attach to entries'}
+          onPress={() => router.push('/receipts')}
+        />
         <Row icon="file-delimited-outline" title="CSV & backup" subtitle="Export, import, restore" onPress={() => router.push('/data')} />
         <Row icon="brain" title="Merchant rules" onPress={() => router.push('/rules')} />
       </Card>

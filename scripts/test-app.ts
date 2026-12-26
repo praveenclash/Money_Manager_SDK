@@ -62,6 +62,11 @@ import {
   wipeAll,
   findLendTwins,
   unlinkRepayment,
+  addAttachment,
+  listAttachments,
+  listAllAttachments,
+  deleteAttachment,
+  pruneAttachments,
 } from '../src/db/repo.ts';
 import { pressKey } from '../src/lib/calcKeys.ts';
 import { isExactPayee, rankPayees } from '../src/lib/payees.ts';
@@ -117,7 +122,7 @@ async function main() {
   {
     const db = await freshDb();
     const subTotal = Object.values(DEFAULT_SUBCATEGORIES).reduce((n, l) => n + l.length, 0);
-    eq('fresh db is v9', (await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 9);
+    eq('fresh db is v10', (await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 10);
     ok('notifications.deleted_at exists', (await db.getAllAsync<{ name: string }>('PRAGMA table_info(notifications)')).some((c) => c.name === 'deleted_at'));
     ok('notifications table exists', !!(await db.getFirstAsync("SELECT 1 FROM sqlite_master WHERE name='notifications'")));
     eq('accounts get SMS-balance columns', (await db.getAllAsync<{ name: string }>('PRAGMA table_info(accounts)')).filter((c) => ['sms_balance_hash', 'balance_from_sms'].includes(c.name)).length, 2);
@@ -132,8 +137,9 @@ async function main() {
     await seedDefaults(old);
     await old.execAsync('PRAGMA user_version = 1');
     await migrateDb(old);
-    eq('v1 → v9 upgrade', (await old.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 9);
+    eq('v1 → v10 upgrade', (await old.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 10);
     ok('upgrade adds recurring.due_day', (await old.getAllAsync<{ name: string }>('PRAGMA table_info(recurring)')).some((c) => c.name === 'due_day'));
+    ok('upgrade adds the attachments table', (await old.getAllAsync<{ name: string }>('PRAGMA table_info(attachments)')).some((c) => c.name === 'txn_id'));
     ok('upgrade adds transactions.lending_id', (await old.getAllAsync<{ name: string }>('PRAGMA table_info(transactions)')).some((c) => c.name === 'lending_id'));
     eq('upgrade adds EMI types under EMI & Loans', (await old.getFirstAsync<{ n: number }>("SELECT COUNT(*) n FROM categories c JOIN categories p ON p.id = c.parent_id WHERE p.name = 'EMI & Loans'"))?.n, 9);
     eq('accounts.sort added on upgrade', (await listAccounts(old))[0].sort, 0);
@@ -829,6 +835,8 @@ async function main() {
     eq('reminder typed 4 days later: the ₹100 bank SMS to Sasi Kumar is offered', twins.map((x) => [x.amount, x.date, x.merchant]), [[100, D1, 'Sasi Kumar']]);
     eq('…another amount: nothing', (await findLendTwins(db2, { person: 'Sasi', amount: 150, date: D3 })).length, 0);
     eq('…someone else, days away: nothing', (await findLendTwins(db2, { person: 'Ravi', amount: 100, date: D3 })).length, 0);
+    eq('…Cash left picked: the SMS naming Sasi is still offered', (await findLendTwins(db2, { person: 'Sasi Kumar', amount: 100, date: D1, namedOnly: true })).length, 1);
+    eq('…Cash picked, someone else: not offered (even on the same day)', (await findLendTwins(db2, { person: 'Ravi', amount: 100, date: D1, namedOnly: true })).length, 0);
     await saveLending(db2, { person: 'Sasi', amount: 100, account_id: twins[0].account_id, lent_on: twins[0].date, remind_at: null, from_txn_id: twins[0].id });
     const sync = await processSmsBatch(db2, []);
     eq('…"Use that entry", next sync counts the ₹80', [sync.repaid, sync.repaidTxns[0]?.left, (await listLendings(db2))[0].returned], [1, 20, 80]);
@@ -864,6 +872,62 @@ async function main() {
     eq('…"Add" → money back, 20 due, no income', [acc4.repaid?.amount, acc4.repaid?.left, (await listTxns(db4)).filter((x) => x.type === 'income').length], [80, 20, 0]);
     eq('…its SMS is linked to the money back', (await listSms(db4, ['imported']))[0]?.txn_id, acc4.id);
     useSettings.setState({ smsAutoImport: true });
+  }
+
+  section('bills & receipts (attachments)');
+  {
+    const db = await freshDb();
+    const acc = await saveAccount(db, { name: 'IOB', type: 'bank' });
+    const food = (await listCategories(db, 'expense'))[0].id;
+    const t1 = await saveTxn(db, { type: 'expense', amount: 250, account_id: acc, category_id: food, merchant: 'Zomato', date: dayjs('2026-12-20').valueOf() });
+    const t2 = await saveTxn(db, { type: 'income', amount: 900, account_id: acc, date: dayjs('2026-12-22').valueOf() });
+    const att = (id: string, txn: string, kind: 'image' | 'pdf' | 'csv' | 'file', name: string) =>
+      addAttachment(db, { id, txn_id: txn, name, mime: null, kind, size: 1000, path: `${id}.x` });
+    await att('a1', t1, 'image', 'bill.jpg');
+    await att('a2', t1, 'pdf', 'invoice.pdf');
+    await att('a3', t2, 'csv', 'salary.csv');
+    eq('entry lists its files', (await listAttachments(db, t1)).map((a) => a.name), ['bill.jpg', 'invoice.pdf']);
+    const all = await listAllAttachments(db);
+    eq('Bills & receipts: all files with their entry, newest entry first', all.map((a) => [a.name, a.type, a.amount, a.merchant]), [
+      ['salary.csv', 'income', 900, null],
+      ['bill.jpg', 'expense', 250, 'Zomato'],
+      ['invoice.pdf', 'expense', 250, 'Zomato'],
+    ]);
+    eq('Activity rows know how many files', (await listTxns(db)).map((x) => [x.amount, x.files]), [[900, 1], [250, 2]]);
+    eq('delete one file → its name back (file is removed by the caller)', [await deleteAttachment(db, 'a2'), (await listAttachments(db, t1)).length], ['a2.x', 1]);
+    await deleteTxn(db, t2);
+    eq('delete the entry → its files go', (await listAllAttachments(db)).map((a) => a.id), ['a1']);
+    // an income that becomes money back keeps its bill
+    const lid = await saveLending(db, { person: 'Ravi', amount: 500, account_id: acc, lent_on: dayjs('2026-12-01').valueOf(), remind_at: null });
+    const inc = await saveTxn(db, { type: 'income', amount: 200, account_id: acc, date: dayjs('2026-12-23').valueOf(), merchant: 'Ravi' });
+    await att('a4', inc, 'image', 'gpay.jpg');
+    const back = await receiveLendingTxn(db, lid, 200, acc, Date.now(), { fromTxnId: inc });
+    eq('…income moved onto a money reminder: the file follows', (await listAttachments(db, back.txnId!)).map((a) => a.id), ['a4']);
+    // an expense moved to Money reminders keeps its bill
+    const lent = await saveTxn(db, { type: 'expense', amount: 300, account_id: acc, category_id: food, date: dayjs('2026-12-24').valueOf() });
+    await att('a5', lent, 'pdf', 'upi.pdf');
+    const lid2 = await saveLending(db, { person: 'Kumar', amount: 300, account_id: acc, lent_on: dayjs('2026-12-24').valueOf(), remind_at: null, from_txn_id: lent });
+    eq('…expense moved to Money reminders: the file follows', (await listAttachments(db, `lend-${lid2}`)).map((a) => a.id), ['a5']);
+    await db.runAsync("INSERT INTO attachments (id, txn_id, name, mime, kind, size, path, created_at) VALUES ('orphan', 'gone', 'x.jpg', NULL, 'image', 1, 'orphan.jpg', 1)");
+    const keep = await pruneAttachments(db);
+    eq('sweep: rows without an entry go, the rest are kept', [...keep].sort(), ['a1.x', 'a4.x', 'a5.x']);
+    await wipeAll(db);
+    eq('delete all transactions also clears files', (await db.getFirstAsync<{ n: number }>('SELECT COUNT(*) n FROM attachments'))?.n, 0);
+  }
+
+  section('other banks: a USD card spend waits in Review for the rupee amount');
+  {
+    const db = await freshDb();
+    useSettings.setState({ smsEnabled: true, smsAutoImport: true, smsSenderMode: 'all', smsSenders: [], smsBlocked: [], smsAutoCreateAccounts: true, smsNotify: false, lendSkipped: [] });
+    const r = await processSmsBatch(db, [
+      { id: 'u1', address: 'JM-ICICIT-S', body: 'USD 12.50 spent using ICICI Bank Card XX7004 on 03-Dec-26 on SAMPLE APP. Avl Limit: INR 95,899.53.', date: dayjs('2026-12-03T10:00').valueOf() },
+      { id: 'u2', address: 'JD-KOTAKB-S', body: 'Sent Rs.75.00 from Kotak Bank AC X4410 to teashop@ybl on 20-12-26.UPI Ref 600011112222.', date: dayjs('2026-12-20T10:00').valueOf() },
+    ]);
+    eq('USD spend → Review, the rupee one is added', [r.pending, r.added], [1, 1]);
+    const p = (await listSms(db, ['pending']))[0];
+    const d = JSON.parse(p.parsed ?? '{}') as SmsDraft;
+    eq('…note asks for the ₹ amount', [d.currency, d.note], ['USD', 'USD 12.5 · change to the ₹ amount']);
+    eq('…"Add all" leaves it for the user', (await acceptAllPending(db, [p])).skipped, 1);
   }
 
   section('reset app');

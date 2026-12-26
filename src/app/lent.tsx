@@ -127,9 +127,10 @@ export default function Lent() {
     const prev = draft.id ? data.items.find((x) => x.id === draft.id) : null;
     if (prev && amount < prev.returned) return toast(`${fmt(prev.returned)} is already paid back: the amount can't be less`, 'error');
     // the bank SMS of this payment may be in Activity already: use that entry, do not take the money twice
+    // (Cash / "just a note" picked: only a bank SMS that names this person, e.g. the account was left on Cash by mistake)
     const bank = data.accounts.find((a) => a.id === draftAccount);
-    if (!draft.id && !checked && bank && bank.type !== 'cash') {
-      const twin = (await findLendTwins(db, { person: draft.person, amount, date: draft.lent_on }))[0];
+    if (!draft.id && !checked) {
+      const twin = (await findLendTwins(db, { person: draft.person, amount, date: draft.lent_on, namedOnly: !bank || bank.type === 'cash' }))[0];
       if (twin) {
         Alert.alert(
           'Already added from SMS?',

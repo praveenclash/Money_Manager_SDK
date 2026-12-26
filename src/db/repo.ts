@@ -5,6 +5,8 @@ import { bumpData } from '@/store/dataVersion';
 import type {
   Account,
   AccountWithBalance,
+  Attachment,
+  AttachmentView,
   Budget,
   BudgetView,
   Category,
@@ -307,7 +309,8 @@ export async function listTxns(db: SQLiteDatabase, f: TxnFilter = {}): Promise<T
   const { sql, params } = whereFor(f);
   return db.getAllAsync<TxnView>(
     `SELECT t.*, c.name category_name, c.icon category_icon, c.color category_color,
-            a.name account_name, ta.name to_account_name
+            a.name account_name, ta.name to_account_name,
+            (SELECT COUNT(*) FROM attachments x WHERE x.txn_id = t.id) files
      FROM transactions t
      LEFT JOIN categories c ON c.id = t.category_id
      LEFT JOIN accounts a ON a.id = t.account_id
@@ -381,6 +384,8 @@ export async function deleteTxn(db: SQLiteDatabase, id: string) {
     else await db.runAsync('UPDATE lendings SET returned = MAX(0, returned - ?), settled_at = NULL WHERE id = ?', [lend.amount, lend.lending_id]);
   }
   await db.runAsync('DELETE FROM transactions WHERE id = ?', [id]);
+  // its bills / receipts (the files are removed by the next pruneAttachments sweep)
+  await db.runAsync('DELETE FROM attachments WHERE txn_id = ?', [id]);
   // Rows from a Google Sheet / an auto-added bill: remember, so a later sync or bill run does not add them back.
   if (id.startsWith('sheet-') || id.startsWith('rec-')) await db.runAsync('INSERT OR REPLACE INTO sync_tombstones (id, at) VALUES (?, ?)', [id, Date.now()]);
   // The SMS that created it should not be imported again on the next scan.
@@ -793,7 +798,7 @@ export async function importAll(db: SQLiteDatabase, backup: { app?: string; expo
 
 export async function wipeAll(db: SQLiteDatabase) {
   await db.withTransactionAsync(async () => {
-    for (const t of ['transactions', 'budgets', 'recurring', 'sms_messages', 'merchant_rules', 'lendings', 'notifications']) await db.runAsync(`DELETE FROM ${t}`);
+    for (const t of ['transactions', 'attachments', 'budgets', 'recurring', 'sms_messages', 'merchant_rules', 'lendings', 'notifications']) await db.runAsync(`DELETE FROM ${t}`);
   });
   bumpData();
 }
@@ -919,6 +924,7 @@ export async function saveLending(db: SQLiteDatabase, l: LendingInput): Promise<
         // the bank SMS now belongs to the lent-out row (late-SMS matching and re-scans see it as added)
         await db.runAsync('UPDATE transactions SET sms_hash = ?, source = ? WHERE id = ?', [from.sms_hash, from.source, txId]);
         await db.runAsync('UPDATE sms_messages SET txn_id = ? WHERE txn_id = ?', [txId, from.id]);
+        await db.runAsync('UPDATE attachments SET txn_id = ? WHERE txn_id = ?', [txId, from.id]);
       } else {
         await db.runAsync("UPDATE sms_messages SET status = 'dismissed', txn_id = NULL WHERE txn_id = ?", [from.id]);
       }
@@ -993,8 +999,10 @@ export async function receiveLendingTxn(
       );
     }
     if (from) {
-      if (txnId) await db.runAsync('UPDATE sms_messages SET txn_id = ? WHERE txn_id = ?', [txnId, from.id]);
-      else await db.runAsync("UPDATE sms_messages SET status = 'dismissed', txn_id = NULL WHERE txn_id = ?", [from.id]);
+      if (txnId) {
+        await db.runAsync('UPDATE sms_messages SET txn_id = ? WHERE txn_id = ?', [txnId, from.id]);
+        await db.runAsync('UPDATE attachments SET txn_id = ? WHERE txn_id = ?', [txnId, from.id]);
+      } else await db.runAsync("UPDATE sms_messages SET status = 'dismissed', txn_id = NULL WHERE txn_id = ?", [from.id]);
     }
   });
   bumpData();
@@ -1070,7 +1078,7 @@ export async function applySmsRepayments(db: SQLiteDatabase, skip: string[] = []
  * (up to 30 days before "Given on"), else any within 2 days of it. A reminder made from it takes its date and
  * account, so the money is not taken twice and later credits from that person match it.
  */
-export async function findLendTwins(db: SQLiteDatabase, m: { person: string; amount: number; date: number }) {
+export async function findLendTwins(db: SQLiteDatabase, m: { person: string; amount: number; date: number; namedOnly?: boolean }) {
   const rows = await db.getAllAsync<Transaction & { sms_body: string | null }>(
     `SELECT t.*, s.body AS sms_body FROM transactions t LEFT JOIN sms_messages s ON s.id = t.sms_hash
      WHERE t.sms_hash IS NOT NULL AND t.type = 'expense' AND t.lending_id IS NULL AND ABS(t.amount - ?) < 0.005 AND t.date BETWEEN ? AND ?
@@ -1079,6 +1087,8 @@ export async function findLendTwins(db: SQLiteDatabase, m: { person: string; amo
   );
   const named = rows.filter((r) => personIn(m.person, `${r.merchant ?? ''} ${r.sms_body ?? ''}`));
   const strip = ({ sms_body: _b, ...t }: Transaction & { sms_body: string | null }): Transaction => t;
+  // namedOnly: picked Cash / no account, so only a bank SMS naming this person is the same money
+  if (m.namedOnly) return named.slice(0, 3).map(strip);
   return (named.length ? named : rows.filter((r) => Math.abs(r.date - m.date) <= SMS_MATCH_WINDOW_MS)).slice(0, 3).map(strip);
 }
 
@@ -1122,6 +1132,57 @@ export async function reopenLending(db: SQLiteDatabase, id: string): Promise<str
   return kept.map((k) => k.id);
 }
 
+/* ------------------------------------------------------------------ */
+/* Bills & receipts (attachments)                                       */
+/* ------------------------------------------------------------------ */
+
+export type AttachmentInput = Omit<Attachment, 'created_at'> & { created_at?: number };
+
+export async function addAttachment(db: SQLiteDatabase, a: AttachmentInput) {
+  await db.runAsync('INSERT INTO attachments (id, txn_id, name, mime, kind, size, path, created_at) VALUES (?,?,?,?,?,?,?,?)', [
+    a.id,
+    a.txn_id,
+    a.name,
+    a.mime,
+    a.kind,
+    a.size,
+    a.path,
+    a.created_at ?? Date.now(),
+  ]);
+  bumpData();
+}
+
+/** The files of one entry, oldest first. */
+export async function listAttachments(db: SQLiteDatabase, txnId: string) {
+  return db.getAllAsync<Attachment>('SELECT * FROM attachments WHERE txn_id = ? ORDER BY created_at, name', [txnId]);
+}
+
+/** Every file with its entry, newest entry first (an entry that no longer exists is left out). */
+export async function listAllAttachments(db: SQLiteDatabase) {
+  return db.getAllAsync<AttachmentView>(
+    `SELECT x.*, t.type, t.amount, t.date, t.merchant, t.note, c.name category_name, c.icon category_icon, c.color category_color
+     FROM attachments x JOIN transactions t ON t.id = x.txn_id LEFT JOIN categories c ON c.id = t.category_id
+     ORDER BY t.date DESC, x.created_at DESC`,
+  );
+}
+
+/** Removes the row; returns its file name so the caller can delete the file. */
+export async function deleteAttachment(db: SQLiteDatabase, id: string): Promise<string | null> {
+  const row = await db.getFirstAsync<{ path: string }>('SELECT path FROM attachments WHERE id = ?', [id]);
+  await db.runAsync('DELETE FROM attachments WHERE id = ?', [id]);
+  bumpData();
+  return row?.path ?? null;
+}
+
+/**
+ * Drops rows whose entry is gone (deleted entry / reminder, restore, reset) and returns the file names still in
+ * use, so files not in the list can be deleted.
+ */
+export async function pruneAttachments(db: SQLiteDatabase): Promise<Set<string>> {
+  await db.runAsync('DELETE FROM attachments WHERE txn_id NOT IN (SELECT id FROM transactions)');
+  return new Set((await db.getAllAsync<{ path: string }>('SELECT path FROM attachments')).map((r) => r.path));
+}
+
 /** Deletes the reminder and its transfer rows: balances go back to as if it never happened. */
 export async function deleteLending(db: SQLiteDatabase, id: string) {
   await db.withTransactionAsync(async () => {
@@ -1151,7 +1212,7 @@ export async function lendingSummary(db: SQLiteDatabase, now = Date.now()) {
  */
 export async function resetAll(db: SQLiteDatabase) {
   await db.withTransactionAsync(async () => {
-    for (const t of ['transactions', 'budgets', 'recurring', 'sms_messages', 'merchant_rules', 'goals', 'lendings', 'notifications', 'sync_tombstones', 'accounts', 'categories', 'settings'])
+    for (const t of ['transactions', 'attachments', 'budgets', 'recurring', 'sms_messages', 'merchant_rules', 'goals', 'lendings', 'notifications', 'sync_tombstones', 'accounts', 'categories', 'settings'])
       await db.runAsync(`DELETE FROM ${t}`);
     await seedDefaults(db);
     await seedSubcategories(db);

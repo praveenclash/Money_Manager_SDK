@@ -96,6 +96,34 @@ export type TxnView = Transaction & {
   category_color: string | null;
   account_name: string | null;
   to_account_name: string | null;
+  /** How many bills / receipts are attached. */
+  files?: number;
+};
+
+export type AttachmentKind = 'image' | 'pdf' | 'csv' | 'file';
+
+/** A bill / receipt kept with an entry. `path` = file name inside the app's attachments folder. */
+export type Attachment = {
+  id: string;
+  txn_id: string;
+  name: string;
+  mime: string | null;
+  kind: AttachmentKind;
+  size: number | null;
+  path: string;
+  created_at: number;
+};
+
+/** An attachment with its entry, for the Bills & receipts screen. */
+export type AttachmentView = Attachment & {
+  type: TxnType;
+  amount: number;
+  date: number;
+  merchant: string | null;
+  note: string | null;
+  category_name: string | null;
+  category_icon: string | null;
+  category_color: string | null;
 };
 
 export type Budget = {

@@ -35,6 +35,14 @@
       "expo-status-bar",
       "expo-sqlite",
       "expo-sharing",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Pick a photo of a bill to keep with an entry",
+          "cameraPermission": "Take a photo of a bill to keep with an entry",
+          "microphonePermission": false
+        }
+      ],
       "@react-native-community/datetimepicker",
       "expo-font",
       "expo-build-properties",

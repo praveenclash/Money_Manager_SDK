@@ -57,6 +57,7 @@ export function TxnRow({ t, onPress, onLongPress }: { t: TxnView; onPress?: () =
         <View style={{ flexDirection: 'row', gap: 4, alignItems: 'center' }}>
           {t.source === 'sms' ? <Icon name="message-processing-outline" size={12} color={th.textFaint} /> : null}
           {t.source === 'recurring' ? <Icon name="repeat" size={12} color={th.textFaint} /> : null}
+          {'files' in t && t.files ? <Icon name="paperclip" size={12} color={th.textFaint} /> : null}
           <T v="tiny">{paymentModeLabel(t.payment_mode)}</T>
         </View>
       </View>

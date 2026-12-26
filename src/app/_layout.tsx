@@ -32,6 +32,7 @@ import {
 } from '@/lib/notify';
 import { addNotification, markNotificationRead } from '@/db/repo';
 import { processDueRecurring } from '@/lib/recurring';
+import { sweepAttachments } from '@/lib/attachments';
 import { processSmsBatch, scanInbox, senderKey, useSmsPermission } from '@/lib/smsImport';
 import { formatMoney } from '@/lib/format';
 import { googleRestore } from '@/lib/google';
@@ -173,6 +174,7 @@ function Bootstrap() {
           <Stack.Screen name="data" options={{ title: 'CSV & backup' }} />
           <Stack.Screen name="settings" options={{ title: 'Profile' }} />
           <Stack.Screen name="appearance" options={{ title: 'Appearance' }} />
+          <Stack.Screen name="receipts" options={{ title: 'Bills & receipts' }} />
           <Stack.Screen name="sheets" options={{ title: 'Google Sheets' }} />
           <Stack.Screen name="goals" options={{ title: 'Savings goals' }} />
           <Stack.Screen name="lent" options={{ title: 'Money reminders' }} />
@@ -309,6 +311,11 @@ function AppServices() {
     await driveBackup();
     await sheetTick();
   }, [db, driveBackup, sheetTick]);
+
+  // bills / receipts of deleted entries (or after a restore / reset): rows and files go
+  useEffect(() => {
+    sweepAttachments(db).catch((e) => console.warn('attachments sweep', e));
+  }, [db]);
 
   useEffect(() => {
     useSmsPermission.getState().refresh();

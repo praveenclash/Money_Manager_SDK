@@ -42,6 +42,8 @@ export type SmsDraft = TxnInput & {
   dupOf?: string[];
   /** A friend paying back this money reminder (not added as income). */
   lendingId?: string;
+  /** Spent in another currency: amount is in it, the user changes it to rupees. */
+  currency?: string;
 };
 
 export type UpcomingInfo = {
@@ -178,7 +180,8 @@ export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: 
       const t = rule?.label ? { ...c.txn, bank: rule.label } : c.txn;
       const type = t.kind === 'debit' ? 'expense' : 'income';
       const accountId = await resolveAccount(db, t, settings.smsAutoCreateAccounts, rule?.accountId ?? null);
-      const autoAdd = opts.autoImport ?? (rule?.mode === 'auto' ? true : rule?.mode === 'review' ? false : autoImport);
+      // a spend in USD / EUR…: the rupee amount is not in the SMS, so the user fills it in Review
+      const autoAdd = !t.currency && (opts.autoImport ?? (rule?.mode === 'auto' ? true : rule?.mode === 'review' ? false : autoImport));
       const when = sms.date || t.bodyDate || Date.now();
       // A balance belongs to the account the SMS names (its last digits). An SMS with no / unknown digits
       // that went to a sender's default account must not set that account's balance.
@@ -194,12 +197,13 @@ export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: 
         date: when,
         merchant: t.merchant ?? null,
         payment_mode: t.mode,
-        note: t.bank ? `${t.bank} SMS` : 'Bank SMS',
+        note: t.currency ? `${t.currency} ${t.amount} · change to the ₹ amount` : t.bank ? `${t.bank} SMS` : 'Bank SMS',
         source: 'sms',
         sms_hash: id,
         bank: t.bank,
         accountTail: t.accountTail,
         balance: t.balance,
+        ...(t.currency ? { currency: t.currency } : {}),
       };
 
       // Already added by hand? Link the SMS to that entry instead of adding it twice.
@@ -277,7 +281,7 @@ export async function acceptPendingSms(
   override: Partial<SmsDraft> = {},
   opts: { addNew?: boolean } = {},
 ): Promise<{ id: string; linked: boolean; repaid?: AutoRepayment }> {
-  const { matched: _m, dupOf: _d, ...draft } = { ...(JSON.parse(msg.parsed ?? '{}') as SmsDraft), ...override };
+  const { matched: _m, dupOf: _d, currency: _c, ...draft } = { ...(JSON.parse(msg.parsed ?? '{}') as SmsDraft), ...override };
   if (!opts.addNew) {
     const matches = await findSmsMatches(db, { type: draft.type, amount: draft.amount, date: draft.date, account_id: draft.account_id });
     if (matches.length === 1) return { id: await linkPendingSms(db, msg, matches[0].id), linked: true };
@@ -318,7 +322,9 @@ export async function acceptAllPending(db: SQLiteDatabase, list: SmsMessage[]) {
   let repaid = 0;
   for (const m of list) {
     try {
-      if ((JSON.parse(m.parsed ?? '{}') as SmsDraft).dupOf?.length) {
+      const d = JSON.parse(m.parsed ?? '{}') as SmsDraft;
+      // possible duplicates, and USD / EUR spends that need the rupee amount, are left for the user
+      if (d.dupOf?.length || d.currency) {
         skipped++;
         continue;
       }

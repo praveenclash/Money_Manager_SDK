@@ -13,6 +13,7 @@ import {
   findSmsTwins,
   getTxn,
   listAccounts,
+  listAttachments,
   listCategories,
   listPayees,
   normMerchant,
@@ -23,12 +24,14 @@ import {
   upsertRule,
   type Payee,
 } from '@/db/repo';
-import type { PaymentMode, Transaction, TxnType } from '@/db/types';
+import type { Attachment, PaymentMode, Transaction, TxnType } from '@/db/types';
+import { attachmentUri, openFile, pickFiles, pickPhotos, removeAttachment, saveAttachments, takePhoto, type PickedFile } from '@/lib/attachments';
+import { AttachmentButtons, AttachmentTiles, ImageViewer, type AttachmentTile } from './Attachments';
 import { PAYMENT_MODES } from '@/lib/format';
 import { evalAmount } from '@/lib/calc';
 import { checkBudgetAlerts, syncLendReminder } from '@/lib/notify';
 import { applyBankRepayments } from '@/lib/smsImport';
-import { Button, Card, Chip, ChipRow, Input, Screen, Segmented, Sheet, SwitchRow, T, toast } from './ui';
+import { Button, Card, Chip, ChipRow, Icon, Input, Screen, Segmented, Sheet, SwitchRow, T, toast } from './ui';
 import { CategoryGrid, DateTimeField, useMoney } from './finance';
 import { CalculatorSheet } from './Calculator';
 import { PayeeField } from './PayeeField';
@@ -77,6 +80,42 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
     [],
     null,
   );
+
+  // Bills & receipts: picked files are saved with the entry (Save); removed saved ones are deleted then too.
+  const { data: savedFiles } = useDbQuery((db) => (id ? listAttachments(db, id) : Promise.resolve([] as Attachment[])), [id], [] as Attachment[]);
+  const [pendingFiles, setPendingFiles] = useState<PickedFile[]>([]);
+  const [removedFiles, setRemovedFiles] = useState<string[]>([]);
+  const [viewer, setViewer] = useState<AttachmentTile | null>(null);
+  const tiles: AttachmentTile[] = [
+    ...savedFiles.filter((a) => !removedFiles.includes(a.id)).map((a) => ({ key: a.id, name: a.name, kind: a.kind, uri: attachmentUri(a), size: a.size })),
+    ...pendingFiles.map((f) => ({ key: f.key, name: f.name, kind: f.kind, uri: f.uri, size: f.size })),
+  ];
+  const addFiles = async (from: 'gallery' | 'camera' | 'file') => {
+    try {
+      const files = from === 'gallery' ? await pickPhotos() : from === 'camera' ? await takePhoto() : await pickFiles();
+      if (files === null) return toast('Allow camera access to take a photo of the bill', 'error');
+      if (files.length) setPendingFiles((v) => [...v, ...files]);
+    } catch (e) {
+      toast(`Could not add the file: ${(e as Error).message}`, 'error');
+    }
+  };
+  const removeTile = (a: AttachmentTile) => {
+    if (pendingFiles.some((f) => f.key === a.key)) setPendingFiles((v) => v.filter((f) => f.key !== a.key));
+    else setRemovedFiles((v) => [...v, a.key]);
+  };
+  const openTile = (a: AttachmentTile) => {
+    if (a.kind === 'image') return setViewer(a);
+    const mime = savedFiles.find((x) => x.id === a.key)?.mime ?? pendingFiles.find((f) => f.key === a.key)?.mime ?? null;
+    openFile({ uri: a.uri, name: a.name, mime }).catch((e) => toast(`Could not open: ${(e as Error).message}`, 'error'));
+  };
+  /** After the entry is saved: delete removed files, copy in the new ones. */
+  const commitFiles = async (txnId: string) => {
+    for (const rid of removedFiles) await removeAttachment(db, rid);
+    const n = await saveAttachments(db, txnId, pendingFiles);
+    setPendingFiles([]);
+    setRemovedFiles([]);
+    return n;
+  };
 
   // load existing
   useEffect(() => {
@@ -188,8 +227,8 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
     if (remind && isPast(remindAt)) return toast('Pick a reminder time in the future', 'error');
     // the bank SMS of this payment may have added it as an expense already: use that entry, do not count it twice
     const bankAcc = data?.accs.find((a) => a.id === lendAccount);
-    if (!id && !checked && bankAcc && bankAcc.type !== 'cash') {
-      const twin = (await findLendTwins(db, { person, amount, date }))[0];
+    if (!id && !checked) {
+      const twin = (await findLendTwins(db, { person, amount, date, namedOnly: !bankAcc || bankAcc.type === 'cash' }))[0];
       if (twin) {
         Alert.alert(
           'Already added from SMS?',
@@ -265,7 +304,7 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
     busy.current = true;
     setSaving(true);
     try {
-      await saveTxn(db, {
+      const txnId = await saveTxn(db, {
         id,
         type,
         amount,
@@ -280,6 +319,11 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
         source: original?.source ?? 'manual',
         sms_hash: original?.sms_hash ?? null,
       });
+      try {
+        await commitFiles(txnId);
+      } catch (e) {
+        toast(`Saved, but a bill could not be kept: ${(e as Error).message}`, 'error');
+      }
       if (type !== 'transfer' && merchant.trim() && categoryId && (remember || categoryChangedForMerchant)) {
         if (remember) {
           await upsertRule(db, merchant, categoryId);
@@ -509,6 +553,22 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
           />
         ) : null}
       </Card>
+
+      {!lendMode ? (
+        <Card style={{ gap: 10 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <Icon name="paperclip" size={18} color={t.primary} />
+            <T v="label" style={{ flex: 1 }}>
+              Bills & receipts
+            </T>
+            <T v="tiny">Optional</T>
+          </View>
+          <T v="small">Photo of the bill, a PDF invoice or a CSV. Kept on this phone with this entry.</T>
+          <AttachmentButtons onGallery={() => addFiles('gallery')} onCamera={() => addFiles('camera')} onFile={() => addFiles('file')} />
+          {tiles.length ? <AttachmentTiles items={tiles} onOpen={openTile} onRemove={removeTile} /> : null}
+        </Card>
+      ) : null}
+      <ImageViewer item={viewer} onClose={() => setViewer(null)} />
 
       {smsBody ? (
         <Card style={{ gap: 6 }}>
