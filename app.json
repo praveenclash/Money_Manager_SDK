@@ -14,9 +14,8 @@
     "android": {
       "package": "com.moneymanager.app",
       "adaptiveIcon": {
-        "backgroundColor": "#0E1B26",
-        "foregroundImage": "./assets/android-icon-foreground.png",
-        "monochromeImage": "./assets/android-icon-monochrome.png"
+        "backgroundColor": "#219178",
+        "foregroundImage": "./assets/android-icon-foreground.png"
       },
       "permissions": [
         "android.permission.READ_SMS",
