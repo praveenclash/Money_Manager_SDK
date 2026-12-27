@@ -474,6 +474,8 @@ async function migrateV11(db: SQLiteDatabase) {
   await add('first_due', 'INTEGER');
   // reminder time of day in minutes (540 = 9:00 AM)
   await add('remind_minute', 'INTEGER NOT NULL DEFAULT 540');
+  // balances look up the SMS linked to an entry (a transfer has one per side)
+  await db.execAsync('CREATE INDEX IF NOT EXISTS idx_sms_txn ON sms_messages(txn_id)');
 }
 
 export async function migrateDb(db: SQLiteDatabase) {

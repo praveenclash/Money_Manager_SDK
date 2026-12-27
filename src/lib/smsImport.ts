@@ -71,7 +71,8 @@ export type ImportResult = {
   /** SMS linked to an entry the user had already added. */
   matched: number;
   /** id: the entry, so a notification can open it. */
-  addedTxns: { id?: string; amount: number; type: string; merchant?: string }[];
+  /** via: a transfer that is a card bill payment / money moved between your own accounts. */
+  addedTxns: { id?: string; amount: number; type: string; merchant?: string; via?: 'card' | 'own' }[];
   matchedTxns: { id?: string; amount: number; type: string; merchant?: string }[];
   /** Credits counted as money back for a money reminder. */
   repaid: number;
@@ -125,13 +126,20 @@ export const SKIP_REASON_TEXT: Record<string, string> = {
 };
 export const skipReasonText = (r: string) => SKIP_REASON_TEXT[r] ?? r;
 
-async function resolveAccount(db: SQLiteDatabase, t: ParsedTxn, autoCreate: boolean, fallbackId: string | null = null): Promise<string | null> {
+/** A credit card SMS (its own limit, paid by a bill), not a debit card that takes money from a bank account. */
+const isCreditCardSms = (t: ParsedTxn, body: string) => {
+  if (CARD_PAY_RE.test(body)) return false; // a bank debit that pays a card bill
+  if (/\bavl\.?\s*(?:credit\s*)?(?:limit|lmt)\b|\bavailable\s*(?:credit\s*)?limit\b|\bavbl\s*limit\b|\bcredit\s*card\b/i.test(body)) return true;
+  return t.mode === 'card' && !/\bdebit\s*card\b|\bavl\.?\s*bal|\bbalance\b/i.test(body);
+};
+
+async function resolveAccount(db: SQLiteDatabase, t: ParsedTxn, autoCreate: boolean, fallbackId: string | null = null, body = ''): Promise<string | null> {
   if (!t.accountTail) return fallbackId;
   const found = await findAccountByTail(db, t.accountTail);
   if (found) return found.id;
   if (fallbackId) return fallbackId;
   if (!autoCreate) return null;
-  const isCard = t.mode === 'card';
+  const isCard = isCreditCardSms(t, body);
   return saveAccount(db, {
     name: `${t.bank ?? (isCard ? 'Card' : 'Bank')} ••${t.accountTail}`,
     type: isCard ? 'card' : 'bank',
@@ -186,7 +194,7 @@ export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: 
 
       const t = rule?.label ? { ...c.txn, bank: rule.label } : c.txn;
       const type = t.kind === 'debit' ? 'expense' : 'income';
-      const accountId = await resolveAccount(db, t, settings.smsAutoCreateAccounts, rule?.accountId ?? null);
+      const accountId = await resolveAccount(db, t, settings.smsAutoCreateAccounts, rule?.accountId ?? null, sms.body);
       // a spend in USD / EUR…: the rupee amount is not in the SMS, so the user fills it in Review
       const autoAdd = !t.currency && (opts.autoImport ?? (rule?.mode === 'auto' ? true : rule?.mode === 'review' ? false : autoImport));
       const when = sms.date || t.bodyDate || Date.now();
@@ -288,12 +296,18 @@ export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: 
         // the other side of a move between your own accounts (its SMS already read): one transfer, not spend + income
         const merged = kind === 'expense' || kind === 'income' ? await mergeSelfTransfer(db, txnId) : null;
         if (merged) {
-          res.matched++;
-          res.matchedTxns.push({ id: merged, amount: t.amount, type: 'transfer', merchant: t.merchant });
+          // the pair is one entry: if its other side was added in this run, that line now is the transfer
+          const moved = { id: merged.id, amount: t.amount, type: 'transfer', merchant: t.merchant, via: 'own' as const };
+          const prior = res.addedTxns.findIndex((x) => x.id === merged.removed || x.id === merged.id);
+          if (prior >= 0) res.addedTxns[prior] = moved;
+          else {
+            res.added++;
+            res.addedTxns.push(moved);
+          }
           continue;
         }
         res.added++;
-        res.addedTxns.push({ id: txnId, amount: t.amount, type: kind, merchant: t.merchant });
+        res.addedTxns.push({ id: txnId, amount: t.amount, type: kind, merchant: t.merchant, ...(cardTo ? { via: 'card' as const } : {}) });
       } else {
         await insertSms(db, { id, sms_id: sms.id, address: sms.address, body: sms.body, date: when, status: 'pending', parsed: JSON.stringify(draft), txn_id: null });
         res.pending++;
@@ -337,9 +351,20 @@ export async function acceptPendingSms(
   opts: { addNew?: boolean } = {},
 ): Promise<{ id: string; linked: boolean; repaid?: AutoRepayment }> {
   const { matched: _m, dupOf: _d, currency: _c, ...draft } = { ...(JSON.parse(msg.parsed ?? '{}') as SmsDraft), ...override };
+  const text = `${draft.merchant ?? ''} ${msg.body}`;
+  // the same follow-ups as an SMS added on its own: its auto-debit alert, the bill / EMI it pays
+  const paidOut = async (txnId: string, bySelf = true) => {
+    if (draft.type !== 'expense') return;
+    await resolveUpcoming(db, { amount: draft.amount, date: draft.date, accountTail: draft.accountTail }, txnId);
+    if (bySelf) await payBillFromSms(db, { amount: draft.amount, date: draft.date, text }, txnId);
+  };
   if (!opts.addNew) {
     const matches = await findSmsMatches(db, { type: draft.type, amount: draft.amount, date: draft.date, account_id: draft.account_id });
-    if (matches.length === 1) return { id: await linkPendingSms(db, msg, matches[0].id), linked: true };
+    if (matches.length === 1) {
+      const id = await linkPendingSms(db, msg, matches[0].id);
+      await paidOut(id, matches[0].source !== 'recurring');
+      return { id, linked: true };
+    }
     if (!matches.length) {
       const lendRow = await findLendRowForSms(db, { type: draft.type, amount: draft.amount, date: draft.date, text: `${draft.merchant ?? ''} ${msg.body}` });
       if (lendRow) {
@@ -363,6 +388,12 @@ export async function acceptPendingSms(
   }
   const txnId = await saveTxn(db, { ...draft, source: 'sms', sms_hash: msg.id });
   await setSmsStatus(db, msg.id, 'imported', txnId);
+  await paidOut(txnId);
+  // the other side of a move between your own accounts already added: one transfer
+  if (draft.type === 'expense' || draft.type === 'income') {
+    const merged = await mergeSelfTransfer(db, txnId);
+    if (merged) return { id: merged.id, linked: false };
+  }
   return { id: txnId, linked: false };
 }
 
@@ -450,7 +481,7 @@ export async function resolveUpcoming(db: SQLiteDatabase, d: { amount: number; d
  * other, same amount within an hour, and the payee of one is the payer of the other (your own name). The two
  * entries become one transfer, so reports do not count it as spending and income. Returns the transfer's id.
  */
-export async function mergeSelfTransfer(db: SQLiteDatabase, txnId: string): Promise<string | null> {
+export async function mergeSelfTransfer(db: SQLiteDatabase, txnId: string): Promise<{ id: string; removed: string } | null> {
   const me = await db.getFirstAsync<Transaction & { body: string | null }>(
     'SELECT t.*, s.body FROM transactions t LEFT JOIN sms_messages s ON s.id = t.sms_hash WHERE t.id = ?',
     [txnId],
@@ -468,7 +499,8 @@ export async function mergeSelfTransfer(db: SQLiteDatabase, txnId: string): Prom
   if (!hit) return null;
   const out = me.type === 'expense' ? me : hit;
   const inn = me.type === 'expense' ? hit : me;
-  return smsEntriesToTransfer(db, { outId: out.id, inId: inn.id, from: out.account_id!, to: inn.account_id!, note: 'Own accounts (bank SMS)' });
+  const id = await smsEntriesToTransfer(db, { outId: out.id, inId: inn.id, from: out.account_id!, to: inn.account_id!, note: 'Own accounts (bank SMS)' });
+  return id ? { id, removed: inn.id } : null;
 }
 
 /** Words that say a debit is a repeating payment (EMI / loan / mandate). */

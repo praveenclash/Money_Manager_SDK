@@ -50,8 +50,16 @@ const PLAIN_BALANCE_SQL = `
  * An entry linked to a bank SMS counts from that SMS's time, not the time typed on it: a hand entry saved at 10:30
  * for a 10:00 SMS is already inside a 10:15 balance.
  */
-const AFTER_SMS = `COALESCE((SELECT s.date FROM sms_messages s WHERE t.sms_hash IS NOT NULL AND s.id = t.sms_hash), t.date) > a.sms_balance_at
-  AND (a.sms_balance_hash IS NULL OR t.sms_hash IS NULL OR t.sms_hash != a.sms_balance_hash)`;
+/**
+ * `side` = which SMS of the entry is this account's: a transfer between own accounts has two (the debit SMS of the
+ * "from" account, the credit SMS of the "to" one), and the "to" account's balance SMS may even come first.
+ */
+const afterSms = (side: 'expense' | 'income') => `COALESCE(
+    (SELECT MAX(s.date) FROM sms_messages s WHERE s.txn_id = t.id AND json_extract(s.parsed, '$.type') = '${side}'),
+    (SELECT s.date FROM sms_messages s WHERE t.sms_hash IS NOT NULL AND s.id = t.sms_hash),
+    t.date) > a.sms_balance_at
+  AND (a.sms_balance_hash IS NULL OR ((t.sms_hash IS NULL OR t.sms_hash != a.sms_balance_hash)
+    AND NOT EXISTS (SELECT 1 FROM sms_messages s WHERE s.id = a.sms_balance_hash AND s.txn_id = t.id)))`;
 
 /** True when the account follows its bank SMS balance (bank / wallet accounts; card SMS show a limit, not a balance). */
 const FOLLOWS_SMS = `a.balance_from_sms = 1 AND a.sms_balance IS NOT NULL AND a.sms_balance_at IS NOT NULL AND a.type != 'card'`;
@@ -63,9 +71,9 @@ const FOLLOWS_SMS = `a.balance_from_sms = 1 AND a.sms_balance IS NOT NULL AND a.
 const BALANCE_SQL = `
   CASE WHEN ${FOLLOWS_SMS} THEN
     a.sms_balance
-    + COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.account_id = a.id AND t.type = 'income' AND ${AFTER_SMS}), 0)
-    - COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.account_id = a.id AND t.type IN ('expense','transfer') AND ${AFTER_SMS}), 0)
-    + COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.to_account_id = a.id AND t.type = 'transfer' AND ${AFTER_SMS}), 0)
+    + COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.account_id = a.id AND t.type = 'income' AND ${afterSms('income')}), 0)
+    - COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.account_id = a.id AND t.type IN ('expense','transfer') AND ${afterSms('expense')}), 0)
+    + COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.to_account_id = a.id AND t.type = 'transfer' AND ${afterSms('income')}), 0)
   ELSE ${PLAIN_BALANCE_SQL} END`;
 
 export async function listAccounts(db: SQLiteDatabase, includeArchived = false): Promise<AccountWithBalance[]> {
@@ -132,6 +140,9 @@ export async function deleteAccountWith(db: SQLiteDatabase, id: string, mode: De
       await db.runAsync('DELETE FROM transactions WHERE account_id = ? OR to_account_id = ?', [id, id]);
     }
     await db.runAsync('UPDATE recurring SET account_id = NULL WHERE account_id = ?', [id]).catch(() => {});
+    // money reminders follow their lent-out row (moved / no account), or editing one later would point it at the
+    // deleted account and the money would drop out of every balance
+    await db.runAsync('UPDATE lendings SET account_id = ? WHERE account_id = ?', [mode.kind === 'move' ? mode.to : null, id]);
     await db.runAsync('DELETE FROM accounts WHERE id = ?', [id]);
   });
   bumpData();
@@ -801,6 +812,9 @@ export async function exportAll(db: SQLiteDatabase) {
   const data: Record<string, unknown[]> = {};
   for (const t of BACKUP_TABLES)
     data[t] = t === 'settings' ? await db.getAllAsync(`SELECT * FROM settings WHERE key NOT IN (${DEVICE_IN})`, DEVICE_SETTINGS) : await db.getAllAsync(`SELECT * FROM ${t}`);
+  // Which bank SMS were already handled (added, linked, deleted by you, ignored): so "read all SMS again" on a new
+  // phone does not bring back entries you deleted. Only the SMS's id and what was done with it; never its text.
+  data.sms_messages = await db.getAllAsync("SELECT id, sms_id, address, '' AS body, date, status, parsed, txn_id, created_at FROM sms_messages");
   return { app: 'money-manager', version: 1, exportedAt: Date.now(), data };
 }
 
@@ -824,9 +838,31 @@ export async function importAll(db: SQLiteDatabase, backup: { app?: string; expo
         );
       }
     }
-    // SMS log is not in a backup. Forget SMS whose entry the restore removed (and the review queue), and read
-    // the inbox again from the backup's time: nothing after it is lost, nothing before it is added twice.
-    await db.runAsync('DELETE FROM sms_messages WHERE txn_id IS NULL OR txn_id NOT IN (SELECT id FROM transactions)');
+    const seen = backup.data!.sms_messages;
+    if (Array.isArray(seen)) {
+      // the backup's SMS log (ids + what was done, no text): SMS handled then are not added again on a re-read
+      await db.runAsync('DELETE FROM sms_messages');
+      for (const s of seen) {
+        if (typeof s.id !== 'string' || typeof s.status !== 'string') continue;
+        await db.runAsync('INSERT OR REPLACE INTO sms_messages (id, sms_id, address, body, date, status, parsed, txn_id, created_at) VALUES (?,?,?,?,?,?,?,?,?)', [
+          s.id,
+          (s.sms_id as string) ?? null,
+          String(s.address ?? ''),
+          String(s.body ?? ''),
+          Number(s.date) || 0,
+          s.status,
+          (s.parsed as string) ?? null,
+          (s.txn_id as string) ?? null,
+          Number(s.created_at) || Date.now(),
+        ]);
+      }
+      // an entry the SMS was linked to but which is not in the backup: read that SMS again
+      await db.runAsync('DELETE FROM sms_messages WHERE txn_id IS NOT NULL AND txn_id NOT IN (SELECT id FROM transactions)');
+    } else {
+      // An older backup has no SMS log. Forget SMS whose entry the restore removed (and the review queue), and read
+      // the inbox again from the backup's time: nothing after it is lost, nothing before it is added twice.
+      await db.runAsync('DELETE FROM sms_messages WHERE txn_id IS NULL OR txn_id NOT IN (SELECT id FROM transactions)');
+    }
     const cur = await db.getFirstAsync<{ value: string | null }>("SELECT value FROM settings WHERE key = 'smsLastScan'");
     const scan = smsScanAfterRestore(Number(cur?.value ?? 0) || 0, Number(backup.exportedAt));
     await db.runAsync("INSERT INTO settings (key, value) VALUES ('smsLastScan', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [JSON.stringify(scan)]);

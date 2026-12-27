@@ -182,7 +182,7 @@ export function smsImportMessage(r: ImportResult, currency: string): { title: st
   if (!r.added && !r.pending && !r.upcoming && !r.matched && !r.repaid) return null;
   const money = (n: number) => formatMoney(n, currency);
   const line = (x: ImportResult['addedTxns'][number]) =>
-    `${x.type === 'income' ? 'Credited' : x.type === 'transfer' ? 'Card bill paid' : 'Spent'} ${money(x.amount)}${x.merchant ? ` · ${x.merchant}` : ''}`;
+    `${x.type === 'income' ? 'Credited' : x.type === 'transfer' ? (x.via === 'own' ? 'Moved between your accounts' : 'Card bill paid') : 'Spent'} ${money(x.amount)}${x.merchant && x.via !== 'own' ? ` · ${x.merchant}` : ''}`;
 
   let title: string;
   let body: string;

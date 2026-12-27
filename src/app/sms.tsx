@@ -325,7 +325,7 @@ export default function SmsScreen() {
           </T>
         </View>
         <T v="tiny" numberOfLines={3}>
-          {m.address}: {m.body}
+          {m.address}: {m.body || '(restored from backup · SMS text is not kept in backups)'}
         </T>
         {tab === 'pending' && d.currency ? (
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, padding: 10, borderRadius: 12, backgroundColor: withAlpha(t.warning, 0.12) }}>
@@ -422,7 +422,7 @@ export default function SmsScreen() {
           <T v="h2">{fmt(u.amount)}</T>
         </View>
         <T v="tiny" numberOfLines={3}>
-          {m.body}
+          {m.body || '(restored from backup · SMS text is not kept in backups)'}
         </T>
         <Button
           title="Paid · add to Activity"

@@ -1081,7 +1081,9 @@ async function main() {
     ]);
     const p = { from: dayjs('2026-12-01').valueOf(), to: dayjs('2027-01-01').valueOf() };
     const bal = async () => Object.fromEntries((await listAccounts(db)).map((a) => [a.name, a.balance]));
-    eq('own UPI transfer not typed (debit to PRAVEEN, credit from PRAVEEN): one transfer', [(await listTxns(db)).map((x) => x.type), r.added, r.matched], [['transfer'], 1, 1]);
+    eq('own UPI transfer not typed (debit to PRAVEEN, credit from PRAVEEN): one transfer', [(await listTxns(db)).map((x) => x.type), r.added, r.matched], [['transfer'], 1, 0]);
+    const note = smsImportMessage(r, '₹');
+    eq('…notification: "Moved between your accounts", opens the transfer', [note?.title, note?.url], ['Moved between your accounts ₹500', `/transaction/${(await listTxns(db))[0].id}`]);
     eq('…reports: no spend, no income; IOB 500 / SBI 1500', [(await summary(db, p.from, p.to)).expense, (await summary(db, p.from, p.to)).income, (await bal()).IOB, (await bal()).SBI], [0, 0, 500, 1500]);
     await processSmsBatch(db, [
       { id: 's3', address: 'JK-IOBCHN-S', body: 'Your a/c XXXXX27 debited for payee RAVI for Rs. 200.00 on 2026-12-26, ref 672427567622.-IOB', date: T + 600e3 },
@@ -1097,6 +1099,111 @@ async function main() {
     await importAll(db2, bk);
     const rb = (await listRecurring(db2))[0];
     eq('backup → restore keeps the EMI details', [rb.kind, rb.tenure_months, rb.paid_count, rb.loan_amount, rb.interest_rate, rb.remind_minute], ['emi', 60, 11, 400000, 9.5, 630]);
+  }
+
+  section('loop pass 1–2: account delete, restore + re-read, transfer balance order');
+  {
+    const fresh3 = async () => {
+      const db = await freshDb();
+      useSettings.setState({ smsEnabled: true, smsAutoImport: true, smsSenderMode: 'all', smsSenders: [], smsBlocked: [], smsAutoCreateAccounts: true, smsNotify: false, lendSkipped: [] });
+      return db;
+    };
+    const total = async (db: DB) => (await listAccounts(db)).reduce((s, a) => s + a.balance, 0);
+    const T = dayjs('2026-12-20T15:00').valueOf();
+
+    let db = await fresh3();
+    const oldB = await saveAccount(db, { name: 'Old bank', type: 'bank', opening_balance: 1000 });
+    const newB = await saveAccount(db, { name: 'New bank', type: 'bank', opening_balance: 1000 });
+    const lid = await saveLending(db, { person: 'Ravi', amount: 300, account_id: oldB, lent_on: T, remind_at: null });
+    await deleteAccountWith(db, oldB, { kind: 'move', to: newB });
+    const before = await total(db);
+    await saveLending(db, { id: lid, person: 'Ravi', amount: 300, account_id: (await listLendings(db))[0].account_id, lent_on: T, remind_at: null });
+    eq('account deleted (moved), then its money reminder edited: reminder on New bank, total unchanged', [(await listLendings(db))[0].account_id, await total(db)], [newB, before]);
+
+    db = await fresh3();
+    await saveAccount(db, { name: 'IOB', type: 'bank', last4: '27', opening_balance: 1000 });
+    await saveAccount(db, { name: 'SBI', type: 'bank', last4: '9876', opening_balance: 1000 });
+    const sms = [
+      { id: 'x1', address: 'JK-IOBCHN-S', body: 'Your a/c XXXXX27 debited for payee PRAVEEN for Rs. 500.00 on 2026-12-20, ref 672427567631.-IOB', date: T },
+      { id: 'x2', address: 'VM-SBIUPI-S', body: 'Dear UPI user A/C X9876 credited by 500.0 on date 20Dec26 trf from PRAVEEN Refno 435512345631. -SBI', date: T + 40e3 },
+      { id: 'x3', address: 'AD-HDFCBK-S', body: 'Sent Rs.99.00 From HDFC Bank A/C *4321 To SPAMSHOP On 20/12/26 Ref 435678901231', date: T + 90e3 },
+    ];
+    await processSmsBatch(db, sms);
+    await deleteTxn(db, (await listTxns(db)).find((x) => x.amount === 99)!.id);
+    const want = (await listTxns(db)).map((x) => `${x.type}:${x.amount}`).sort();
+    const bk = JSON.parse(JSON.stringify(await exportAll(db)));
+    ok('backup keeps the SMS log without the SMS text', Array.isArray(bk.data.sms_messages) && bk.data.sms_messages.length === 3 && bk.data.sms_messages.every((s: { body: string }) => s.body === ''));
+    const phone2 = await fresh3();
+    await importAll(phone2, bk);
+    await processSmsBatch(phone2, sms);
+    eq('restore on a new phone + read all SMS again: the deleted ₹99 does not come back', (await listTxns(phone2)).map((x) => `${x.type}:${x.amount}`).sort(), want);
+
+    for (const order of ['credit first', 'debit first']) {
+      db = await fresh3();
+      await saveAccount(db, { name: 'IOB', type: 'bank', last4: '0327', opening_balance: 0 });
+      await saveAccount(db, { name: 'SBI', type: 'bank', last4: '9876', opening_balance: 0 });
+      const debit = { id: 'd', address: 'JK-IOBCHN-S', body: 'Your a/c no. XXXXXXXX0327 is debited for Rs.500.00 on 20-12-2026 trf to PRAVEEN. Avl Bal Rs.4,500.00 -IOB', date: order === 'credit first' ? T + 30e3 : T };
+      const credit = { id: 'c', address: 'VM-SBIUPI-S', body: 'Dear UPI user A/C X9876 credited by 500.0 on date 20Dec26 trf from PRAVEEN Refno 435512345641. Avl Bal Rs 2,500.00 -SBI', date: order === 'credit first' ? T : T + 30e3 };
+      const rr = await processSmsBatch(db, order === 'credit first' ? [credit, debit] : [debit, credit]);
+      eq(`…(${order}) notification opens the transfer that is there`, smsImportMessage(rr, '₹')?.url, `/transaction/${(await listTxns(db))[0].id}`);
+      const b = Object.fromEntries((await listAccounts(db)).map((a) => [a.name, a.balance]));
+      eq(`own transfer, both SMS with balance (${order}): IOB 4500, SBI 2500`, [b.IOB, b.SBI], [4500, 2500]);
+    }
+
+    db = await fresh3();
+    await saveAccount(db, { name: 'IOB', type: 'bank', last4: '27', opening_balance: 1000 });
+    await saveLending(db, { person: 'Ravi Kumar', amount: 100, account_id: null, lent_on: T - 10 * 864e5, remind_at: null });
+    await saveLending(db, { person: 'Ravi Kumar', amount: 500, account_id: null, lent_on: T - 2 * 864e5, remind_at: null });
+    await processSmsBatch(db, [{ id: 'r', address: 'JK-IOBCHN-S', body: 'Your a/c no. XXXXX27 is credited by Rs.400.00 on 2026-12-20 15:00:00.000  from RAVI KUMAR-ravik@okaxis(UPI Ref no 635994968041)- IOB', date: T }]);
+    eq('₹400 back from Ravi with 100 and 500 due: counted on the 500 one', (await listLendings(db)).map((l) => `${l.amount}:${l.returned}`).sort(), ['100:0', '500:400']);
+
+    db = await fresh3();
+    await processSmsBatch(db, [
+      { id: 'a', address: 'AX-ICICIT-S', body: 'INR 300.00 spent using ICICI Bank Card XX5566 on 20-Dec-26 on AMAZON PAY. Avl Limit: INR 48,501.00.', date: T },
+      { id: 'b', address: 'ATMSBI', body: 'Dear Customer, transaction number 1234 for Rs.383.00 by SBI Debit Card 4410 done at merchant on 13Sep25 at 21:38:26. Your updated available balance is Rs.4500.', date: T + 1000 },
+      { id: 'c', address: 'JK-IOBCHN-S', body: 'Your a/c XXXXX27 debited for Rs. 300.00 on 2026-12-26 towards ICICI Credit Card XX5566 payment, ref 672427567612.-IOB', date: T + 2000 },
+    ]);
+    eq(
+      'accounts made from SMS: credit card = card, debit card = bank (with its balance), card-bill payer = bank',
+      (await listAccounts(db)).filter((a) => a.name !== 'Cash').map((a) => `${a.name}=${a.type}:${a.balance}`),
+      ['ICICI Bank ••5566=card:0', 'SBI ••4410=bank:4500', 'IOB ••27=bank:-300'],
+    );
+  }
+
+  section('review mode (auto-add off): accepting an SMS does the same follow-ups');
+  {
+    const fresh4 = async () => {
+      const db = await freshDb();
+      useSettings.setState({ smsEnabled: true, smsAutoImport: false, smsSenderMode: 'all', smsSenders: [], smsBlocked: [], smsAutoCreateAccounts: true, smsNotify: false, lendSkipped: [] });
+      return db;
+    };
+    const acceptAll = async (db: DB) => {
+      for (const m of (await listSms(db, ['pending'])).reverse()) await acceptPendingSms(db, m);
+    };
+    const T = dayjs('2026-12-10T08:00').valueOf();
+    let db = await fresh4();
+    await saveAccount(db, { name: 'ICICI', type: 'bank', last4: '710', opening_balance: 50000 });
+    const first = dayjs('2026-01-10T09:00').valueOf();
+    await saveBill(db, { kind: 'emi', title: 'Bike loan', amount: 5000, type: 'expense', frequency: 'monthly', first_due: first, tenure_months: 24, paid_count: 11, next_date: emiNextDate(first, 11) });
+    await processSmsBatch(db, [{ id: 'n1', address: 'JM-ICICIT-S', body: 'ICICI Bank Acc XX710 debited Rs. 5,000.00 on 10-Dec-26 InfoNACH*EDELWEISS FINANCE LOAN EMI.Avl Bal Rs. 45,000.00.', date: T }]);
+    await acceptAll(db);
+    eq('accept the EMI SMS → EMI 12 paid', (await listRecurring(db))[0].paid_count, 12);
+
+    db = await fresh4();
+    await saveAccount(db, { name: 'IOB', type: 'bank', last4: '27', opening_balance: 1000 });
+    await saveAccount(db, { name: 'SBI', type: 'bank', last4: '9876', opening_balance: 1000 });
+    await processSmsBatch(db, [
+      { id: 's1', address: 'JK-IOBCHN-S', body: 'Your a/c XXXXX27 debited for payee PRAVEEN for Rs. 500.00 on 2026-12-10, ref 672427567651.-IOB', date: T },
+      { id: 's2', address: 'VM-SBIUPI-S', body: 'Dear UPI user A/C X9876 credited by 500.0 on date 10Dec26 trf from PRAVEEN Refno 435512345651. -SBI', date: T + 40e3 },
+    ]);
+    await acceptAll(db);
+    eq('accept both own-transfer SMS → one transfer', (await listTxns(db)).map((x) => x.type), ['transfer']);
+
+    db = await fresh4();
+    await processSmsBatch(db, [{ id: 'u1', address: 'BV-IOBCHN-S', body: 'UPI AutoPay Alert: 139.00 will be deducted from your a/c XXXXX27 on 24-12-2026 towards NETFLIX for mandate UMN xyz. -IOB', date: dayjs('2026-12-22T10:00').valueOf() }]);
+    await processSmsBatch(db, [{ id: 'u2', address: 'JK-IOBCHN-S', body: 'Your a/c XXXXX27 debited for payee NETFLIX for Rs. 139.00 on 2026-12-24, ref 600012345679.-IOB', date: dayjs('2026-12-24T06:00').valueOf() }]);
+    await acceptAll(db);
+    eq('accept the debit SMS → its auto-debit alert closes', (await listSms(db, ['upcoming'])).length, 0);
   }
 
   section('loan EMI: maths');
