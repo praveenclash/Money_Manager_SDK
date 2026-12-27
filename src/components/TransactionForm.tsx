@@ -11,6 +11,8 @@ import {
   deleteTxn,
   findLendTwins,
   findSmsTwins,
+  findTransferTwins,
+  smsEntriesToTransfer,
   getTxn,
   listAccounts,
   listAttachments,
@@ -284,6 +286,29 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
     if (!amount || amount <= 0) return toast('Enter a valid amount', 'error');
     if (type !== 'transfer' && !categoryId) return toast('Pick a category', 'error');
     if (type === 'transfer' && (!accountId || !toAccountId || accountId === toAccountId)) return toast('Pick two different accounts', 'error');
+    // A transfer between your own accounts whose bank SMS already added it as an expense / income: make those
+    // entries this transfer, or the money is counted twice.
+    if (!id && !checked && type === 'transfer' && accountId && toAccountId) {
+      const tw = await findTransferTwins(db, { amount, date, from: accountId, to: toAccountId });
+      if (tw.out || tw.in) {
+        const parts = [tw.out ? `${fmt(amount)} out of ${accName(accountId) ?? 'the account'}` : null, tw.in ? `${fmt(amount)} into ${accName(toAccountId) ?? 'the account'}` : null].filter(Boolean);
+        Alert.alert('Already added from SMS?', `Bank SMS already added ${parts.join(' and ')}. Make ${tw.out && tw.in ? 'them' : 'it'} this transfer?`, [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Add new', onPress: () => save(another, true) },
+          {
+            text: tw.out && tw.in ? 'Use those entries' : 'Use that entry',
+            onPress: async () => {
+              const keep = await smsEntriesToTransfer(db, { outId: tw.out?.id, inId: tw.in?.id, from: accountId, to: toAccountId, note });
+              // bills / receipts picked on this form go with that transfer
+              if (keep) await commitFiles(keep).catch((e) => toast(`Saved, but a bill could not be kept: ${(e as Error).message}`, 'error'));
+              toast('Transfer saved from the bank SMS entries');
+              if (!another) close();
+            },
+          },
+        ]);
+        return;
+      }
+    }
     // A new entry that a bank SMS already added? Ask before adding it twice.
     if (!id && !checked && type !== 'transfer' && mode !== 'cash') {
       const twins = await findSmsTwins(db, { type, amount, date });

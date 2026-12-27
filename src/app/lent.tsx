@@ -8,6 +8,7 @@ import { useSettings } from '@/store/settings';
 import { useDbQuery, useNow } from '@/hooks/useDbQuery';
 import {
   deleteLending,
+  findBackTwins,
   findLendTwins,
   lendingRows,
   listAccounts,
@@ -111,6 +112,8 @@ export default function Lent() {
   const accName = (id: string | null) => data.accounts.find((a) => a.id === id)?.name;
 
   const draftAccount = draft ? (draft.account_id === undefined ? (data.accounts[0]?.id ?? null) : draft.account_id) : null;
+  // editing a reminder whose money left the bank by an SMS-tracked entry: that entry's account / amount stay
+  const bankOut = draft?.id ? data.rows.find((r) => r.lending_id === draft.id && r.account_id && !r.to_account_id && r.sms_hash) : undefined;
 
   const edit = (l: Lending) => {
     setCalc(false);
@@ -175,22 +178,44 @@ export default function Lent() {
     );
   };
 
-  const confirmReceive = async () => {
+  /** `fromTxn` = the bank-SMS income that is this money back (it moves onto the reminder, not counted again). */
+  const confirmReceive = async (checked = false, fromTxn?: Transaction) => {
     if (!receive) return;
+    const l = receive.lending;
     const got = evalAmount(receive.amount);
-    const due = receive.lending.amount - receive.lending.returned;
+    const due = l.amount - l.returned;
     if (!got || got <= 0) return toast('Enter the amount you got back', 'error');
     if (got > due + 0.005) return toast(`Only ${fmt(due)} is due`, 'error');
-    const left = await receiveLending(db, receive.lending.id, got, receive.account_id);
-    await syncReminder(db, receive.lending.id);
+    // The credit SMS may already have added this money as income (it did not name the friend): use it, not twice.
+    if (!checked) {
+      const twin = (await findBackTwins(db, l, got, lendSkipped))[0];
+      if (twin) {
+        Alert.alert(
+          'Already added from SMS?',
+          `A bank SMS already added ${fmt(twin.amount)} income${twin.merchant ? ` · ${twin.merchant}` : ''} on ${dayjs(twin.date).format('D MMM, h:mm A')}${twin.account_id ? ` into ${accName(twin.account_id) ?? 'an account'}` : ''}. Is that this money back?`,
+          [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Add new', onPress: () => confirmReceive(true) },
+            { text: 'Use that entry', onPress: () => confirmReceive(true, twin) },
+          ],
+        );
+        return;
+      }
+    }
+    const r = fromTxn
+      ? await receiveLendingTxn(db, l.id, fromTxn.amount, fromTxn.account_id, fromTxn.date, { fromTxnId: fromTxn.id })
+      : { left: await receiveLending(db, l.id, got, receive.account_id) };
+    await syncReminder(db, l.id);
     setReceive(null);
-    toast(left > 0 ? `Got ${fmt(got)} · ${fmt(left)} still due` : `${receive.lending.person} paid back in full 🎉`);
+    toast(r.left > 0 ? `Got ${fmt(got)} · ${fmt(r.left)} still due` : `${l.person} paid back in full 🎉`);
   };
 
   const remove = (l: Lending) =>
     Alert.alert(
       `Delete reminder for ${l.person}?`,
-      l.account_id || l.returned ? 'Its entries in Activity are removed too, so your balances go back to as if it never happened.' : 'Only this reminder is removed.',
+      l.account_id || l.returned
+        ? 'Entries you added by hand are removed. Ones from a bank SMS stay in Activity as expense / income, since that money really moved, so your balance still matches the bank.'
+        : 'Only this reminder is removed.',
       [
         { text: 'Cancel', style: 'cancel' },
         {
@@ -198,9 +223,9 @@ export default function Lent() {
           style: 'destructive',
           onPress: async () => {
             await cancelNotification(l.notification_id);
-            await deleteLending(db, l.id);
+            const { kept } = await deleteLending(db, l.id);
             setDraft(null);
-            toast('Reminder deleted');
+            toast(kept ? `Reminder deleted · ${kept} bank SMS entr${kept === 1 ? 'y' : 'ies'} kept in Activity` : 'Reminder deleted');
           },
         },
       ],
@@ -317,13 +342,21 @@ export default function Lent() {
               />
             ) : null}
             <T v="small">Money went out of</T>
-            <ChipRow>
-              {data.accounts.map((a) => (
-                <Chip key={a.id} label={a.name} icon={a.icon} color={a.color} selected={draftAccount === a.id} onPress={() => setDraft({ ...draft, account_id: a.id })} />
-              ))}
-              <Chip label="Just a note" icon="note-text-outline" selected={!draftAccount} onPress={() => setDraft({ ...draft, account_id: null })} />
-            </ChipRow>
-            <T v="tiny">{draftAccount ? `${accName(draftAccount) ?? 'The account'} balance goes down now and back up when you get it back.` : 'Balances are not changed (e.g. you lent it before using this app).'}</T>
+            {bankOut ? (
+              <T v="tiny" color={t.textMuted}>
+                {fmt(bankOut.amount)} left {accName(bankOut.account_id) ?? 'the account'} as its bank SMS says, so that stays. Changing the amount here only changes what is to collect.
+              </T>
+            ) : (
+              <>
+                <ChipRow>
+                  {data.accounts.map((a) => (
+                    <Chip key={a.id} label={a.name} icon={a.icon} color={a.color} selected={draftAccount === a.id} onPress={() => setDraft({ ...draft, account_id: a.id })} />
+                  ))}
+                  <Chip label="Just a note" icon="note-text-outline" selected={!draftAccount} onPress={() => setDraft({ ...draft, account_id: null })} />
+                </ChipRow>
+                <T v="tiny">{draftAccount ? `${accName(draftAccount) ?? 'The account'} balance goes down now and back up when you get it back.` : 'Balances are not changed (e.g. you lent it before using this app).'}</T>
+              </>
+            )}
             <DateTimeField label="Given on" value={draft.lent_on} onChange={(ms) => setDraft({ ...draft, lent_on: ms })} showTime={false} />
             <LendRemindFields remind={draft.remind} remindAt={draft.remind_at} onChange={(remind, remind_at) => setDraft({ ...draft, remind, remind_at })} />
             <Input label="Note" icon="note-text-outline" value={draft.note} onChangeText={(v) => setDraft({ ...draft, note: v })} placeholder="e.g. For his bike repair, return by Pongal" multiline />
@@ -368,7 +401,7 @@ export default function Lent() {
                 The money left {accName(receive.lending.account_id) ?? 'an account'}; pick an account so your balance comes back up.
               </T>
             ) : null}
-            <Button title="Save" icon="check" variant="gradient" onPress={confirmReceive} />
+            <Button title="Save" icon="check" variant="gradient" onPress={() => confirmReceive()} />
           </>
         ) : null}
       </Sheet>

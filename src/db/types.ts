@@ -156,6 +156,20 @@ export type Recurring = {
   active: number;
   notification_id: string | null;
   created_at: number;
+  /** 'emi' = a loan EMI (the fields below are set); 'bill' = a bill / subscription / salary. */
+  kind?: 'bill' | 'emi';
+  /** EMI: the loan amount (principal), if known. */
+  loan_amount?: number | null;
+  /** EMI: yearly interest %, if known. */
+  interest_rate?: number | null;
+  /** EMI: number of monthly EMIs in all. */
+  tenure_months?: number | null;
+  /** EMI: EMIs paid so far (marked paid, auto-added, or already paid when it was added). */
+  paid_count?: number;
+  /** EMI: date of the first EMI. */
+  first_due?: number | null;
+  /** Reminder time of day, minutes after midnight (540 = 9:00 AM). */
+  remind_minute?: number | null;
 };
 
 export type SmsMessage = {

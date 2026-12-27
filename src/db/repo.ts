@@ -595,11 +595,14 @@ export async function listRecurring(db: SQLiteDatabase) {
 export async function saveRecurring(db: SQLiteDatabase, r: Partial<Recurring> & { title: string; amount: number; next_date: number }) {
   const id = r.id ?? randomUUID();
   await db.runAsync(
-    `INSERT INTO recurring (id, title, amount, type, category_id, account_id, frequency, next_date, due_day, remind_days_before, auto_add, active, notification_id, created_at)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `INSERT INTO recurring (id, title, amount, type, category_id, account_id, frequency, next_date, due_day, remind_days_before, auto_add, active, notification_id, created_at,
+       kind, loan_amount, interest_rate, tenure_months, paid_count, first_due, remind_minute)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
      ON CONFLICT(id) DO UPDATE SET title=excluded.title, amount=excluded.amount, type=excluded.type, category_id=excluded.category_id,
        account_id=excluded.account_id, frequency=excluded.frequency, next_date=excluded.next_date, due_day=excluded.due_day,
-       remind_days_before=excluded.remind_days_before, auto_add=excluded.auto_add, active=excluded.active, notification_id=excluded.notification_id`,
+       remind_days_before=excluded.remind_days_before, auto_add=excluded.auto_add, active=excluded.active, notification_id=excluded.notification_id,
+       kind=excluded.kind, loan_amount=excluded.loan_amount, interest_rate=excluded.interest_rate, tenure_months=excluded.tenure_months,
+       paid_count=excluded.paid_count, first_due=excluded.first_due, remind_minute=excluded.remind_minute`,
     [
       id,
       r.title.trim(),
@@ -615,10 +618,42 @@ export async function saveRecurring(db: SQLiteDatabase, r: Partial<Recurring> & 
       r.active ?? 1,
       r.notification_id ?? null,
       r.created_at ?? Date.now(),
+      r.kind ?? 'bill',
+      r.loan_amount ?? null,
+      r.interest_rate ?? null,
+      r.tenure_months ?? null,
+      r.paid_count ?? 0,
+      r.first_due ?? null,
+      r.remind_minute ?? 540,
     ],
   );
   bumpData();
   return id;
+}
+
+/**
+ * Bank-SMS expenses that may already be this bill's payment (same amount around the due date or today), so
+ * "Mark paid" can use that entry instead of adding the money twice. Not money reminder rows.
+ */
+export async function findBillTwins(db: SQLiteDatabase, r: Pick<Recurring, 'amount' | 'next_date' | 'type'>, now = Date.now()) {
+  const from = Math.min(r.next_date, now) - 3 * 864e5;
+  const to = Math.max(r.next_date, now) + 2 * 864e5;
+  return db.getAllAsync<Transaction>(
+    `SELECT * FROM transactions WHERE sms_hash IS NOT NULL AND type = ? AND lending_id IS NULL AND ABS(amount - ?) < 0.005 AND date BETWEEN ? AND ?
+     ORDER BY ABS(date - ?) LIMIT 3`,
+    [r.type, Math.abs(r.amount), from, to, r.next_date],
+  );
+}
+
+/** "Mark paid" on a bill whose bank SMS entry is already in Activity: give it the bill's category and name. */
+export async function claimTxnForBill(db: SQLiteDatabase, txnId: string, r: Pick<Recurring, 'category_id' | 'title'>) {
+  await db.runAsync("UPDATE transactions SET category_id = COALESCE(?, category_id), merchant = COALESCE(NULLIF(merchant, ''), ?), updated_at = ? WHERE id = ?", [
+    r.category_id ?? null,
+    r.title,
+    Date.now(),
+    txnId,
+  ]);
+  bumpData();
 }
 
 export async function deleteRecurring(db: SQLiteDatabase, id: string) {
@@ -897,15 +932,21 @@ export async function saveLending(db: SQLiteDatabase, l: LendingInput): Promise<
   const note = l.note?.trim() || null;
   const fromRow = l.from_txn_id && !l.id ? await getTxn(db, l.from_txn_id) : null;
   const from = fromRow && fromRow.type === 'expense' && !fromRow.lending_id ? fromRow : null;
+  const txId = lendOutId(id);
+  // The money left the bank as its SMS says: editing the reminder (amount, account, date) must not change that
+  // entry, or the balance stops matching the bank. A bigger amount = the rest was given outside this account.
+  const bankOut = l.id ? await db.getFirstAsync<Transaction>('SELECT * FROM transactions WHERE id = ? AND sms_hash IS NOT NULL', [txId]) : null;
+  const accountId = bankOut ? bankOut.account_id : l.account_id;
   await db.withTransactionAsync(async () => {
     await db.runAsync(
       `INSERT INTO lendings (id, person, amount, returned, account_id, note, lent_on, remind_at, notification_id, settled_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)
        ON CONFLICT(id) DO UPDATE SET person=excluded.person, amount=excluded.amount, account_id=excluded.account_id, note=excluded.note,
          lent_on=excluded.lent_on, remind_at=excluded.remind_at, settled_at=excluded.settled_at`,
-      [id, person, amount, returned, l.account_id, note, l.lent_on, l.remind_at, prev?.notification_id ?? null, settled ? (prev?.settled_at ?? now) : null, prev?.created_at ?? now],
+      [id, person, amount, returned, accountId, note, l.lent_on, l.remind_at, prev?.notification_id ?? null, settled ? (prev?.settled_at ?? now) : null, prev?.created_at ?? now],
     );
-    const txId = lendOutId(id);
-    if (!l.account_id) {
+    if (bankOut) {
+      await db.runAsync('UPDATE transactions SET note = ?, merchant = ?, updated_at = ? WHERE id = ?', [note, person, now, txId]);
+    } else if (!l.account_id) {
       await db.runAsync('DELETE FROM transactions WHERE id = ?', [txId]);
     } else {
       await db.runAsync(
@@ -1184,11 +1225,127 @@ export async function pruneAttachments(db: SQLiteDatabase): Promise<Set<string>>
 }
 
 /** Deletes the reminder and its transfer rows: balances go back to as if it never happened. */
-export async function deleteLending(db: SQLiteDatabase, id: string) {
+export async function deleteLending(db: SQLiteDatabase, id: string): Promise<{ kept: number }> {
+  // Entries from a bank SMS really moved money: they stay as a plain expense / income (else the balance stops
+  // matching the bank). Entries typed by hand go, as if the reminder never happened.
+  const bank = await db.getAllAsync<Transaction>('SELECT * FROM transactions WHERE lending_id = ? AND sms_hash IS NOT NULL', [id]);
+  const others = await db.getFirstAsync<{ id: string }>("SELECT id FROM categories WHERE type = 'expense' AND lower(name) IN ('others', 'other') ORDER BY parent_id IS NOT NULL, archived LIMIT 1");
+  const otherIncome = await otherIncomeId(db);
+  const now = Date.now();
   await db.withTransactionAsync(async () => {
-    await db.runAsync("UPDATE sms_messages SET status = 'dismissed', txn_id = NULL WHERE txn_id IN (SELECT id FROM transactions WHERE lending_id = ?)", [id]);
+    for (const r of bank) {
+      if (r.account_id && !r.to_account_id) {
+        await db.runAsync("UPDATE transactions SET type = 'expense', lending_id = NULL, category_id = ?, note = 'Bank SMS', updated_at = ? WHERE id = ?", [
+          others?.id ?? null,
+          now,
+          r.id,
+        ]);
+      } else await db.runAsync(TO_INCOME_SQL, [otherIncome, now, r.id]);
+    }
+    await db.runAsync(
+      "UPDATE sms_messages SET status = 'dismissed', txn_id = NULL WHERE txn_id IN (SELECT id FROM transactions WHERE lending_id = ? AND sms_hash IS NULL)",
+      [id],
+    );
     await db.runAsync('DELETE FROM transactions WHERE lending_id = ?', [id]);
     await db.runAsync('DELETE FROM lendings WHERE id = ?', [id]);
+  });
+  bumpData();
+  return { kept: bank.length };
+}
+
+/**
+ * "Got it back" typed by hand: bank-SMS incomes that may already be this money (the credit SMS did not name the
+ * friend, so it was added as income). Same amount, after the money was given, newest first.
+ */
+export async function findBackTwins(db: SQLiteDatabase, l: Pick<Lending, 'id' | 'lent_on'>, amount: number, skip: string[] = []) {
+  const rows = await db.getAllAsync<Transaction>(
+    `SELECT * FROM transactions WHERE type = 'income' AND sms_hash IS NOT NULL AND lending_id IS NULL AND account_id IS NOT NULL
+       AND ABS(amount - ?) < 0.005 AND date >= ? ORDER BY date DESC LIMIT 5`,
+    [Math.abs(amount), l.lent_on - 864e5],
+  );
+  return rows.filter((r) => !skip.includes(`${l.id}:${r.id}`)).slice(0, 3);
+}
+
+/**
+ * A money-reminder row typed by hand (money given / got back) that a bank SMS is the alert for: same amount within
+ * ±2 days and the SMS names the person. Matched on any account (e.g. saved on the default Cash chip, paid by UPI).
+ */
+export async function findLendRowForSms(db: SQLiteDatabase, m: { type: TxnType; amount: number; date: number; text: string }) {
+  const out = m.type === 'expense';
+  const rows = await db.getAllAsync<Transaction & { person: string }>(
+    `SELECT t.*, l.person FROM transactions t JOIN lendings l ON l.id = t.lending_id
+     WHERE t.sms_hash IS NULL AND t.type = 'transfer' AND ABS(t.amount - ?) < 0.005 AND t.date BETWEEN ? AND ?
+       AND ${out ? 't.account_id IS NOT NULL AND t.to_account_id IS NULL' : 't.account_id IS NULL AND t.to_account_id IS NOT NULL'}
+     ORDER BY ABS(t.date - ?) LIMIT 10`,
+    [Math.abs(m.amount), m.date - SMS_MATCH_WINDOW_MS, m.date + SMS_MATCH_WINDOW_MS, m.date],
+  );
+  const hit = rows.find((r) => personIn(r.person, m.text));
+  if (!hit) return null;
+  const { person: _p, ...t } = hit;
+  return t as Transaction;
+}
+
+/**
+ * A transfer between your own accounts typed by hand that this bank SMS is one side of: the debit SMS of the
+ * "from" account, or the credit SMS of the "to" account (same amount, ±2 days, that side not linked yet).
+ */
+export async function findTransferForSms(db: SQLiteDatabase, m: { type: TxnType; amount: number; date: number; account_id: string }) {
+  if (m.type !== 'expense' && m.type !== 'income') return null;
+  const side = m.type === 'expense' ? 't.account_id' : 't.to_account_id';
+  return db.getFirstAsync<Transaction>(
+    `SELECT t.* FROM transactions t
+     WHERE t.type = 'transfer' AND t.lending_id IS NULL AND ABS(t.amount - ?) < 0.005 AND t.date BETWEEN ? AND ? AND ${side} = ?
+       AND (? = 'income' OR t.sms_hash IS NULL)
+       AND NOT EXISTS (SELECT 1 FROM sms_messages s WHERE s.txn_id = t.id AND json_extract(s.parsed, '$.type') = ?)
+     ORDER BY ABS(t.date - ?) LIMIT 1`,
+    [Math.abs(m.amount), m.date - SMS_MATCH_WINDOW_MS, m.date + SMS_MATCH_WINDOW_MS, m.account_id, m.type, m.type, m.date],
+  );
+}
+
+/**
+ * Bank-SMS entries that are the two sides of a transfer being typed by hand: the expense out of `from` and / or the
+ * income into `to` (same amount, ±2 days). "Use those entries" makes them this transfer (smsEntriesToTransfer).
+ */
+export async function findTransferTwins(db: SQLiteDatabase, m: { amount: number; date: number; from: string; to: string }) {
+  const q = (type: 'expense' | 'income', acc: string) =>
+    db.getFirstAsync<Transaction>(
+      `SELECT * FROM transactions WHERE sms_hash IS NOT NULL AND lending_id IS NULL AND type = ? AND account_id = ? AND ABS(amount - ?) < 0.005 AND date BETWEEN ? AND ?
+       ORDER BY ABS(date - ?) LIMIT 1`,
+      [type, acc, Math.abs(m.amount), m.date - SMS_MATCH_WINDOW_MS, m.date + SMS_MATCH_WINDOW_MS, m.date],
+    );
+  return { out: await q('expense', m.from), in: await q('income', m.to) };
+}
+
+/** Turns the bank-SMS expense (and / or income) of a transfer into one transfer row; both SMS stay linked to it. */
+export async function smsEntriesToTransfer(db: SQLiteDatabase, p: { outId?: string | null; inId?: string | null; from: string; to: string; note?: string | null }) {
+  const keep = p.outId ?? p.inId;
+  if (!keep) return null;
+  const now = Date.now();
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      "UPDATE transactions SET type = 'transfer', account_id = ?, to_account_id = ?, category_id = NULL, note = COALESCE(NULLIF(?, ''), note), updated_at = ? WHERE id = ?",
+      [p.from, p.to, p.note ?? null, now, keep],
+    );
+    if (p.outId && p.inId) {
+      await db.runAsync('UPDATE sms_messages SET txn_id = ? WHERE txn_id = ?', [keep, p.inId]);
+      await db.runAsync('UPDATE attachments SET txn_id = ? WHERE txn_id = ?', [keep, p.inId]);
+      await db.runAsync('DELETE FROM transactions WHERE id = ?', [p.inId]);
+    }
+  });
+  bumpData();
+  return keep;
+}
+
+/** Links that row to its bank SMS and moves it to the account the SMS names (the money went there, not to Cash). */
+export async function linkLendRowToSms(db: SQLiteDatabase, row: Transaction, smsHash: string, accountId: string | null) {
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      `UPDATE transactions SET sms_hash = ?, account_id = CASE WHEN account_id IS NOT NULL THEN COALESCE(?, account_id) END,
+         to_account_id = CASE WHEN to_account_id IS NOT NULL THEN COALESCE(?, to_account_id) END, updated_at = ? WHERE id = ? AND sms_hash IS NULL`,
+      [smsHash, accountId, accountId, Date.now(), row.id],
+    );
+    // the lent-out row carries the reminder's account
+    if (row.account_id && accountId && row.lending_id) await db.runAsync('UPDATE lendings SET account_id = ? WHERE id = ?', [accountId, row.lending_id]);
   });
   bumpData();
 }
@@ -1298,7 +1455,13 @@ export const lendNotifId = (lendingId: string, remindAt: number) => `lend:${lend
 export const billNotifId = (billId: string, nextDate: number) => `bill:${billId}:${nextDate}`;
 
 /** 9 AM, remind_days_before days before the bill date (same time as the phone reminder). */
-export const billRemindAt = (nextDate: number, daysBefore: number) => dayjs(nextDate).subtract(daysBefore, 'day').hour(9).minute(0).second(0).millisecond(0).valueOf();
+/** When a bill / EMI reminder fires: `daysBefore` days before the due date, at `minute` of that day (default 9:00 AM). */
+export const billRemindAt = (nextDate: number, daysBefore: number, minute: number | null = 540) =>
+  dayjs(nextDate)
+    .subtract(daysBefore, 'day')
+    .startOf('day')
+    .add(minute ?? 540, 'minute')
+    .valueOf();
 
 /**
  * Reminders whose time has come are listed even when the phone notification was swiped away
@@ -1324,17 +1487,25 @@ export async function addDueReminders(db: SQLiteDatabase, now: number, currency:
     });
     added++;
   }
-  const bills = await db.getAllAsync<{ id: string; title: string; amount: number; next_date: number; remind_days_before: number }>(
-    'SELECT id, title, amount, next_date, remind_days_before FROM recurring WHERE active = 1 AND next_date >= ?',
+  const bills = await db.getAllAsync<{ id: string; title: string; amount: number; next_date: number; remind_days_before: number; remind_minute: number | null; kind: string | null; paid_count: number | null; tenure_months: number | null }>(
+    'SELECT id, title, amount, next_date, remind_days_before, remind_minute, kind, paid_count, tenure_months FROM recurring WHERE active = 1 AND next_date >= ?',
     [now - 864e5],
   );
   for (const b of bills) {
-    const at = billRemindAt(b.next_date, b.remind_days_before);
+    const at = billRemindAt(b.next_date, b.remind_days_before, b.remind_minute);
     if (at > now) continue;
     const id = billNotifId(b.id, b.next_date);
     if (await db.getFirstAsync('SELECT 1 FROM notifications WHERE id = ?', [id])) continue;
     const when = b.remind_days_before === 0 ? 'today' : `on ${dayjs(b.next_date).format('D MMM')}`;
-    await addNotification(db, { id, kind: 'bill', title: `Bill due: ${b.title}`, body: `${money(b.amount, currency)} is due ${when}.`, url: '/bills', created_at: at });
+    const emi = b.kind === 'emi' && b.tenure_months ? ` EMI ${(b.paid_count ?? 0) + 1} of ${b.tenure_months}.` : '';
+    await addNotification(db, {
+      id,
+      kind: 'bill',
+      title: `${emi ? 'EMI' : 'Bill'} due: ${b.title}`,
+      body: `${money(b.amount, currency)} is due ${when}.${emi}`,
+      url: '/bills',
+      created_at: at,
+    });
     added++;
   }
   return added;

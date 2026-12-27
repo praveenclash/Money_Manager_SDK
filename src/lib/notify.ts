@@ -77,16 +77,19 @@ export async function cancelAllNotifications() {
 export const BILL_NOTIFY_URL = '/bills';
 
 /** Reminder at 9 AM, `remind_days_before` days before the bill's next date. */
-export async function scheduleBillReminder(r: Pick<Recurring, 'title' | 'amount' | 'next_date' | 'remind_days_before'> & { id?: string }): Promise<string | null> {
-  const at = dayjs(billRemindAt(r.next_date, r.remind_days_before));
+export async function scheduleBillReminder(
+  r: Pick<Recurring, 'title' | 'amount' | 'next_date' | 'remind_days_before'> & Partial<Pick<Recurring, 'kind' | 'paid_count' | 'tenure_months' | 'remind_minute'>> & { id?: string },
+): Promise<string | null> {
+  const at = dayjs(billRemindAt(r.next_date, r.remind_days_before, r.remind_minute));
   if (at.isBefore(dayjs())) return null;
   if (!(await ensureNotificationPermission())) return null;
   const currency = getSettings().currency;
   const when = r.remind_days_before === 0 ? 'today' : `on ${dayjs(r.next_date).format('D MMM')}`;
+  const emi = r.kind === 'emi' && r.tenure_months ? ` EMI ${(r.paid_count ?? 0) + 1} of ${r.tenure_months}.` : '';
   return Notifications.scheduleNotificationAsync({
     content: {
-      title: `Bill due: ${r.title}`,
-      body: `${formatMoney(r.amount, currency)} is due ${when}.`,
+      title: `${emi ? 'EMI' : 'Bill'} due: ${r.title}`,
+      body: `${formatMoney(r.amount, currency)} is due ${when}.${emi}`,
       data: { url: BILL_NOTIFY_URL, kind: 'bill', nid: r.id ? billNotifId(r.id, r.next_date) : undefined } satisfies NotifData,
     },
     trigger: { type: Notifications.SchedulableTriggerInputTypes.DATE, date: at.toDate(), channelId: CHANNEL },
@@ -179,7 +182,7 @@ export function smsImportMessage(r: ImportResult, currency: string): { title: st
   if (!r.added && !r.pending && !r.upcoming && !r.matched && !r.repaid) return null;
   const money = (n: number) => formatMoney(n, currency);
   const line = (x: ImportResult['addedTxns'][number]) =>
-    `${x.type === 'income' ? 'Credited' : 'Spent'} ${money(x.amount)}${x.merchant ? ` · ${x.merchant}` : ''}`;
+    `${x.type === 'income' ? 'Credited' : x.type === 'transfer' ? 'Card bill paid' : 'Spent'} ${money(x.amount)}${x.merchant ? ` · ${x.merchant}` : ''}`;
 
   let title: string;
   let body: string;

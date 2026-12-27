@@ -326,7 +326,9 @@ const IGNORE_RULES: [RegExp, string][] = [
   [/\b(requested money|has requested|collect request|payment request)\b/i, 'collect-request'],
 ];
 
-const UPCOMING_RE = /\b(will be (?:debited|deducted|charged|auto[- ]?debited)|autopay alert|is due on|due date|payment due|scheduled for|mandate.*(?:will|scheduled)|upcoming)\b/i;
+const PAST_DEBIT_RE =
+  /\b(?:has been|have been|was|is) (?:successfully )?(?:debited|deducted|paid)\b|(?<![a-z])(?:debited|deducted) (?:with|for|by|from|towards)\b|\bsuccessfully (?:paid|debited)\b|\bprocessed successfully\b/i;
+const UPCOMING_RE =/\b(will be (?:debited|deducted|charged|auto[- ]?debited)|autopay alert|is due on|due date|payment due|scheduled for|mandate.*(?:will|scheduled)|upcoming)\b/i;
 
 // (?<![a-z]) instead of \b before the verb: "Rs.1100credited" (Federal) has no space
 const DEBIT_RES = [
@@ -360,10 +362,14 @@ export function classifySms(address: string, body: string, opts: { trusted?: boo
 
   const bank = bankFromSms(address, text);
 
-  if (UPCOMING_RE.test(text)) {
+  // "Rs 139 has been debited … next debit scheduled for 24 Jan": the money already went, it is not just an alert
+  const past = text.search(PAST_DEBIT_RE);
+  const will = text.search(/\bwill be (?:debited|deducted|charged|auto[- ]?debited)\b/i);
+  const alreadyDebited = past >= 0 && (will < 0 || past < will);
+  if (UPCOMING_RE.test(text) && !alreadyDebited) {
     const amount = findTxnAmount(text);
     if (!amount) return { status: 'ignore', reason: 'upcoming-no-amount' };
-    const payee = text.match(/(?:towards|for|to)\s+([A-Za-z][A-Za-z0-9 &.'_-]{1,30}?)(?=\s+(?:on|from|via|using|mandate|umn|ref)\b|\s*[.,]|$)/i);
+    const payee = text.match(/(?:towards|for|to)\s+([A-Za-z][A-Za-z0-9 &.'_-]{1,30}?)(?=\s+(?:on|from|via|using|for|mandate|umn|ref)\b|\s*[.,]|$)/i);
     return {
       status: 'upcoming',
       amount,

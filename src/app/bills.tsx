@@ -4,15 +4,21 @@ import { useSQLiteContext } from 'expo-sqlite';
 import dayjs from 'dayjs';
 import { useTheme } from '@/theme';
 import { useDbQuery, useNow } from '@/hooks/useDbQuery';
-import { deleteRecurring, listAccounts, listCategories, listRecurring } from '@/db/repo';
+import { billRemindAt, deleteRecurring, findBillTwins, listAccounts, listCategories, listRecurring } from '@/db/repo';
 import type { Frequency, Recurring } from '@/db/types';
-import { FREQUENCIES, markRecurringPaid, saveBill, skipRecurring } from '@/lib/recurring';
+import { emiNextDate, FREQUENCIES, markRecurringPaid, saveBill, skipRecurring } from '@/lib/recurring';
+import { emiFor, emisDueBy, loanInfo, rateForEmi, tenureText } from '@/lib/emi';
+import { evalAmount } from '@/lib/calc';
 import { cancelNotification } from '@/lib/notify';
-import { Button, Card, Chip, ChipRow, EmptyState, IconCircle, Input, Screen, Segmented, Sheet, SwitchRow, T, toast } from '@/components/ui';
+import { Button, Card, Chip, ChipRow, EmptyState, IconCircle, Input, ProgressBar, Screen, SectionTitle, Segmented, Sheet, SwitchRow, T, toast } from '@/components/ui';
 import { CategoryGrid, DateTimeField, useMoney } from '@/components/finance';
+
+/** A bill as listed (with its category's icon and colour). */
+type BillView = Recurring & { category_icon: string | null; category_color: string | null };
 
 type Draft = {
   id?: string;
+  kind: 'bill' | 'emi';
   title: string;
   amount: string;
   type: 'expense' | 'income';
@@ -21,10 +27,37 @@ type Draft = {
   frequency: Frequency;
   next_date: number;
   remind_days_before: number;
+  /** minutes after midnight */
+  remind_minute: number;
   auto_add: boolean;
   active: boolean;
   notification_id: string | null;
+  // EMI
+  loan_amount: string;
+  interest_rate: string;
+  years: string;
+  months: string;
+  first_due: number;
+  paid_count: string;
 };
+
+const num = (s: string) => {
+  const v = evalAmount(s);
+  return v && v > 0 ? v : 0;
+};
+const int = (s: string) => Math.max(0, Math.floor(Number(s.replace(/[^\d]/g, '')) || 0));
+const minuteOf = (ms: number) => dayjs(ms).hour() * 60 + dayjs(ms).minute();
+const timeText = (minute: number) => dayjs().startOf('day').add(minute, 'minute').format('h:mm A');
+const lowerFirst = (s: string) => s.charAt(0).toLowerCase() + s.slice(1);
+const remindText = (daysBefore: number, minute: number) => `${daysBefore === 0 ? 'On the due date' : `${daysBefore} day${daysBefore > 1 ? 's' : ''} before`} at ${timeText(minute)}`;
+
+/** The EMI the form will save: typed, else worked out from loan amount, rate and tenure. */
+function draftEmi(d: Draft) {
+  const months = int(d.years) * 12 + int(d.months);
+  const typed = num(d.amount);
+  const calc = emiFor(num(d.loan_amount), Number(d.interest_rate) || 0, months);
+  return { months, typed, calc, emi: typed || calc };
+}
 
 export default function Bills() {
   const t = useTheme();
@@ -41,141 +74,381 @@ export default function Bills() {
     null,
   );
 
-  const monthlyTotal = (data?.bills ?? [])
-    .filter((b) => b.active && b.type === 'expense')
-    .reduce((s, b) => s + b.amount * ({ daily: 30, weekly: 4.33, monthly: 1, yearly: 1 / 12 } as const)[b.frequency], 0);
+  const all = data?.bills ?? [];
+  const emis = all.filter((b) => b.kind === 'emi');
+  const bills = all.filter((b) => b.kind !== 'emi');
+  const perMonth = (b: Recurring) => b.amount * ({ daily: 30, weekly: 4.33, monthly: 1, yearly: 1 / 12 } as const)[b.frequency];
+  const monthlyTotal = all.filter((b) => b.active && b.type === 'expense').reduce((s, b) => s + perMonth(b), 0);
+  const emiTotal = emis.filter((b) => b.active).reduce((s, b) => s + perMonth(b), 0);
 
-  const open = (b?: Recurring) =>
+  const open = (b?: Recurring, kind: 'bill' | 'emi' = 'bill') => {
+    const k = b?.kind ?? kind;
+    const tenure = b?.tenure_months ?? 0;
+    const first = b?.first_due ?? dayjs().add(1, 'month').startOf('day').hour(9).valueOf();
+    const emiCat = data?.cats.find((c) => c.name === 'EMI & Loans')?.id ?? null;
     setDraft(
       b
-        ? { ...b, amount: String(b.amount), auto_add: !!b.auto_add, active: !!b.active }
+        ? {
+            ...b,
+            kind: k,
+            amount: String(b.amount),
+            auto_add: !!b.auto_add,
+            active: !!b.active,
+            remind_minute: b.remind_minute ?? 540,
+            loan_amount: b.loan_amount ? String(b.loan_amount) : '',
+            interest_rate: b.interest_rate != null ? String(b.interest_rate) : '',
+            years: tenure ? String(Math.floor(tenure / 12)) : '',
+            months: tenure ? String(tenure % 12) : '',
+            first_due: first,
+            paid_count: String(b.paid_count ?? 0),
+          }
         : {
+            kind: k,
             title: '',
             amount: '',
             type: 'expense',
-            category_id: data?.cats.find((c) => c.name === 'Bills & Utilities')?.id ?? null,
+            category_id: k === 'emi' ? emiCat : (data?.cats.find((c) => c.name === 'Bills & Utilities')?.id ?? null),
             account_id: data?.accs[0]?.id ?? null,
             frequency: 'monthly',
             next_date: dayjs().add(1, 'month').startOf('day').hour(9).valueOf(),
             remind_days_before: 1,
+            remind_minute: 540,
             auto_add: false,
             active: true,
             notification_id: null,
+            loan_amount: '',
+            interest_rate: '',
+            years: '',
+            months: '',
+            first_due: first,
+            paid_count: '',
           },
     );
+  };
 
   const save = async () => {
     if (!draft) return;
-    const amount = parseFloat(draft.amount.replace(/,/g, ''));
-    if (!draft.title.trim() || !amount) return toast('Title and amount needed', 'error');
-    await saveBill(db, { ...draft, amount, auto_add: draft.auto_add ? 1 : 0, active: draft.active ? 1 : 0 });
+    if (!draft.title.trim()) return toast(draft.kind === 'emi' ? 'Name the loan (e.g. Bike loan)' : 'Title needed', 'error');
+    if (draft.kind === 'emi') {
+      const { months, emi } = draftEmi(draft);
+      if (!months) return toast('Enter the tenure (years / months)', 'error');
+      if (!emi) return toast('Enter the EMI, or the loan amount and interest rate', 'error');
+      const paid = Math.min(months, int(draft.paid_count));
+      const principal = num(draft.loan_amount) || null;
+      const rate = draft.interest_rate.trim() ? Number(draft.interest_rate) || 0 : principal ? rateForEmi(principal, emi, months) : null;
+      const done = paid >= months;
+      await saveBill(db, {
+        id: draft.id,
+        kind: 'emi',
+        title: draft.title,
+        amount: emi,
+        type: 'expense',
+        category_id: draft.category_id,
+        account_id: draft.account_id,
+        frequency: 'monthly',
+        next_date: emiNextDate(draft.first_due, paid),
+        first_due: draft.first_due,
+        tenure_months: months,
+        paid_count: paid,
+        loan_amount: principal,
+        interest_rate: rate,
+        remind_days_before: draft.remind_days_before,
+        remind_minute: draft.remind_minute,
+        auto_add: draft.auto_add ? 1 : 0,
+        active: draft.active && !done ? 1 : 0,
+        notification_id: draft.notification_id,
+      });
+      setDraft(null);
+      return toast(done ? 'Loan saved · all EMIs paid 🎉' : `EMI saved · reminder ${lowerFirst(remindText(draft.remind_days_before, draft.remind_minute))}`);
+    }
+    const amount = num(draft.amount);
+    if (!amount) return toast('Title and amount needed', 'error');
+    await saveBill(db, {
+      id: draft.id,
+      kind: 'bill',
+      title: draft.title,
+      amount,
+      type: draft.type,
+      category_id: draft.category_id,
+      account_id: draft.account_id,
+      frequency: draft.frequency,
+      next_date: draft.next_date,
+      remind_days_before: draft.remind_days_before,
+      remind_minute: draft.remind_minute,
+      auto_add: draft.auto_add ? 1 : 0,
+      active: draft.active ? 1 : 0,
+      notification_id: draft.notification_id,
+    });
     setDraft(null);
     toast('Bill saved · reminder scheduled');
   };
+
+  /** Mark paid; when its bank SMS entry is already in Activity, use that instead of adding the money twice. */
+  const pay = async (b: Recurring, checked = false, fromTxnId?: string) => {
+    if (!checked) {
+      const twin = (await findBillTwins(db, b))[0];
+      if (twin) {
+        Alert.alert(
+          'Already added from SMS?',
+          `A bank SMS already added ${fmt(twin.amount)}${twin.merchant ? ` · ${twin.merchant}` : ''} on ${dayjs(twin.date).format('D MMM, h:mm A')}. Is that this ${b.kind === 'emi' ? 'EMI' : 'bill'}?`,
+          [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Add new', onPress: () => pay(b, true) },
+            { text: 'Use that entry', onPress: () => pay(b, true, twin.id) },
+          ],
+        );
+        return;
+      }
+    }
+    const r = await markRecurringPaid(db, b, undefined, { fromTxnId });
+    if (r.closed) return toast(`${b.title}: last EMI paid · loan closed 🎉`);
+    const next = dayjs(b.next_date).add(1, b.frequency === 'daily' ? 'day' : b.frequency === 'weekly' ? 'week' : b.frequency === 'yearly' ? 'year' : 'month');
+    toast(`${b.title} paid${b.kind === 'emi' ? ` · EMI ${r.paid} of ${b.tenure_months}` : ''} · next ${next.format('D MMM')}`);
+  };
+
+  const dueLine = (b: Recurring) => {
+    const overdue = b.active && b.next_date < now;
+    const days = dayjs(b.next_date).startOf('day').diff(dayjs(now).startOf('day'), 'day');
+    return (
+      <T v="small" color={overdue ? t.danger : undefined}>
+        {[b.kind === 'emi' ? 'Next EMI' : FREQUENCIES.find((f) => f.key === b.frequency)?.label, `${overdue ? 'overdue since ' : b.kind === 'emi' ? '' : 'next '}${dayjs(b.next_date).format('D MMM YYYY')}`].join(' · ')}
+        {!overdue && b.active ? ` (${days === 0 ? 'today' : `in ${days}d`})` : ''}
+        {b.auto_add ? ' · auto-add' : ''}
+      </T>
+    );
+  };
+
+  const payButtons = (b: Recurring) =>
+    b.active ? (
+      <View style={{ flexDirection: 'row', gap: 8 }}>
+        <Button title="Mark paid" icon="check" small style={{ flex: 1 }} onPress={() => pay(b)} />
+        <Button title="Skip" small variant="secondary" style={{ flex: 1 }} onPress={() => skipRecurring(db, b)} />
+      </View>
+    ) : null;
+
+  const stat = (label: string, value: string, color?: string) => (
+    <View key={label} style={{ width: '50%', paddingVertical: 4, paddingRight: 8 }}>
+      <T v="tiny">{label}</T>
+      <T v="label" color={color}>
+        {value}
+      </T>
+    </View>
+  );
+
+  const renderEmi = (b: BillView) => {
+    const info = loanInfo({ emi: b.amount, months: b.tenure_months ?? 0, paid: b.paid_count ?? 0, principal: b.loan_amount, yearlyRate: b.interest_rate });
+    const end = b.first_due ? emiNextDate(b.first_due, Math.max(0, info.months - 1)) : null;
+    return (
+      <Card key={b.id} style={{ gap: 10, opacity: b.active || info.done ? 1 : 0.55 }} onPress={() => open(b)}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+          <IconCircle icon={b.category_icon ?? 'bank'} color={b.category_color ?? t.primary} />
+          <View style={{ flex: 1 }}>
+            <T v="label">{b.title}</T>
+            {info.done ? <T v="small" color={t.income}>All {info.months} EMIs paid · loan closed 🎉</T> : dueLine(b)}
+          </View>
+          <View style={{ alignItems: 'flex-end' }}>
+            <T v="h2">{fmt(b.amount)}</T>
+            <T v="tiny">per month</T>
+          </View>
+        </View>
+        <View style={{ gap: 4 }}>
+          <ProgressBar value={info.progress} color={info.done ? t.income : t.primary} />
+          <T v="small">
+            {info.paid} of {info.months} EMIs paid · {info.left} month{info.left === 1 ? '' : 's'} left{end ? ` · ends ${dayjs(end).format('MMM YYYY')}` : ''}
+          </T>
+        </View>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap' }}>
+          {stat('Tenure', `${tenureText(info.months)}${info.months >= 12 ? ` (${info.months} months)` : ''}`)}
+          {b.interest_rate != null ? stat('Interest rate', `${b.interest_rate}% a year`) : stat('Total cost', fmt(info.totalCost))}
+          {b.loan_amount ? stat('Loan amount', fmt(b.loan_amount)) : null}
+          {b.interest_rate != null ? stat('Total cost', fmt(info.totalCost)) : null}
+          {b.loan_amount ? stat('Total interest', fmt(info.totalInterest), t.expense) : null}
+          {stat('Paid so far', fmt(info.paidSoFar), t.income)}
+          {stat('Still to pay', fmt(info.remaining))}
+          {info.outstanding != null && !info.done ? stat('Principal left', fmt(info.outstanding)) : null}
+        </View>
+        {b.active ? (
+          <T v="tiny">
+            🔔 Reminder {lowerFirst(remindText(b.remind_days_before, b.remind_minute ?? 540))} · next {dayjs(billRemindAt(b.next_date, b.remind_days_before, b.remind_minute)).format('ddd, D MMM · h:mm A')}
+          </T>
+        ) : null}
+        {payButtons(b)}
+      </Card>
+    );
+  };
+
+  const d = draft;
+  const preview = d?.kind === 'emi' ? draftEmi(d) : null;
+  const previewInfo = preview && preview.emi && preview.months ? loanInfo({ emi: preview.emi, months: preview.months, paid: Math.min(preview.months, int(d!.paid_count)), principal: num(d!.loan_amount) || null, yearlyRate: d!.interest_rate.trim() ? Number(d!.interest_rate) || 0 : null }) : null;
+  const dueByNow = d?.kind === 'emi' ? emisDueBy(d.first_due, now) : 0;
+  // the next reminder, from the due date + reminder day / time (bills: next due; EMI: next unpaid EMI)
+  const draftDue = d ? (d.kind === 'emi' ? emiNextDate(d.first_due, Math.min(preview?.months ?? 0, int(d.paid_count))) : d.next_date) : 0;
+  const remindAt = d ? billRemindAt(draftDue, d.remind_days_before, d.remind_minute) : 0;
 
   return (
     <Screen>
       <Card style={{ gap: 4 }}>
         <T v="small">Committed every month</T>
         <T v="title">{fmt(monthlyTotal)}</T>
-        <T v="small">{data?.bills.filter((b) => b.active).length ?? 0} active bills & subscriptions</T>
+        <T v="small">
+          {all.filter((b) => b.active).length} active · {fmt(emiTotal)} in EMIs
+        </T>
       </Card>
 
-      {data?.bills.length === 0 ? (
-        <EmptyState icon="calendar-clock" title="No bills yet" subtitle="Rent, EB, Netflix, EMI… get a reminder before each due date. UPI AutoPay SMS can create these for you." />
+      {all.length === 0 ? (
+        <EmptyState icon="calendar-clock" title="No bills yet" subtitle="Rent, EB, Netflix, loan EMIs… get a reminder before each due date. UPI AutoPay SMS can create these for you." />
       ) : null}
 
-      {data?.bills.map((b) => {
-        const overdue = b.active && b.next_date < now;
-        const days = dayjs(b.next_date).startOf('day').diff(dayjs().startOf('day'), 'day');
-        return (
-          <Card key={b.id} style={{ gap: 10, opacity: b.active ? 1 : 0.55 }} onPress={() => open(b)}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
-              <IconCircle icon={b.category_icon ?? 'calendar-clock'} color={b.category_color ?? t.primary} />
-              <View style={{ flex: 1 }}>
-                <T v="label">{b.title}</T>
-                <T v="small" color={overdue ? t.danger : undefined}>
-                  {FREQUENCIES.find((f) => f.key === b.frequency)?.label} · {overdue ? 'overdue since' : 'next'} {dayjs(b.next_date).format('D MMM YYYY')}
-                  {!overdue && b.active ? ` (${days === 0 ? 'today' : `in ${days}d`})` : ''}
-                  {b.auto_add ? ' · auto-add' : ''}
-                </T>
-              </View>
-              <T v="h2" color={b.type === 'income' ? t.income : t.text}>
-                {fmt(b.amount)}
-              </T>
+      {emis.length ? <SectionTitle title="Loans & EMIs" /> : null}
+      {emis.map(renderEmi)}
+
+      {bills.length && emis.length ? <SectionTitle title="Bills & subscriptions" /> : null}
+      {bills.map((b) => (
+        <Card key={b.id} style={{ gap: 10, opacity: b.active ? 1 : 0.55 }} onPress={() => open(b)}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+            <IconCircle icon={b.category_icon ?? 'calendar-clock'} color={b.category_color ?? t.primary} />
+            <View style={{ flex: 1 }}>
+              <T v="label">{b.title}</T>
+              {dueLine(b)}
             </View>
-            {b.active ? (
-              <View style={{ flexDirection: 'row', gap: 8 }}>
-                <Button
-                  title="Mark paid"
-                  icon="check"
-                  small
-                  style={{ flex: 1 }}
-                  onPress={async () => {
-                    await markRecurringPaid(db, b);
-                    toast(`${b.title} paid · next ${dayjs(b.next_date).add(1, b.frequency === 'daily' ? 'day' : b.frequency === 'weekly' ? 'week' : b.frequency === 'yearly' ? 'year' : 'month').format('D MMM')}`);
-                  }}
-                />
-                <Button title="Skip" small variant="secondary" style={{ flex: 1 }} onPress={() => skipRecurring(db, b)} />
-              </View>
-            ) : null}
-          </Card>
-        );
-      })}
+            <T v="h2" color={b.type === 'income' ? t.income : t.text}>
+              {fmt(b.amount)}
+            </T>
+          </View>
+          {payButtons(b)}
+        </Card>
+      ))}
 
-      <Button title="Add bill / subscription" icon="plus" variant="gradient" onPress={() => open()} />
+      <View style={{ flexDirection: 'row', gap: 8 }}>
+        <Button title="Add bill" icon="plus" variant="gradient" style={{ flex: 1 }} onPress={() => open(undefined, 'bill')} />
+        <Button title="Add loan EMI" icon="bank-plus" variant="secondary" style={{ flex: 1 }} onPress={() => open(undefined, 'emi')} />
+      </View>
 
-      <Sheet visible={!!draft} onClose={() => setDraft(null)} title={draft?.id ? 'Edit bill' : 'New bill'}>
-        {draft && data ? (
+      <Sheet visible={!!d} onClose={() => setDraft(null)} title={d?.id ? (d.kind === 'emi' ? 'Edit loan EMI' : 'Edit bill') : d?.kind === 'emi' ? 'New loan EMI' : 'New bill'}>
+        {d && data ? (
           <>
-            <Segmented
-              value={draft.type}
-              onChange={(v) => setDraft({ ...draft, type: v, category_id: null })}
-              options={[
-                { key: 'expense', label: 'Bill / expense', color: t.expense },
-                { key: 'income', label: 'Income (salary…)', color: t.income },
-              ]}
-            />
-            <Input label="Title" value={draft.title} onChangeText={(v) => setDraft({ ...draft, title: v })} placeholder="Rent, EB bill, Netflix" />
-            <Input label="Amount" value={draft.amount} onChangeText={(v) => setDraft({ ...draft, amount: v })} keyboardType="decimal-pad" />
-            <T v="small">Repeats</T>
-            <ChipRow>
-              {FREQUENCIES.map((f) => (
-                <Chip key={f.key} label={f.label} selected={draft.frequency === f.key} onPress={() => setDraft({ ...draft, frequency: f.key })} />
-              ))}
-            </ChipRow>
-            <T v="small">Next due</T>
-            <DateTimeField value={draft.next_date} onChange={(v) => setDraft({ ...draft, next_date: v })} />
+            {d.kind === 'emi' ? (
+              <>
+                <Input label="Loan name" value={d.title} onChangeText={(v) => setDraft({ ...d, title: v })} placeholder="Bike loan, Home loan, Mobile EMI" />
+                <Input label="Loan amount (optional)" icon="cash" value={d.loan_amount} onChangeText={(v) => setDraft({ ...d, loan_amount: v })} keyboardType="decimal-pad" placeholder="e.g. 100000" />
+                <Input label="Interest rate % a year (optional)" icon="percent" value={d.interest_rate} onChangeText={(v) => setDraft({ ...d, interest_rate: v })} keyboardType="decimal-pad" placeholder="e.g. 10.5" />
+                <T v="small">Tenure</T>
+                <View style={{ flexDirection: 'row', gap: 8 }}>
+                  <View style={{ flex: 1 }}>
+                    <Input label="Years" value={d.years} onChangeText={(v) => setDraft({ ...d, years: v })} keyboardType="number-pad" placeholder="3" />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Input label="Months" value={d.months} onChangeText={(v) => setDraft({ ...d, months: v })} keyboardType="number-pad" placeholder="0" />
+                  </View>
+                </View>
+                <Input
+                  label="EMI per month"
+                  icon="calendar-month"
+                  value={d.amount}
+                  onChangeText={(v) => setDraft({ ...d, amount: v })}
+                  keyboardType="decimal-pad"
+                  placeholder={preview?.calc ? `${preview.calc} (worked out)` : 'e.g. 3450'}
+                />
+                {preview?.calc && Math.abs(preview.calc - preview.typed) > 0.005 ? (
+                  <ChipRow>
+                    <Chip label={`Use ${fmt(preview.calc)} (from loan, rate, tenure)`} icon="calculator-variant-outline" onPress={() => setDraft({ ...d, amount: String(preview.calc) })} />
+                  </ChipRow>
+                ) : null}
+                <DateTimeField label="First EMI date" value={d.first_due} onChange={(v) => setDraft({ ...d, first_due: v })} showTime={false} />
+                <Input label="EMIs already paid" icon="check-all" value={d.paid_count} onChangeText={(v) => setDraft({ ...d, paid_count: v })} keyboardType="number-pad" placeholder="0" />
+                {dueByNow > 0 && int(d.paid_count) !== Math.min(dueByNow, preview?.months || dueByNow) ? (
+                  <ChipRow>
+                    <Chip
+                      label={`${Math.min(dueByNow, preview?.months || dueByNow)} paid till today (from the first EMI date)`}
+                      icon="calendar-check"
+                      onPress={() => setDraft({ ...d, paid_count: String(Math.min(dueByNow, preview?.months || dueByNow)) })}
+                    />
+                  </ChipRow>
+                ) : null}
+                {previewInfo ? (
+                  <Card style={{ gap: 6 }}>
+                    <T v="label">
+                      {fmt(previewInfo.emi)} × {previewInfo.months} months
+                    </T>
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap' }}>
+                      {stat('Total cost', fmt(previewInfo.totalCost))}
+                      {num(d.loan_amount) ? stat('Total interest', fmt(previewInfo.totalInterest), t.expense) : null}
+                      {stat('Months done', `${previewInfo.paid}`)}
+                      {stat('Months left', `${previewInfo.left}`)}
+                      {stat('Ends', dayjs(emiNextDate(d.first_due, Math.max(0, previewInfo.months - 1))).format('MMM YYYY'))}
+                      {num(d.loan_amount) && !d.interest_rate.trim() && rateForEmi(num(d.loan_amount), previewInfo.emi, previewInfo.months)
+                        ? stat('Interest rate (worked out)', `${rateForEmi(num(d.loan_amount), previewInfo.emi, previewInfo.months)}% a year`)
+                        : null}
+                    </View>
+                  </Card>
+                ) : null}
+              </>
+            ) : (
+              <>
+                <Segmented
+                  value={d.type}
+                  onChange={(v) => setDraft({ ...d, type: v, category_id: null })}
+                  options={[
+                    { key: 'expense', label: 'Bill / expense', color: t.expense },
+                    { key: 'income', label: 'Income (salary…)', color: t.income },
+                  ]}
+                />
+                <Input label="Title" value={d.title} onChangeText={(v) => setDraft({ ...d, title: v })} placeholder="Rent, EB bill, Netflix" />
+                <Input label="Amount" value={d.amount} onChangeText={(v) => setDraft({ ...d, amount: v })} keyboardType="decimal-pad" />
+                <T v="small">Repeats</T>
+                <ChipRow>
+                  {FREQUENCIES.map((f) => (
+                    <Chip key={f.key} label={f.label} selected={d.frequency === f.key} onPress={() => setDraft({ ...d, frequency: f.key })} />
+                  ))}
+                </ChipRow>
+                <T v="small">Next due</T>
+                <DateTimeField value={d.next_date} onChange={(v) => setDraft({ ...d, next_date: v })} showTime={false} />
+              </>
+            )}
+
             <T v="small">Remind me</T>
             <ChipRow>
-              {[0, 1, 2, 3, 5, 7].map((d) => (
-                <Chip key={d} label={d === 0 ? 'On the day' : `${d} day${d > 1 ? 's' : ''} before`} selected={draft.remind_days_before === d} onPress={() => setDraft({ ...draft, remind_days_before: d })} />
+              {[0, 1, 2, 3, 5, 7].map((n) => (
+                <Chip key={n} label={n === 0 ? 'On the due date' : `${n} day${n > 1 ? 's' : ''} before`} selected={d.remind_days_before === n} onPress={() => setDraft({ ...d, remind_days_before: n })} />
               ))}
             </ChipRow>
+            {/* pick the exact date & time of the next reminder: the same day-offset and time repeat every month */}
+            <DateTimeField
+              label="Reminder date & time"
+              value={remindAt}
+              onChange={(v) => {
+                const daysBefore = Math.max(0, dayjs(draftDue).startOf('day').diff(dayjs(v).startOf('day'), 'day'));
+                setDraft({ ...d, remind_days_before: daysBefore, remind_minute: minuteOf(v) });
+              }}
+            />
+            <T v="tiny">
+              {remindText(d.remind_days_before, d.remind_minute)}, every {d.kind === 'emi' || d.frequency === 'monthly' ? 'month' : (FREQUENCIES.find((f) => f.key === d.frequency)?.label.toLowerCase() ?? 'time')}. Next: {dayjs(remindAt).format('ddd, D MMM YYYY · h:mm A')}
+            </T>
+
             <T v="small">Category</T>
-            <CategoryGrid categories={data.cats.filter((c) => c.type === draft.type)} value={draft.category_id} onChange={(id) => setDraft({ ...draft, category_id: id })} />
-            <T v="small">Account</T>
+            <CategoryGrid categories={data.cats.filter((c) => c.type === (d.kind === 'emi' ? 'expense' : d.type))} value={d.category_id} onChange={(id) => setDraft({ ...d, category_id: id })} />
+            <T v="small">{d.kind === 'emi' ? 'Paid from' : 'Account'}</T>
             <ChipRow>
               {data.accs.map((a) => (
-                <Chip key={a.id} label={a.name} icon={a.icon} color={a.color} selected={draft.account_id === a.id} onPress={() => setDraft({ ...draft, account_id: a.id })} />
+                <Chip key={a.id} label={a.name} icon={a.icon} color={a.color} selected={d.account_id === a.id} onPress={() => setDraft({ ...d, account_id: a.id })} />
               ))}
             </ChipRow>
-            <SwitchRow icon="robot-outline" title="Add transaction automatically on due date" subtitle="Turn off if bank SMS already records it" value={draft.auto_add} onChange={(v) => setDraft({ ...draft, auto_add: v })} />
-            <SwitchRow icon="power" title="Active" value={draft.active} onChange={(v) => setDraft({ ...draft, active: v })} />
+            <SwitchRow icon="robot-outline" title="Add transaction automatically on due date" subtitle="Turn off if bank SMS already records it" value={d.auto_add} onChange={(v) => setDraft({ ...d, auto_add: v })} />
+            <SwitchRow icon="power" title="Active" value={d.active} onChange={(v) => setDraft({ ...d, active: v })} />
             <Button title="Save" variant="gradient" onPress={save} />
-            {draft.id ? (
+            {d.id ? (
               <Button
                 title="Delete"
                 variant="danger"
                 onPress={() =>
-                  Alert.alert('Delete bill?', '', [
+                  Alert.alert(d.kind === 'emi' ? 'Delete this loan EMI?' : 'Delete bill?', 'Entries already in Activity stay.', [
                     { text: 'Cancel', style: 'cancel' },
                     {
                       text: 'Delete',
                       style: 'destructive',
                       onPress: async () => {
-                        await cancelNotification(draft.notification_id);
-                        await deleteRecurring(db, draft.id!);
+                        await cancelNotification(d.notification_id);
+                        await deleteRecurring(db, d.id!);
                         setDraft(null);
                       },
                     },

@@ -169,12 +169,15 @@ export default function Home() {
           {(data?.upcoming ?? []).slice(0, 2).map((u) => {
             const info = JSON.parse(u.parsed ?? '{}') as UpcomingInfo;
             return (
-              <Card key={u.id} style={{ flexDirection: 'row', gap: 12, alignItems: 'center' }} onPress={() => router.push('/sms')}>
+              <Card key={u.id} style={{ flexDirection: 'row', gap: 12, alignItems: 'center' }} onPress={() => router.push({ pathname: '/sms', params: { tab: 'upcoming' } })}>
                 <IconCircle icon="calendar-alert" color={t.warning} />
                 <View style={{ flex: 1 }}>
                   <T v="label">Upcoming auto-debit {fmt(info.amount)}</T>
                   <T v="small" numberOfLines={1}>
                     {[info.merchant, info.bank, info.dueDate ? dayjs(info.dueDate).format('D MMM') : null].filter(Boolean).join(' · ')}
+                  </T>
+                  <T v="tiny" color={t.primary}>
+                    Already paid? Tap to mark it paid
                   </T>
                 </View>
               </Card>

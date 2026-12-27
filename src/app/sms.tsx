@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { Linking, View } from 'react-native';
-import { router } from 'expo-router';
+import { router, useLocalSearchParams } from 'expo-router';
 import { useSQLiteContext } from 'expo-sqlite';
 import dayjs from 'dayjs';
 import { useTheme, withAlpha } from '@/theme';
@@ -13,6 +13,7 @@ import {
   acceptAllPending,
   acceptPendingSms,
   linkPendingSms,
+  markUpcomingPaid,
   processSmsBatch,
   requestSmsPermission,
   scanInbox,
@@ -40,7 +41,9 @@ export default function SmsScreen() {
   const s = useSettings();
   const granted = useSmsPermission((x) => x.granted);
   const supported = smsSupported();
-  const [tab, setTab] = useState<Tab>('pending');
+  // Home's auto-debit card opens the Upcoming tab
+  const params = useLocalSearchParams<{ tab?: string }>();
+  const [tab, setTab] = useState<Tab>(params.tab === 'upcoming' ? 'upcoming' : 'pending');
   const [busy, setBusy] = useState(false);
   const [paste, setPaste] = useState('');
   const [sender, setSender] = useState('JK-IOBCHN-S');
@@ -421,11 +424,21 @@ export default function SmsScreen() {
         <T v="tiny" numberOfLines={3}>
           {m.body}
         </T>
+        <Button
+          title="Paid · add to Activity"
+          icon="check-circle-outline"
+          small
+          onPress={async () => {
+            const r = await markUpcomingPaid(db, m);
+            toast(r.linked ? 'Matched the bank SMS entry already in Activity' : `${fmt(u.amount)} added to Activity`);
+          }}
+        />
         <View style={{ flexDirection: 'row', gap: 8 }}>
           <Button
             title="Make monthly bill"
             icon="calendar-plus"
             small
+            variant="secondary"
             style={{ flex: 1 }}
             onPress={async () => {
               const expense = (data?.cats ?? []).find((c) => c.name === 'Subscriptions');

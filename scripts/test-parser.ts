@@ -92,6 +92,9 @@ const cases: Case[] = [
   { address: 'VA-CANBNK-S', body: 'An amount of INR 5,000.00 has been credited to XXXX6785 on 02/12/2026 towards NEFT by Sender SAMPLE TRADERS, IFSC UTIB0000004, Sender A/c XXXX9108, UTR UTIBR72026120200011461, Total Avail. Bal INR 25000.00- Canara Bank', expect: { status: 'txn', kind: 'credit', amount: 5000, accountTail: '6785', balance: 25000, merchant: 'Sample Traders' } },
   { address: 'JM-ICICIT-S', body: 'USD 12.50 spent using ICICI Bank Card XX7004 on 03-Dec-26 on SAMPLE APP. Avl Limit: INR 95,899.53.', expect: { status: 'txn', kind: 'debit', amount: 12.5, currency: 'USD', accountTail: '7004' } },
   { address: 'AX-ICICIT-S', body: 'Your account has been debited with Rs 199.00 towards Sample Music for AutoPay MERCHANTMANDATE. RRN 600723106963. Duplicate request not processed as bill already paid.', expect: { status: 'txn', kind: 'debit', amount: 199 } },
+  // an AutoPay debit that also tells the next date is a real debit, not an alert
+  { address: 'JK-IOBCHN-S', body: 'UPI AutoPay: Rs.139.00 has been debited from your a/c XXXXX27 towards NETFLIX. Next debit is scheduled for 24-01-2027 -IOB', expect: { status: 'txn', kind: 'debit', amount: 139, accountTail: '27' } },
+  { address: 'AX-ICICIT-S', body: 'Your account will be debited with Rs 649.00 on 03-Jan-27 towards Sample Music for AutoPay MERCHANTMANDATE, RRN 421723106963-ICICI Bank.', expect: { status: 'upcoming', amount: 649 } },
   // not money in / out of your account
   { address: 'AD-ICICIT-S', body: 'Payment of Rs 5,266.00 has been received on your ICICI Bank Credit Card XX9006 through Bharat Bill Payment System on 06-DEC-26.', expect: { status: 'ignore', reason: 'card-bill-paid' } },
   { address: 'VA-PNBCCD-S', body: 'Thank you Rs.668.79/- has been received as payment towards your PNB credit card XX1234 via Online Payment. - PNB', expect: { status: 'ignore', reason: 'card-bill-paid' } },

@@ -62,6 +62,12 @@ import {
   wipeAll,
   findLendTwins,
   unlinkRepayment,
+  findBackTwins,
+  findBillTwins,
+  findTransferTwins,
+  smsEntriesToTransfer,
+  listRecurring,
+  billRemindAt,
   addAttachment,
   listAttachments,
   listAllAttachments,
@@ -73,7 +79,8 @@ import { isExactPayee, rankPayees } from '../src/lib/payees.ts';
 import { isOwnBackup, smsScanAfterRestore } from '../src/lib/driveSync.ts';
 import { backupDue, describePlan, lastSlot, nextSlot, type BackupPlan } from '../src/lib/backupSchedule.ts';
 import { importTransactionRows, importTransactionsCsvText, parseCsv, toCsv, transactionTable } from '../src/lib/csv.ts';
-import { advanceDate, processDueRecurring, saveBill, skipRecurring } from '../src/lib/recurring.ts';
+import { advanceDate, emiNextDate, markRecurringPaid, processDueRecurring, saveBill, skipRecurring } from '../src/lib/recurring.ts';
+import { emiFor, emisDueBy, loanInfo, outstandingAfter, rateForEmi, tenureText } from '../src/lib/emi.ts';
 import { compactMoney, formatMoney, roundMoney } from '../src/lib/format.ts';
 import { sheetCsvUrl, sheetLinkKind, syncSheet, sheetSyncDue } from '../src/lib/sheets.ts';
 import { useSettings } from '../src/store/settings.ts';
@@ -84,7 +91,7 @@ import { guessCategory } from '../src/lib/categorize.ts';
 import { captureNotification, checkBudgetAlerts, notifySmsImport, smsImportMessage, syncNotificationList } from '../src/lib/notify.ts';
 import { personIn } from '../src/lib/lendMatch.ts';
 import type { Recurring } from '../src/db/types.ts';
-import { acceptAllPending, acceptPendingSms, applyBankRepayments, linkPendingSms, processSmsBatch, scanSince, type ImportResult, type SmsDraft } from '../src/lib/smsImport.ts';
+import { acceptAllPending, acceptPendingSms, applyBankRepayments, linkPendingSms, markUpcomingPaid, processSmsBatch, scanSince, type ImportResult, type SmsDraft } from '../src/lib/smsImport.ts';
 // @ts-expect-error plain JS shim
 import { sent, setPermission } from './shims/expo-notifications.mjs';
 
@@ -122,7 +129,7 @@ async function main() {
   {
     const db = await freshDb();
     const subTotal = Object.values(DEFAULT_SUBCATEGORIES).reduce((n, l) => n + l.length, 0);
-    eq('fresh db is v10', (await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 10);
+    eq('fresh db is v11', (await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 11);
     ok('notifications.deleted_at exists', (await db.getAllAsync<{ name: string }>('PRAGMA table_info(notifications)')).some((c) => c.name === 'deleted_at'));
     ok('notifications table exists', !!(await db.getFirstAsync("SELECT 1 FROM sqlite_master WHERE name='notifications'")));
     eq('accounts get SMS-balance columns', (await db.getAllAsync<{ name: string }>('PRAGMA table_info(accounts)')).filter((c) => ['sms_balance_hash', 'balance_from_sms'].includes(c.name)).length, 2);
@@ -137,7 +144,9 @@ async function main() {
     await seedDefaults(old);
     await old.execAsync('PRAGMA user_version = 1');
     await migrateDb(old);
-    eq('v1 → v10 upgrade', (await old.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 10);
+    eq('v1 → v11 upgrade', (await old.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 11);
+    const rcols = (await old.getAllAsync<{ name: string }>('PRAGMA table_info(recurring)')).map((c) => c.name);
+    ok('upgrade adds the EMI columns', ['kind', 'loan_amount', 'interest_rate', 'tenure_months', 'paid_count', 'first_due', 'remind_minute'].every((n) => rcols.includes(n)));
     ok('upgrade adds recurring.due_day', (await old.getAllAsync<{ name: string }>('PRAGMA table_info(recurring)')).some((c) => c.name === 'due_day'));
     ok('upgrade adds the attachments table', (await old.getAllAsync<{ name: string }>('PRAGMA table_info(attachments)')).some((c) => c.name === 'txn_id'));
     ok('upgrade adds transactions.lending_id', (await old.getAllAsync<{ name: string }>('PRAGMA table_info(transactions)')).some((c) => c.name === 'lending_id'));
@@ -928,6 +937,244 @@ async function main() {
     const d = JSON.parse(p.parsed ?? '{}') as SmsDraft;
     eq('…note asks for the ₹ amount', [d.currency, d.note], ['USD', 'USD 12.5 · change to the ₹ amount']);
     eq('…"Add all" leaves it for the user', (await acceptAllPending(db, [p])).skipped, 1);
+  }
+
+  section('money reminders keep the balance equal to the bank (27 Dec)');
+  {
+    // the bank: 1000, gave Sasi 100 by UPI, got 80 back → 980
+    const T1 = dayjs('2026-12-26T15:00').valueOf();
+    const T2 = dayjs('2026-12-26T18:00').valueOf();
+    const debit = { id: 'bd', address: 'JK-IOBCHN-S', body: 'Your a/c XXXXX27 debited for payee SASI KUMAR for Rs. 100.00 on 2026-12-26, ref 672427567690.If not you, report to your bank immediately-IOB.', date: T1 };
+    const credit = { id: 'bc', address: 'JK-IOBCHN-S', body: 'Your a/c no. XXXXX27 is credited by Rs.80.00 on 2026-12-26 18:00:00.000  from SASI KUMAR-romansasi001-1@okicici(UPI Ref no 635994968012)- IOB', date: T2 };
+    const creditNoName = { id: 'bn', address: 'JK-IOBCHN-S', body: 'Your a/c no. XXXXX27 is credited by Rs.80.00 on 2026-12-26 18:00:00.000 by UPI ref no 635994968013 -IOB', date: T2 };
+    const setup = async () => {
+      const db = await freshDb();
+      useSettings.setState({ smsEnabled: true, smsAutoImport: true, smsSenderMode: 'all', smsSenders: [], smsBlocked: [], smsAutoCreateAccounts: true, smsNotify: false, lendSkipped: [] });
+      const iob = await saveAccount(db, { name: 'IOB', type: 'bank', last4: '27', opening_balance: 1000 });
+      const cash = await saveAccount(db, { name: 'Cash', type: 'cash', opening_balance: 500 });
+      const bal = async () => Object.fromEntries((await listAccounts(db)).map((a) => [a.name, a.balance]));
+      return { db, iob, cash, bal };
+    };
+    const fromSms = async (db: DB, iob: string) => {
+      await processSmsBatch(db, [debit]);
+      const spent = (await listTxns(db))[0];
+      return saveLending(db, { person: 'Sasi Kumar', amount: 100, account_id: iob, lent_on: spent.date, remind_at: null, from_txn_id: spent.id });
+    };
+
+    let s = await setup();
+    let lid = await fromSms(s.db, s.iob);
+    await processSmsBatch(s.db, [creditNoName]);
+    const tw = await findBackTwins(s.db, (await listLendings(s.db))[0], 80);
+    eq('"Got it back ₹80" after a credit SMS with no name: that income is offered', tw.map((x) => [x.amount, x.sms_hash != null]), [[80, true]]);
+    await receiveLendingTxn(s.db, lid, 80, tw[0].account_id, tw[0].date, { fromTxnId: tw[0].id });
+    eq('…"Use that entry": IOB 980 (not 1060), 20 due', [(await s.bal()).IOB, (await listLendings(s.db))[0].amount - (await listLendings(s.db))[0].returned], [980, 20]);
+    eq('…not offered again', (await findBackTwins(s.db, (await listLendings(s.db))[0], 80)).length, 0);
+
+    s = await setup();
+    lid = await fromSms(s.db, s.iob);
+    await processSmsBatch(s.db, [credit]);
+    eq('reminder from bank SMS, paid back by bank SMS: IOB 980', (await s.bal()).IOB, 980);
+    eq('…"Delete reminder" keeps both bank SMS entries', (await deleteLending(s.db, lid)).kept, 2);
+    eq('…IOB still 980, as expense 100 + income 80', [(await s.bal()).IOB, (await listTxns(s.db)).map((x) => [x.type, x.amount, x.lending_id ?? null]).sort()], [980, [['expense', 100, null], ['income', 80, null]]]);
+    eq('…the SMS stay linked (not read again)', (await processSmsBatch(s.db, [debit, credit])).duplicates, 2);
+    const hand = await saveLending(s.db, { person: 'Ravi', amount: 300, account_id: s.cash, lent_on: T1, remind_at: null });
+    await receiveLending(s.db, hand, 100, s.cash, T2);
+    eq('…a reminder typed by hand is still removed fully', [(await deleteLending(s.db, hand)).kept, (await s.bal()).Cash], [0, 500]);
+
+    s = await setup();
+    await saveLending(s.db, { person: 'Sasi Kumar', amount: 100, account_id: s.cash, lent_on: T1 - 60e3, remind_at: null });
+    const r1 = await processSmsBatch(s.db, [debit]);
+    eq('reminder left on Cash, the UPI debit SMS read later: linked, moved to IOB', [r1.matched, r1.added, (await s.bal()).Cash, (await s.bal()).IOB], [1, 0, 500, 900]);
+    eq('…the reminder now says IOB', (await listLendings(s.db))[0].account_id, s.iob);
+
+    s = await setup();
+    lid = await fromSms(s.db, s.iob);
+    await receiveLending(s.db, lid, 80, s.cash, T2 - 60e3);
+    const r2 = await processSmsBatch(s.db, [credit]);
+    eq('"Got it back" into Cash, then the bank credit SMS: linked, moved to IOB', [r2.matched, (await s.bal()).Cash, (await s.bal()).IOB], [1, 500, 980]);
+
+    s = await setup();
+    lid = await fromSms(s.db, s.iob);
+    await saveLending(s.db, { id: lid, person: 'Sasi Kumar', amount: 150, account_id: s.cash, lent_on: T1, remind_at: null });
+    const l = (await listLendings(s.db))[0];
+    eq('edit a bank-SMS reminder to 150 on Cash: to collect 150, the bank entry stays 100 on IOB', [l.amount, l.account_id, (await s.bal()).IOB, (await s.bal()).Cash], [150, s.iob, 900, 500]);
+    await saveLending(s.db, { id: lid, person: 'Sasi Kumar', amount: 150, account_id: null, lent_on: T1, remind_at: null });
+    eq('…"Just a note" picked: the bank entry is not removed', (await s.bal()).IOB, 900);
+  }
+
+  section('own transfers and card bills match the bank');
+  {
+    const T = dayjs('2026-12-26T15:00').valueOf();
+    const setup = async () => {
+      const db = await freshDb();
+      useSettings.setState({ smsEnabled: true, smsAutoImport: true, smsSenderMode: 'all', smsSenders: [], smsBlocked: [], smsAutoCreateAccounts: true, smsNotify: false, lendSkipped: [] });
+      const iob = await saveAccount(db, { name: 'IOB', type: 'bank', last4: '27', opening_balance: 1000 });
+      const sbi = await saveAccount(db, { name: 'SBI', type: 'bank', last4: '9876', opening_balance: 1000 });
+      const card = await saveAccount(db, { name: 'ICICI Card', type: 'card', last4: '5566', opening_balance: 0 });
+      const bal = async () => Object.fromEntries((await listAccounts(db)).map((a) => [a.name, a.balance]));
+      return { db, iob, sbi, card, bal };
+    };
+    const out = { id: 'to1', address: 'JK-IOBCHN-S', body: 'Your a/c XXXXX27 debited for payee PRAVEEN for Rs. 500.00 on 2026-12-26, ref 672427567611.-IOB', date: T + 60e3 };
+    // the credit SMS does not name who sent it, so the two are not merged on their own
+    const inn = { id: 'to2', address: 'VM-SBIUPI-S', body: 'Dear UPI user A/C X9876 credited by 500.0 on date 26Dec26 Refno 435512345611. -SBI', date: T + 90e3 };
+
+    let s = await setup();
+    await saveTxn(s.db, { type: 'transfer', amount: 500, account_id: s.iob, to_account_id: s.sbi, date: T, payment_mode: 'upi' });
+    const r = await processSmsBatch(s.db, [out, inn]);
+    eq('transfer IOB → SBI typed by hand, then both SMS: both linked, IOB 500 / SBI 1500', [r.matched, r.added, (await s.bal()).IOB, (await s.bal()).SBI], [2, 0, 500, 1500]);
+
+    s = await setup();
+    await processSmsBatch(s.db, [out, inn]);
+    const tw = await findTransferTwins(s.db, { amount: 500, date: T, from: s.iob, to: s.sbi });
+    eq('SMS first, then the transfer typed: both entries offered', [tw.out?.type, tw.in?.type], ['expense', 'income']);
+    await smsEntriesToTransfer(s.db, { outId: tw.out?.id, inId: tw.in?.id, from: s.iob, to: s.sbi });
+    eq('…"Use those entries": one transfer, IOB 500 / SBI 1500, no expense / income', [(await listTxns(s.db)).map((x) => x.type), (await s.bal()).IOB, (await s.bal()).SBI], [['transfer'], 500, 1500]);
+    eq('…both SMS stay linked (re-scan adds nothing)', [(await processSmsBatch(s.db, [out, inn])).duplicates], [2]);
+
+    s = await setup();
+    await processSmsBatch(s.db, [
+      { id: 'cc1', address: 'AX-ICICIT-S', body: 'INR 300.00 spent using ICICI Bank Card XX5566 on 20-Dec-26 on AMAZON PAY. Avl Limit: INR 48,501.00.', date: T },
+      { id: 'cc2', address: 'JK-IOBCHN-S', body: 'Your a/c XXXXX27 debited for Rs. 300.00 on 2026-12-26 towards ICICI Credit Card XX5566 payment, ref 672427567612.-IOB', date: T + 864e5 },
+    ]);
+    const p = { from: dayjs('2026-12-01').valueOf(), to: dayjs('2027-01-01').valueOf() };
+    eq('card spend 300, card bill 300 paid from IOB: card back to 0, IOB 700', [(await s.bal())['ICICI Card'], (await s.bal()).IOB], [0, 700]);
+    eq('…reports count the spend once (300, not 600)', (await summary(s.db, p.from, p.to)).expense, 300);
+    const s2 = await setup();
+    await deleteAccountWith(s2.db, s2.card, { kind: 'deleteTxns' });
+    await processSmsBatch(s2.db, [{ id: 'cc3', address: 'JK-IOBCHN-S', body: 'Your a/c XXXXX27 debited for Rs. 300.00 on 2026-12-26 towards ICICI Credit Card XX5566 payment, ref 672427567614.-IOB', date: T }]);
+    eq('…no card account tracked: the bill stays an expense', (await listTxns(s2.db)).map((x) => x.type), ['expense']);
+  }
+
+  section('bank SMS pays a bill / EMI, own transfers become one transfer');
+  {
+    const fresh2 = async () => {
+      const db = await freshDb();
+      useSettings.setState({ smsEnabled: true, smsAutoImport: true, smsSenderMode: 'all', smsSenders: [], smsBlocked: [], smsAutoCreateAccounts: true, smsNotify: false, lendSkipped: [] });
+      return db;
+    };
+    let db = await fresh2();
+    await saveAccount(db, { name: 'ICICI', type: 'bank', last4: '710', opening_balance: 50000 });
+    const first = dayjs('2026-01-10T09:00').valueOf();
+    await saveBill(db, { kind: 'emi', title: 'Bike loan', amount: 5000, type: 'expense', frequency: 'monthly', first_due: first, tenure_months: 24, paid_count: 11, next_date: emiNextDate(first, 11) });
+    await processSmsBatch(db, [{ id: 'n1', address: 'JM-ICICIT-S', body: 'ICICI Bank Acc XX710 debited Rs. 5,000.00 on 10-Dec-26 InfoNACH*EDELWEISS FINANCE LOAN EMI.Avl Bal Rs. 45,000.00.', date: dayjs('2026-12-10T08:00').valueOf() }]);
+    let b = (await listRecurring(db))[0];
+    eq('EMI NACH debit SMS on the due date: EMI 12 paid, next 10 Jan (no Mark paid tap)', [b.paid_count, dayjs(b.next_date).format('YYYY-MM-DD'), (await listTxns(db)).length], [12, '2027-01-10', 1]);
+    eq('…the SMS entry gets the bill category and name', (await listTxns(db))[0].merchant != null, true);
+
+    db = await fresh2();
+    const due = dayjs('2026-12-10T09:00').valueOf();
+    await saveBill(db, { kind: 'emi', title: 'Bike loan', amount: 5000, type: 'expense', frequency: 'monthly', next_date: due, tenure_months: 12, paid_count: 3, first_due: dayjs('2026-09-10T09:00').valueOf() });
+    await processSmsBatch(db, [{ id: 'z1', address: 'AD-HDFCBK-S', body: 'Sent Rs.5000.00 From HDFC Bank A/C *4321 To RAVI KUMAR On 09/12/26 Ref 435678901277', date: due - 864e5 }]);
+    eq('…₹5000 to a friend near the EMI date: EMI not marked paid', (await listRecurring(db))[0].paid_count, 3);
+    await saveBill(db, { title: 'Netflix', amount: 199, type: 'expense', frequency: 'monthly', next_date: dayjs('2026-12-24T09:00').valueOf() });
+    await processSmsBatch(db, [{ id: 'z2', address: 'AD-HDFCBK-S', body: 'Sent Rs.199.00 From HDFC Bank A/C *4321 To NETFLIX On 24/12/26 Ref 435678901278', date: dayjs('2026-12-24T07:00').valueOf() }]);
+    eq('…a bill named in the SMS (Netflix) is marked paid', dayjs((await listRecurring(db)).find((x) => x.title === 'Netflix')!.next_date).format('YYYY-MM-DD'), '2027-01-24');
+
+    db = await fresh2();
+    await saveAccount(db, { name: 'IOB', type: 'bank', last4: '27', opening_balance: 1000 });
+    await saveAccount(db, { name: 'SBI', type: 'bank', last4: '9876', opening_balance: 1000 });
+    const T = dayjs('2026-12-26T15:00').valueOf();
+    const r = await processSmsBatch(db, [
+      { id: 's1', address: 'JK-IOBCHN-S', body: 'Your a/c XXXXX27 debited for payee PRAVEEN for Rs. 500.00 on 2026-12-26, ref 672427567621.-IOB', date: T },
+      { id: 's2', address: 'VM-SBIUPI-S', body: 'Dear UPI user A/C X9876 credited by 500.0 on date 26Dec26 trf from PRAVEEN Refno 435512345621. -SBI', date: T + 40e3 },
+    ]);
+    const p = { from: dayjs('2026-12-01').valueOf(), to: dayjs('2027-01-01').valueOf() };
+    const bal = async () => Object.fromEntries((await listAccounts(db)).map((a) => [a.name, a.balance]));
+    eq('own UPI transfer not typed (debit to PRAVEEN, credit from PRAVEEN): one transfer', [(await listTxns(db)).map((x) => x.type), r.added, r.matched], [['transfer'], 1, 1]);
+    eq('…reports: no spend, no income; IOB 500 / SBI 1500', [(await summary(db, p.from, p.to)).expense, (await summary(db, p.from, p.to)).income, (await bal()).IOB, (await bal()).SBI], [0, 0, 500, 1500]);
+    await processSmsBatch(db, [
+      { id: 's3', address: 'JK-IOBCHN-S', body: 'Your a/c XXXXX27 debited for payee RAVI for Rs. 200.00 on 2026-12-26, ref 672427567622.-IOB', date: T + 600e3 },
+      { id: 's4', address: 'VM-SBIUPI-S', body: 'Dear UPI user A/C X9876 credited by 200.0 on date 26Dec26 trf from KUMAR Refno 435512345622. -SBI', date: T + 620e3 },
+    ]);
+    eq('…different people, same amount: not merged', (await listTxns(db)).filter((x) => x.amount === 200).map((x) => x.type).sort(), ['expense', 'income']);
+
+    db = await fresh2();
+    const f3 = dayjs('2026-01-10T09:00').valueOf();
+    await saveBill(db, { kind: 'emi', title: 'Car loan', amount: 9000, type: 'expense', frequency: 'monthly', first_due: f3, tenure_months: 60, paid_count: 11, next_date: emiNextDate(f3, 11), loan_amount: 400000, interest_rate: 9.5, remind_minute: 630 });
+    const bk = await exportAll(db);
+    const db2 = await fresh2();
+    await importAll(db2, bk);
+    const rb = (await listRecurring(db2))[0];
+    eq('backup → restore keeps the EMI details', [rb.kind, rb.tenure_months, rb.paid_count, rb.loan_amount, rb.interest_rate, rb.remind_minute], ['emi', 60, 11, 400000, 9.5, 630]);
+  }
+
+  section('loan EMI: maths');
+  {
+    eq('₹1,00,000 at 10% for 12 months → EMI 8,791.59', emiFor(100000, 10, 12), 8791.59);
+    eq('0% → loan / months', emiFor(36000, 0, 36), 1000);
+    eq('rate worked out from the EMI', rateForEmi(100000, 8791.59, 12), 10);
+    eq('nothing left after the last EMI', outstandingAfter(100000, 10, 8791.59, 12), 0);
+    eq('principal left after 6 EMIs', outstandingAfter(100000, 10, 8791.59, 6), 51244.56);
+    const li = loanInfo({ emi: 8791.59, months: 12, paid: 4, principal: 100000, yearlyRate: 10 });
+    eq('card: total cost, interest, done / left, paid, still to pay', [li.totalCost, li.totalInterest, li.paid, li.left, li.paidSoFar, li.remaining], [105499.08, 5499.08, 4, 8, 35166.36, 70332.72]);
+    eq('tenure text', [tenureText(36), tenureText(18), tenureText(12), tenureText(7)], ['3 years', '1 year 6 months', '1 year', '7 months']);
+    eq('EMIs due till today from the first EMI date', [emisDueBy(dayjs('2026-01-05').valueOf(), dayjs('2026-12-27').valueOf()), emisDueBy(dayjs('2026-01-28').valueOf(), dayjs('2026-12-27').valueOf())], [12, 11]);
+    eq('next EMI date keeps the day (31st)', dayjs(emiNextDate(dayjs('2026-01-31T09:00').valueOf(), 1)).format('YYYY-MM-DD'), '2026-02-28');
+    eq('…and goes back to the 31st', dayjs(emiNextDate(dayjs('2026-01-31T09:00').valueOf(), 2)).format('YYYY-MM-DD'), '2026-03-31');
+    eq('reminder at the time picked: 1 day before at 10:30 AM', dayjs(billRemindAt(dayjs('2027-01-05T09:00').valueOf(), 1, 630)).format('YYYY-MM-DD HH:mm'), '2027-01-04 10:30');
+    eq('…default 9:00 AM', dayjs(billRemindAt(dayjs('2027-01-05T00:00').valueOf(), 0, null)).format('HH:mm'), '09:00');
+  }
+
+  section('loan EMI: reminders, mark paid, close');
+  {
+    const db = await freshDb();
+    const acc = await saveAccount(db, { name: 'HDFC', type: 'bank' });
+    const first = dayjs('2025-01-05T09:00').valueOf();
+    const id = await saveBill(db, { kind: 'emi', title: 'Bike loan', amount: 3000, type: 'expense', account_id: acc, frequency: 'monthly', first_due: first, tenure_months: 24, paid_count: 22, next_date: emiNextDate(first, 22), loan_amount: 60000, interest_rate: 18, remind_minute: 630 });
+    let b = (await listRecurring(db)).find((x) => x.id === id)!;
+    eq('saved: next EMI = 23rd one (Nov 2026), due day 5, 10:30 reminder', [dayjs(b.next_date).format('YYYY-MM-DD'), b.due_day, b.remind_minute, b.paid_count, b.kind], ['2026-11-05', 5, 630, 22, 'emi']);
+    let r = await markRecurringPaid(db, b, dayjs('2026-11-05T10:00').valueOf());
+    b = (await listRecurring(db)).find((x) => x.id === id)!;
+    eq('mark paid → 23 of 24, next 5 Dec', [r.paid, r.closed, dayjs(b.next_date).format('YYYY-MM-DD')], [23, false, '2026-12-05']);
+    eq('…expense added with "EMI 23 of 24"', (await listTxns(db)).map((x) => [x.amount, x.note]), [[3000, 'Bike loan · EMI 23 of 24']]);
+    r = await markRecurringPaid(db, b, dayjs('2026-12-05T10:00').valueOf());
+    b = (await listRecurring(db)).find((x) => x.id === id)!;
+    eq('last EMI → loan closed, no more reminders', [r.paid, r.closed, b.active], [24, true, 0]);
+
+    // auto-add EMI: catches up the months passed, stops at the tenure
+    const db2 = await freshDb();
+    const f2 = dayjs().subtract(5, 'month').startOf('day').hour(9).valueOf();
+    const id2 = await saveBill(db2, { kind: 'emi', title: 'Mobile EMI', amount: 1500, type: 'expense', frequency: 'monthly', first_due: f2, tenure_months: 3, paid_count: 0, next_date: f2, auto_add: 1 });
+    await processDueRecurring(db2);
+    const b2 = (await listRecurring(db2)).find((x) => x.id === id2)!;
+    eq('auto-add EMI 5 months late, 3-month loan: 3 added, closed', [(await listTxns(db2)).length, b2.paid_count, b2.active], [3, 3, 0]);
+
+    // bill paid, its bank SMS already in Activity: use it, not twice
+    const db3 = await freshDb();
+    useSettings.setState({ smsEnabled: true, smsAutoImport: true, smsSenderMode: 'all', smsSenders: [], smsBlocked: [], smsAutoCreateAccounts: true, smsNotify: false });
+    const due = dayjs('2026-12-24T09:00').valueOf();
+    await processSmsBatch(db3, [{ id: 'nf', address: 'AD-HDFCBK-S', body: 'Sent Rs.199.00 From HDFC Bank A/C *4321 To NETFLIX On 24/12/26 Ref 435678901299', date: due + 3600e3 }]);
+    const ent = (await listCategories(db3, 'expense')).find((c) => c.name === 'Entertainment' || c.name === 'Subscriptions')?.id ?? null;
+    const bid = await saveBill(db3, { title: 'Netflix', amount: 199, type: 'expense', frequency: 'monthly', next_date: due, category_id: ent });
+    const bill = (await listRecurring(db3)).find((x) => x.id === bid)!;
+    const twins = await findBillTwins(db3, bill, dayjs('2026-12-26').valueOf());
+    eq('Mark paid: the ₹199 bank SMS entry is offered', twins.map((x) => x.amount), [199]);
+    await markRecurringPaid(db3, bill, dayjs('2026-12-26').valueOf(), { fromTxnId: twins[0].id });
+    eq('…"Use that entry": still one entry, with the bill category', [(await listTxns(db3)).length, (await getTxn(db3, twins[0].id))?.category_id], [1, ent]);
+    // auto-add bill on a date its bank SMS already covers: not added again
+    const db4 = await freshDb();
+    const d4 = dayjs().subtract(1, 'day').startOf('day').hour(9).valueOf();
+    await processSmsBatch(db4, [{ id: 'nf2', address: 'AD-HDFCBK-S', body: `Sent Rs.199.00 From HDFC Bank A/C *4321 To NETFLIX On ${dayjs(d4).format('DD/MM/YY')} Ref 435678901298`, date: d4 + 3600e3 }]);
+    await saveBill(db4, { title: 'Netflix', amount: 199, type: 'expense', frequency: 'monthly', next_date: d4, auto_add: 1 });
+    eq('auto-add bill whose bank SMS is in Activity: not added twice', [await processDueRecurring(db4), (await listTxns(db4)).length], [0, 1]);
+  }
+
+  section('auto-debit alerts: paid, and closed by the debit SMS');
+  {
+    const db = await freshDb();
+    useSettings.setState({ smsEnabled: true, smsAutoImport: true, smsSenderMode: 'all', smsSenders: [], smsBlocked: [], smsAutoCreateAccounts: true, smsNotify: false });
+    const alert = { id: 'up1', address: 'BV-IOBCHN-S', body: 'UPI AutoPay Alert: 139.00 will be deducted from your a/c XXXXX27 on 24-12-2026 towards NETFLIX for mandate UMN xyz. -IOB', date: dayjs('2026-12-22T10:00').valueOf() };
+    eq('alert → Upcoming', (await processSmsBatch(db, [alert])).upcoming, 1);
+    const paid = { id: 'up2', address: 'JK-IOBCHN-S', body: 'Your a/c XXXXX27 debited for payee NETFLIX for Rs. 139.00 on 2026-12-24, ref 600012345678.-IOB', date: dayjs('2026-12-24T06:00').valueOf() };
+    await processSmsBatch(db, [paid]);
+    eq('the debit SMS closes the alert (off Home / Upcoming)', [(await listSms(db, ['upcoming'])).length, (await listTxns(db)).length], [0, 1]);
+
+    const db2 = await freshDb();
+    await processSmsBatch(db2, [alert]);
+    const up = (await listSms(db2, ['upcoming']))[0];
+    const m = await markUpcomingPaid(db2, up, dayjs('2026-12-24T12:00').valueOf());
+    eq('"Paid" on the alert → expense added, alert closed', [m.linked, (await listTxns(db2)).map((x) => [x.amount, x.merchant]), (await listSms(db2, ['upcoming'])).length], [false, [[139, 'Netflix']], 0]);
+    eq('…the debit SMS read later links to it (not twice)', [(await processSmsBatch(db2, [paid])).matched, (await listTxns(db2)).length], [1, 1]);
   }
 
   section('reset app');

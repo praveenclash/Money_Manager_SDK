@@ -1,7 +1,7 @@
 import type { SQLiteDatabase } from 'expo-sqlite';
 import { randomUUID } from 'expo-crypto';
 
-const DB_VERSION = 10;
+const DB_VERSION = 11;
 
 /** v2: savings goals, account order, and ids of sheet rows the user deleted (so a refresh does not bring them back). */
 const SCHEMA_V2 = `
@@ -457,6 +457,25 @@ async function migrateV10(db: SQLiteDatabase) {
   CREATE INDEX IF NOT EXISTS idx_attachments_txn ON attachments(txn_id);`);
 }
 
+/**
+ * v11: a bill can be a loan EMI: loan amount, yearly interest %, tenure in months, EMIs paid so far, first EMI date.
+ * Months done / left, total cost and interest are worked out from these (src/lib/emi.ts).
+ */
+async function migrateV11(db: SQLiteDatabase) {
+  const cols = (await db.getAllAsync<{ name: string }>('PRAGMA table_info(recurring)')).map((c) => c.name);
+  const add = async (name: string, def: string) => {
+    if (!cols.includes(name)) await db.execAsync(`ALTER TABLE recurring ADD COLUMN ${name} ${def}`);
+  };
+  await add('kind', "TEXT NOT NULL DEFAULT 'bill'");
+  await add('loan_amount', 'REAL');
+  await add('interest_rate', 'REAL');
+  await add('tenure_months', 'INTEGER');
+  await add('paid_count', 'INTEGER NOT NULL DEFAULT 0');
+  await add('first_due', 'INTEGER');
+  // reminder time of day in minutes (540 = 9:00 AM)
+  await add('remind_minute', 'INTEGER NOT NULL DEFAULT 540');
+}
+
 export async function migrateDb(db: SQLiteDatabase) {
   const row = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
   const current = row?.user_version ?? 0;
@@ -481,6 +500,7 @@ export async function migrateDb(db: SQLiteDatabase) {
   if (current < 8) await migrateV8(db);
   if (current < 9) await migrateV9(db);
   if (current < 10) await migrateV10(db);
+  if (current < 11) await migrateV11(db);
 
   await db.execAsync(`PRAGMA user_version = ${DB_VERSION}`);
 }

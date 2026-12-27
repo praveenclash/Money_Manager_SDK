@@ -10,22 +10,29 @@ import {
   findAccountByTail,
   insertSms,
   listCategories,
+  listRecurring,
   saveAccount,
   saveTxn,
   setSmsStatus,
   smsExists,
   updateAccountSmsBalance,
   findSmsMatches,
+  findSmsTwins,
   linkSmsToTxn,
   openLendings,
   receiveLendingTxn,
   applySmsRepayments,
+  findLendRowForSms,
+  findTransferForSms,
+  linkLendRowToSms,
   type AutoRepayment,
+  smsEntriesToTransfer,
   type TxnInput,
 } from '@/db/repo';
-import { pickLending } from './lendMatch';
+import { personIn, pickLending } from './lendMatch';
 import { syncLendReminder } from './notify';
-import type { SmsMessage } from '@/db/types';
+import { markRecurringPaid } from './recurring';
+import type { SmsMessage, Transaction } from '@/db/types';
 import { getSettings, type Settings, type SmsSenderRule } from '@/store/settings';
 import { bumpData } from '@/store/dataVersion';
 
@@ -205,13 +212,28 @@ export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: 
         balance: t.balance,
         ...(t.currency ? { currency: t.currency } : {}),
       };
+      // Card bill paid from a bank account: the money moves bank → card (the card's own spends are the expenses),
+      // so the card's balance comes back to 0 and reports do not count the bill and its spends twice.
+      const cardTo = type === 'expense' && accountId ? await cardPaymentTarget(db, sms.body, accountId) : null;
+      if (cardTo) {
+        draft.type = 'transfer';
+        draft.to_account_id = cardTo;
+        draft.category_id = null;
+        draft.merchant = draft.merchant ?? 'Credit card bill';
+      }
+      const kind = draft.type;
 
       // Already added by hand? Link the SMS to that entry instead of adding it twice.
-      const matches = await findSmsMatches(db, { type, amount: t.amount, date: when, account_id: accountId });
+      const matches = await findSmsMatches(db, { type: kind, amount: t.amount, date: when, account_id: accountId });
       if (matches.length === 1) {
         const m = matches[0];
         await linkSmsToTxn(db, m.id, id, { account_id: accountId, merchant: t.merchant, category_id: draft.category_id, payment_mode: t.mode });
         await insertSms(db, { id, sms_id: sms.id, address: sms.address, body: sms.body, date: when, status: 'imported', parsed: JSON.stringify({ ...draft, matched: true }), txn_id: m.id });
+        if (type === 'expense') {
+          await resolveUpcoming(db, { amount: t.amount, date: when, accountTail: t.accountTail }, m.id);
+          // a bill's own "Mark paid" / auto-added entry is not a second payment of it
+          if (m.source !== 'recurring') await payBillFromSms(db, { amount: t.amount, date: when, text: `${t.merchant ?? ''} ${sms.body}` }, m.id);
+        }
         res.matched++;
         res.matchedTxns.push({ id: m.id, amount: t.amount, type, merchant: m.merchant ?? t.merchant });
         continue;
@@ -219,6 +241,27 @@ export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: 
       if (matches.length > 1) {
         // can't tell which one: ask in Review
         draft.dupOf = matches.map((x) => x.id);
+      }
+      // A money reminder typed by hand on another account (e.g. Cash) for this UPI payment / money back: the SMS
+      // names the person, so it is that entry. It moves to the bank account instead of the money counting twice.
+      if (!matches.length && kind !== 'transfer') {
+        const lendRow = await findLendRowForSms(db, { type, amount: t.amount, date: when, text: `${t.merchant ?? ''} ${sms.body}` });
+        if (lendRow) {
+          await linkLendRowToSms(db, lendRow, id, accountId);
+          await insertSms(db, { id, sms_id: sms.id, address: sms.address, body: sms.body, date: when, status: 'imported', parsed: JSON.stringify({ ...draft, matched: true }), txn_id: lendRow.id });
+          res.matched++;
+          res.matchedTxns.push({ id: lendRow.id, amount: t.amount, type, merchant: lendRow.merchant ?? t.merchant });
+          continue;
+        }
+        // A transfer between your own accounts typed by hand: this is its debit (from) or credit (to) SMS.
+        const tr = accountId ? await findTransferForSms(db, { type, amount: t.amount, date: when, account_id: accountId }) : null;
+        if (tr) {
+          if (type === 'expense') await linkSmsToTxn(db, tr.id, id);
+          await insertSms(db, { id, sms_id: sms.id, address: sms.address, body: sms.body, date: when, status: 'imported', parsed: JSON.stringify({ ...draft, matched: true }), txn_id: tr.id });
+          res.matched++;
+          res.matchedTxns.push({ id: tr.id, amount: t.amount, type: 'transfer', merchant: tr.merchant ?? t.merchant });
+          continue;
+        }
       }
 
       // A friend paying back a money reminder (name in the SMS, not more than is due): count it there, not as income.
@@ -237,8 +280,20 @@ export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: 
       if (autoAdd && !draft.dupOf) {
         const txnId = await saveTxn(db, draft, { silent: true });
         await insertSms(db, { id, sms_id: sms.id, address: sms.address, body: sms.body, date: when, status: 'imported', parsed: JSON.stringify(draft), txn_id: txnId });
+        // the "will be debited" alert for this money is done: off Home / the Upcoming tab
+        if (kind === 'expense') {
+          await resolveUpcoming(db, { amount: t.amount, date: when, accountTail: t.accountTail }, txnId);
+          await payBillFromSms(db, { amount: t.amount, date: when, text: `${t.merchant ?? ''} ${sms.body}` }, txnId);
+        }
+        // the other side of a move between your own accounts (its SMS already read): one transfer, not spend + income
+        const merged = kind === 'expense' || kind === 'income' ? await mergeSelfTransfer(db, txnId) : null;
+        if (merged) {
+          res.matched++;
+          res.matchedTxns.push({ id: merged, amount: t.amount, type: 'transfer', merchant: t.merchant });
+          continue;
+        }
         res.added++;
-        res.addedTxns.push({ id: txnId, amount: t.amount, type, merchant: t.merchant });
+        res.addedTxns.push({ id: txnId, amount: t.amount, type: kind, merchant: t.merchant });
       } else {
         await insertSms(db, { id, sms_id: sms.id, address: sms.address, body: sms.body, date: when, status: 'pending', parsed: JSON.stringify(draft), txn_id: null });
         res.pending++;
@@ -285,6 +340,14 @@ export async function acceptPendingSms(
   if (!opts.addNew) {
     const matches = await findSmsMatches(db, { type: draft.type, amount: draft.amount, date: draft.date, account_id: draft.account_id });
     if (matches.length === 1) return { id: await linkPendingSms(db, msg, matches[0].id), linked: true };
+    if (!matches.length) {
+      const lendRow = await findLendRowForSms(db, { type: draft.type, amount: draft.amount, date: draft.date, text: `${draft.merchant ?? ''} ${msg.body}` });
+      if (lendRow) {
+        await linkLendRowToSms(db, lendRow, msg.id, draft.account_id ?? null);
+        await setSmsStatus(db, msg.id, 'imported', lendRow.id);
+        return { id: lendRow.id, linked: true };
+      }
+    }
   }
   // a friend paying back a money reminder: counted there, as a new credit SMS would be
   if (draft.type === 'income' && draft.account_id) {
@@ -337,6 +400,130 @@ export async function acceptAllPending(db: SQLiteDatabase, list: SmsMessage[]) {
     }
   }
   return { added, linked, skipped, repaid };
+}
+
+/* ------------------------------------------------------------------ */
+/* Upcoming auto-debit alerts ("will be debited on …")                  */
+/* ------------------------------------------------------------------ */
+
+const DAY = 864e5;
+
+/** A bank debit that pays a credit card bill ("towards ICICI Credit Card XX5566 payment", CRED). */
+const CARD_PAY_RE = /\bcredit\s*card\b[^.]{0,40}\b(?:payment|bill|dues?)\b|\b(?:payment|bill|dues?)\b[^.]{0,30}\bcredit\s*card\b|\bcc\s*(?:payment|bill)\b|\bcred\s*club\b/i;
+
+/**
+ * The card account a bank debit pays, if it is a card bill payment: the card whose last digits are in the SMS,
+ * else the only card account. Null when the money did not leave a bank / wallet, or no card account is tracked.
+ */
+export async function cardPaymentTarget(db: SQLiteDatabase, body: string, fromAccountId: string): Promise<string | null> {
+  if (!CARD_PAY_RE.test(body)) return null;
+  const accs = await db.getAllAsync<{ id: string; type: string; last4: string | null }>('SELECT id, type, last4 FROM accounts WHERE archived = 0');
+  const from = accs.find((a) => a.id === fromAccountId);
+  if (!from || from.type === 'card') return null;
+  const cards = accs.filter((a) => a.type === 'card');
+  if (!cards.length) return null;
+  const digits = [...body.matchAll(/card[^0-9]{0,24}?(\d{4,})\b/gi)].map((m) => m[1].slice(-4));
+  const hit = cards.find((c) => c.last4 && digits.some((d) => d.endsWith(c.last4!.slice(-4)) || c.last4!.endsWith(d)));
+  return hit?.id ?? (cards.length === 1 ? cards[0].id : null);
+}
+
+/**
+ * A debit that pays an upcoming auto-debit alert (same amount, around its due date, same account digits):
+ * the alert is marked done so it leaves Home and the Upcoming tab. Returns the alert's id, if any.
+ */
+export async function resolveUpcoming(db: SQLiteDatabase, d: { amount: number; date: number; accountTail?: string }, txnId: string) {
+  const list = await db.getAllAsync<SmsMessage>("SELECT * FROM sms_messages WHERE status = 'upcoming' ORDER BY date");
+  for (const m of list) {
+    const u = JSON.parse(m.parsed ?? '{}') as UpcomingInfo;
+    const due = u.dueDate ?? m.date;
+    if (Math.abs((u.amount ?? 0) - d.amount) > 0.005) continue;
+    if (d.date < due - 5 * DAY || d.date > due + 5 * DAY) continue;
+    if (u.accountTail && d.accountTail && !u.accountTail.endsWith(d.accountTail) && !d.accountTail.endsWith(u.accountTail)) continue;
+    await setSmsStatus(db, m.id, 'imported', txnId);
+    return m.id;
+  }
+  return null;
+}
+
+/**
+ * Money moved between your own accounts by UPI / NEFT (IOB → SBI): the debit SMS of one and the credit SMS of the
+ * other, same amount within an hour, and the payee of one is the payer of the other (your own name). The two
+ * entries become one transfer, so reports do not count it as spending and income. Returns the transfer's id.
+ */
+export async function mergeSelfTransfer(db: SQLiteDatabase, txnId: string): Promise<string | null> {
+  const me = await db.getFirstAsync<Transaction & { body: string | null }>(
+    'SELECT t.*, s.body FROM transactions t LEFT JOIN sms_messages s ON s.id = t.sms_hash WHERE t.id = ?',
+    [txnId],
+  );
+  if (!me || !me.account_id || !me.sms_hash || me.lending_id || (me.type !== 'expense' && me.type !== 'income')) return null;
+  const other = me.type === 'expense' ? 'income' : 'expense';
+  const cands = await db.getAllAsync<Transaction & { body: string | null }>(
+    `SELECT t.*, s.body FROM transactions t LEFT JOIN sms_messages s ON s.id = t.sms_hash
+     WHERE t.type = ? AND t.sms_hash IS NOT NULL AND t.lending_id IS NULL AND t.account_id IS NOT NULL AND t.account_id != ?
+       AND ABS(t.amount - ?) < 0.005 AND ABS(t.date - ?) <= 3600000 ORDER BY ABS(t.date - ?) LIMIT 3`,
+    [other, me.account_id, me.amount, me.date, me.date],
+  );
+  const named = (a: { merchant: string | null }, b: { merchant: string | null; body: string | null }) => !!a.merchant && personIn(a.merchant, `${b.merchant ?? ''} ${b.body ?? ''}`);
+  const hit = cands.find((c) => named(me, c) || named(c, me));
+  if (!hit) return null;
+  const out = me.type === 'expense' ? me : hit;
+  const inn = me.type === 'expense' ? hit : me;
+  return smsEntriesToTransfer(db, { outId: out.id, inId: inn.id, from: out.account_id!, to: inn.account_id!, note: 'Own accounts (bank SMS)' });
+}
+
+/** Words that say a debit is a repeating payment (EMI / loan / mandate). */
+const REPEAT_PAY_RE = /\b(?:emi|loan|nach|e?ach|ecs|auto\s*-?pay|mandate|standing instruction|si)\b|infonach/i;
+const GENERIC_TITLE = new Set(['loan', 'emi', 'bill', 'bills', 'monthly', 'payment', 'the', 'for', 'and', 'my', 'new', 'home', 'card']);
+
+/**
+ * A bank debit that pays a bill / EMI on its due date (same amount, within 5 days, and the SMS says EMI / loan /
+ * NACH / AutoPay or names the bill): that bill is marked paid with this entry, so the EMI count moves on and the next
+ * month's reminder is set without tapping "Mark paid". Returns the bill's title, if any.
+ */
+export async function payBillFromSms(db: SQLiteDatabase, d: { amount: number; date: number; text: string }, txnId: string): Promise<string | null> {
+  const bills = await listRecurring(db);
+  const text = d.text.toLowerCase();
+  for (const b of bills) {
+    if (!b.active || b.type !== 'expense' || Math.abs(b.amount - d.amount) > 0.005) continue;
+    if (d.date < b.next_date - 5 * DAY || d.date > b.next_date + 5 * DAY) continue;
+    const named = b.title
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .some((w) => w.length >= 3 && !GENERIC_TITLE.has(w) && text.includes(w));
+    if (!named && !REPEAT_PAY_RE.test(d.text)) continue;
+    await markRecurringPaid(db, b, d.date, { fromTxnId: txnId });
+    return b.title;
+  }
+  return null;
+}
+
+/**
+ * "Paid" on an auto-debit alert:the bank-SMS entry of that debit if one is there (same amount around the due
+ * date), else a new expense (the debit SMS that comes later links to it instead of adding it again).
+ */
+export async function markUpcomingPaid(db: SQLiteDatabase, msg: SmsMessage, now = Date.now()): Promise<{ id: string; linked: boolean }> {
+  const u = JSON.parse(msg.parsed ?? '{}') as UpcomingInfo;
+  const when = Math.min(now, u.dueDate ?? msg.date);
+  const twin = (await findSmsTwins(db, { type: 'expense', amount: u.amount, date: when }))[0];
+  if (twin) {
+    await setSmsStatus(db, msg.id, 'imported', twin.id);
+    return { id: twin.id, linked: true };
+  }
+  const account = u.accountTail ? await findAccountByTail(db, u.accountTail) : null;
+  const categories = await listCategories(db);
+  const id = await saveTxn(db, {
+    type: 'expense',
+    amount: u.amount,
+    account_id: account?.id ?? null,
+    category_id: await guessCategory(db, categories, 'expense', u.merchant, msg.body),
+    date: when,
+    merchant: u.merchant ?? null,
+    note: 'Auto-debit',
+    payment_mode: 'upi',
+    source: 'manual',
+  });
+  await setSmsStatus(db, msg.id, 'imported', id);
+  return { id, linked: false };
 }
 
 /* ------------------------------------------------------------------ */
