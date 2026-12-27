@@ -97,7 +97,7 @@ export default function Lent() {
             const u = await unlinkRepayment(db, r.id);
             if (!u) return;
             // the income stays: never match it to this reminder again
-            if (u.keptId) await setSetting(db, 'lendSkipped', [...lendSkipped, `${l.id}:${u.keptId}`].slice(-300));
+            if (u.keptId) await setSetting(db, 'lendSkipped', [...lendSkipped, `${l.id}:${u.keptId}`, `*:${u.keptId}`].slice(-300));
             await syncReminder(db, l.id);
             toast(`${fmt(r.amount)} is due again`);
           },
@@ -223,7 +223,9 @@ export default function Lent() {
           style: 'destructive',
           onPress: async () => {
             await cancelNotification(l.notification_id);
-            const { kept } = await deleteLending(db, l.id);
+            const { kept, incomeIds } = await deleteLending(db, l.id);
+            // its bank-SMS money back is income now: not moved onto another reminder of this person by itself
+            if (incomeIds.length) await setSetting(db, 'lendSkipped', [...lendSkipped, ...incomeIds.map((x) => `*:${x}`)].slice(-300));
             setDraft(null);
             toast(kept ? `Reminder deleted · ${kept} bank SMS entr${kept === 1 ? 'y' : 'ies'} kept in Activity` : 'Reminder deleted');
           },
@@ -239,7 +241,7 @@ export default function Lent() {
         onPress: async () => {
           const kept = await reopenLending(db, l.id);
           // those incomes are not this money back: no "Money back?" for them again
-          if (kept.length) await setSetting(db, 'lendSkipped', [...lendSkipped, ...kept.map((x) => `${l.id}:${x}`)].slice(-300));
+          if (kept.length) await setSetting(db, 'lendSkipped', [...lendSkipped, ...kept.flatMap((x) => [`${l.id}:${x}`, `*:${x}`])].slice(-300));
           await syncReminder(db, l.id);
           toast('Due again');
         },

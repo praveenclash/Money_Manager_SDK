@@ -1170,6 +1170,24 @@ async function main() {
     );
   }
 
+  section('money back taken off a reminder is not moved onto another one by itself');
+  {
+    const db = await freshDb();
+    useSettings.setState({ smsEnabled: true, smsAutoImport: true, smsSenderMode: 'all', smsSenders: [], smsBlocked: [], smsAutoCreateAccounts: true, smsNotify: false, lendSkipped: [] });
+    await saveAccount(db, { name: 'IOB', type: 'bank', last4: '27', opening_balance: 1000 });
+    const T = dayjs('2026-12-10T10:00').valueOf();
+    const a = await saveLending(db, { person: 'Gokul Nath', amount: 300, account_id: null, lent_on: T - 5 * 864e5, remind_at: null });
+    const b = await saveLending(db, { person: 'Gokul Nath', amount: 500, account_id: null, lent_on: T - 864e5, remind_at: null });
+    await processSmsBatch(db, [{ id: 'g1', address: 'JK-IOBCHN-S', body: 'Your a/c no. XXXXX27 is credited by Rs.200.00 on 2026-12-10 10:00:00.000  from GOKUL NATH-gokul@okaxis(UPI Ref no 635994968091)- IOB', date: T }]);
+    eq('₹200 back counted on the older reminder', (await listLendings(db)).find((l) => l.id === a)?.returned, 200);
+    const { incomeIds } = await deleteLending(db, a);
+    // as the Money reminders screen does after Delete
+    useSettings.setState({ lendSkipped: incomeIds.map((x) => `*:${x}`) });
+    await processSmsBatch(db, []);
+    eq('…older reminder deleted: the ₹200 stays income, not moved onto the other one', [(await listLendings(db)).find((l) => l.id === b)?.returned, (await listTxns(db)).map((x) => x.type)], [0, ['income']]);
+    eq('…still offered as "Money back?" on the other one', (await repaymentCandidates(db, useSettings.getState().lendSkipped)).map((c) => c.lending_id), [b]);
+  }
+
   section('review mode (auto-add off): accepting an SMS does the same follow-ups');
   {
     const fresh4 = async () => {

@@ -71,6 +71,7 @@
     "lint": "expo lint",
     "test:senders": "node --no-warnings --import ./scripts/register-ts.mjs scripts/test-senders.ts",
     "test:app": "node --no-warnings --import ./scripts/register-ts.mjs scripts/test-app.ts",
+    "test:big": "node --no-warnings --import ./scripts/register-ts.mjs scripts/test-big.ts",
     "test": "npm run test:parser && npm run test:senders && npm run test:app"
   },
   "private": true

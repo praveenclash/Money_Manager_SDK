@@ -1138,7 +1138,11 @@ export type AutoRepayment = { id?: string; lendingId: string; amount: number; pe
  * hand stay "Money back?" suggestions. `skip` = "lendingId:txnId" pairs the user said are not it.
  */
 export async function applySmsRepayments(db: SQLiteDatabase, skip: string[] = []): Promise<AutoRepayment[]> {
-  const cands = (await repaymentCandidates(db, skip)).filter((c) => c.txn.sms_hash && c.txn.account_id).sort((a, b) => a.txn.date - b.txn.date);
+  // "*:<txnId>" = an income that was taken off a reminder (Not this / Mark not paid / Delete): never moved onto a
+  // reminder by itself again; it is still offered as "Money back?" so you can link it on purpose
+  const cands = (await repaymentCandidates(db, skip))
+    .filter((c) => c.txn.sms_hash && c.txn.account_id && !skip.includes(`*:${c.txn.id}`))
+    .sort((a, b) => a.txn.date - b.txn.date);
   const done: AutoRepayment[] = [];
   const used = new Set<string>();
   // a credit that fits two reminders goes to the older one (candidates list reminders oldest first; sort is stable)
@@ -1264,7 +1268,7 @@ export async function pruneAttachments(db: SQLiteDatabase): Promise<Set<string>>
 }
 
 /** Deletes the reminder and its transfer rows: balances go back to as if it never happened. */
-export async function deleteLending(db: SQLiteDatabase, id: string): Promise<{ kept: number }> {
+export async function deleteLending(db: SQLiteDatabase, id: string): Promise<{ kept: number; incomeIds: string[] }> {
   // Entries from a bank SMS really moved money: they stay as a plain expense / income (else the balance stops
   // matching the bank). Entries typed by hand go, as if the reminder never happened.
   const bank = await db.getAllAsync<Transaction>('SELECT * FROM transactions WHERE lending_id = ? AND sms_hash IS NOT NULL', [id]);
@@ -1289,7 +1293,8 @@ export async function deleteLending(db: SQLiteDatabase, id: string): Promise<{ k
     await db.runAsync('DELETE FROM lendings WHERE id = ?', [id]);
   });
   bumpData();
-  return { kept: bank.length };
+  // the money-back ones are now plain incomes: the caller keeps them off other reminders (lendSkipped "*:<id>")
+  return { kept: bank.length, incomeIds: bank.filter((r) => !(r.account_id && !r.to_account_id)).map((r) => r.id) };
 }
 
 /**
