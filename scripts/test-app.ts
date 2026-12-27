@@ -1059,6 +1059,7 @@ async function main() {
     await processSmsBatch(db, [{ id: 'n1', address: 'JM-ICICIT-S', body: 'ICICI Bank Acc XX710 debited Rs. 5,000.00 on 10-Dec-26 InfoNACH*EDELWEISS FINANCE LOAN EMI.Avl Bal Rs. 45,000.00.', date: dayjs('2026-12-10T08:00').valueOf() }]);
     let b = (await listRecurring(db))[0];
     eq('EMI NACH debit SMS on the due date: EMI 12 paid, next 10 Jan (no Mark paid tap)', [b.paid_count, dayjs(b.next_date).format('YYYY-MM-DD'), (await listTxns(db)).length], [12, '2027-01-10', 1]);
+    eq('…"Mark paid" for January on 12 Dec does not offer the December SMS entry again', (await findBillTwins(db, b, dayjs('2026-12-12T10:00').valueOf())).length, 0);
     eq('…the SMS entry gets the bill category and name', (await listTxns(db))[0].merchant != null, true);
 
     db = await fresh2();

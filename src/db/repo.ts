@@ -635,8 +635,11 @@ export async function saveRecurring(db: SQLiteDatabase, r: Partial<Recurring> & 
  * Bank-SMS expenses that may already be this bill's payment (same amount around the due date or today), so
  * "Mark paid" can use that entry instead of adding the money twice. Not money reminder rows.
  */
-export async function findBillTwins(db: SQLiteDatabase, r: Pick<Recurring, 'amount' | 'next_date' | 'type'>, now = Date.now()) {
-  const from = Math.min(r.next_date, now) - 3 * 864e5;
+export async function findBillTwins(db: SQLiteDatabase, r: Pick<Recurring, 'amount' | 'next_date' | 'type'> & Partial<Pick<Recurring, 'frequency'>>, now = Date.now()) {
+  // only this period: an entry from around the previous due date already paid the previous one
+  const unit = ({ daily: 'day', weekly: 'week', monthly: 'month', yearly: 'year' } as const)[r.frequency ?? 'monthly'];
+  const prevDue = dayjs(r.next_date).subtract(1, unit).valueOf();
+  const from = Math.max(Math.min(r.next_date, now) - 3 * 864e5, prevDue + 4 * 864e5);
   const to = Math.max(r.next_date, now) + 2 * 864e5;
   return db.getAllAsync<Transaction>(
     `SELECT * FROM transactions WHERE sms_hash IS NOT NULL AND type = ? AND lending_id IS NULL AND ABS(amount - ?) < 0.005 AND date BETWEEN ? AND ?
