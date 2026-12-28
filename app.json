@@ -12,6 +12,7 @@
       "bundleIdentifier": "com.moneymanager.app"
     },
     "android": {
+      "allowBackup": false,
       "package": "com.moneymanager.app",
       "adaptiveIcon": {
         "backgroundColor": "#219178",
@@ -33,6 +34,15 @@
       "expo-router",
       "expo-status-bar",
       "expo-sqlite",
+      "expo-secure-store",
+      ["expo-location", {
+        "locationWhenInUsePermission": "Find your city once to share it with the app admins at your request.",
+        "locationAlwaysAndWhenInUsePermission": false,
+        "locationAlwaysPermission": false,
+        "locationFullAccuracyPermission": false,
+        "motionUsagePermission": false,
+        "isIosReducedAccuracyByDefault": true
+      }],
       "expo-sharing",
       [
         "expo-image-picker",

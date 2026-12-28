@@ -23,6 +23,10 @@ export type Frequency = 'daily' | 'weekly' | 'monthly' | 'yearly';
 export type SmsStatus = 'pending' | 'imported' | 'ignored' | 'upcoming' | 'dismissed';
 
 export type Account = {
+  statement_day?: number;
+  payment_day?: number;
+  credit_limit?: number | null;
+  card_alerts?: number;
   id: string;
   name: string;
   type: AccountType;

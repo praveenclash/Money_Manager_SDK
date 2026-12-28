@@ -3,7 +3,7 @@ import { randomUUID } from 'expo-crypto';
 
 import { emiDueDate } from '../lib/emi';
 
-const DB_VERSION = 15;
+const DB_VERSION = 16;
 
 /** v2: savings goals, account order, and ids of sheet rows the user deleted (so a refresh does not bring them back). */
 const SCHEMA_V2 = `
@@ -569,6 +569,22 @@ async function upgrade(db: SQLiteDatabase, current: number) {
   if (current < 12) await migrateV12(db);
   if (current < 13) await migrateV13(db);
   if (current < 14) await migrateV14(db);
+  for (const [column, def] of Object.entries({
+    statement_day: 'INTEGER DEFAULT 7', payment_day: 'INTEGER DEFAULT 27',
+    credit_limit: 'REAL', card_alerts: 'INTEGER DEFAULT 0',
+  })) {
+    if (!(await has('accounts', column))) await db.execAsync(`ALTER TABLE accounts ADD COLUMN ${column} ${def}`);
+  }
+  await db.execAsync(`
+    CREATE TABLE IF NOT EXISTS card_events (
+      id TEXT PRIMARY KEY, account_id TEXT NOT NULL, kind TEXT NOT NULL, date INTEGER NOT NULL,
+      amount REAL NOT NULL, minimum REAL, due INTEGER, dismissed INTEGER DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS card_events_account ON card_events(account_id, date);
+    CREATE TRIGGER IF NOT EXISTS remove_card_events AFTER DELETE ON accounts BEGIN
+      DELETE FROM card_events WHERE account_id = OLD.id;
+    END;
+  `);
   if (!(await has('transactions', 'recurring_due'))) await db.execAsync('ALTER TABLE transactions ADD COLUMN recurring_due INTEGER');
   await backfillInstallments(db);
   await db.execAsync('CREATE UNIQUE INDEX IF NOT EXISTS idx_paid_occurrence ON transactions(recurring_id, recurring_due) WHERE recurring_due IS NOT NULL');

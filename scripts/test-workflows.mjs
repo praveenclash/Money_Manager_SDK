@@ -10,11 +10,14 @@ import * as C from '../src/lib/csv.ts';
 import * as B from '../src/lib/recurring.ts';
 import * as E from '../src/lib/emi.ts';
 import { classifySms } from '../src/lib/smsParser.ts';
-import { rangePeriod, spendingDaysLeft, trendPeriods } from '../src/lib/format.ts';
+import { monthPeriod, rangePeriod, spendingDaysLeft, trendPeriods } from '../src/lib/format.ts';
 import { restoreBackup } from '../src/lib/restore.ts';
 import { refreshAll } from '../src/lib/refresh.ts';
 import { useSettings } from '../src/store/settings.ts';
-import { sent, setPermission } from './shims/expo-notifications.mjs';
+import { scheduled, sent, setPermission } from './shims/expo-notifications.mjs';
+import { syncCardAlerts } from '../src/lib/notify.ts';
+import { saveCardSettings, loadCards } from '../src/lib/creditCard.ts';
+import { activityTotals, currentBalances } from '../src/lib/activityReport.ts';
 
 async function fresh() {
   const db = openTestDb();
@@ -30,6 +33,87 @@ const debit = { id: 'd1', address: 'JK-IOBCHN-S', body: 'Rs.2000.00 debited from
 const read = async db => (await R.listRecurring(db))[0];
 const pay = async db => B.markRecurringPaid(db, await read(db), now);
 const account = (db, name = 'Bank') => R.saveAccount(db, { name, last4: '0327' });
+
+test('Reports reconcile card EMIs, repayments, Pocket lending, budgets and salary-cycle CSV', async () => {
+  const db = await fresh();
+  const bank = await account(db);
+  const card = await R.saveAccount(db, { name: 'Card', type: 'card' });
+  const p = monthPeriod(dayjs('2027-01-06'), 25);
+  const date = dayjs('2027-01-03T12:00').valueOf();
+  const payDate = dayjs('2027-01-12T12:00').valueOf();
+  await R.saveBudget(db, null, 2000);
+  await R.saveTxn(db, { type: 'expense', account_id: card, date: p.from, amount: 700, merchant: 'Store', payment_mode: 'card' });
+  await R.saveTxn(db, { type: 'expense', account_id: bank, date: p.to, amount: 9000 });
+  await R.saveTxn(db, { type: 'transfer', account_id: bank, to_account_id: card, amount: 300, date: payDate });
+  const loanId = await B.saveBill(db, { ...loan, account_id: card, amount: 550, loan_amount: 1000, first_due: date, next_date: date });
+  await B.markRecurringPaid(db, await read(db), date);
+  await R.savePocket(db, { kind: 'in', amount: 1000, date });
+  await R.savePocket(db, { kind: 'in', amount: 80, date, account_id: bank });
+  const lending = await R.saveLending(db, { pocket: {}, account_id: null, amount: 400, person: 'Ravi', lent_on: date, remind_at: null });
+  await R.receiveLending(db, lending, 150, null, payDate);
+  await R.receiveLending(db, lending, 100, bank, payDate);
+  const [activity] = await activityTotals(db, [p]);
+  assert.deepEqual([activity.purchases, activity.repayments, activity.emi, activity.unsplit], [1250, 300, 550, 0]);
+  assert.equal(activity.principal + activity.interest, 550);
+  assert.ok(activity.interest > 0);
+  assert.deepEqual([activity.pocketIn, activity.pocketOut, activity.lent, activity.returned], [1150, 400, 400, 150]);
+  const live = await currentBalances(db, payDate);
+  assert.deepEqual([live.pocket, live.collect, live.remaining, live.payable, live.unbilled, live.overdue], [750, 150, 550, 950, 0, 0]);
+  const sum = await R.summary(db, p.from, p.to);
+  assert.deepEqual([sum.income, sum.expense], [80, 1250]);
+  for (const fn of [R.categoryTotals, R.weekdayTotals, R.paymentModeTotals, R.topMerchants]) {
+    const rows = await fn(db, p.from, p.to);
+    assert.equal(rows.reduce((n, row) => n + row.total, 0), sum.expense, fn.name);
+  }
+  assert.deepEqual((await R.paymentModeTotals(db, p.from, p.to)).map(r => [r.payment_mode, r.total]), [['card', 1250]]);
+  for (const fn of [R.dailyTotals, R.monthlyTotals]) {
+    const rows = await fn(db, p.from, p.to);
+    assert.equal(rows.reduce((n, row) => n + row.expense, 0), sum.expense, fn.name);
+  }
+  assert.equal((await R.listBudgets(db, p.from, p.to))[0].spent, sum.expense);
+  const csv = await C.monthlyReportTable(db, 12, p, 25);
+  assert.deepEqual(csv.at(-1).slice(1, 4), ['80.00', '1250.00', '-1170.00']);
+  assert.deepEqual(csv.at(-1).slice(5, 10), ['2026-12-25', '2027-01-24', '1250.00', '300.00', '550.00']);
+  const custom = rangePeriod(dayjs('2027-01-02'), dayjs('2027-01-07'));
+  assert.equal((await activityTotals(db, [custom]))[0].purchases, 550);
+  assert.equal((await C.monthlyReportTable(db, 6, custom, 25)).at(-1)[6], '2027-01-07');
+  await R.deleteTxn(db, (await R.listBillPayments(db, loanId))[0].id);
+  const [updated] = await activityTotals(db, [p]);
+  assert.deepEqual([updated.purchases, updated.emi, (await R.summary(db, p.from, p.to)).expense], [700, 0, 700]);
+  assert.equal((await currentBalances(db, payDate)).remaining, 1100);
+});
+
+test('Credit card alerts follow open bills and cancel after a full payment', async () => {
+  const db = await fresh();
+  const card = await R.saveAccount(db, { name: 'Card', type: 'card', last4: '5566' });
+  const bank = await account(db);
+  const date = dayjs('2027-01-02').valueOf();
+  await saveCardSettings(db, card, 7, 27, 10000, true);
+  await R.saveTxn(db, { type: 'expense', account_id: card, amount: 100, date });
+  const dates = () => [...scheduled.entries()].filter(([id]) => id.startsWith('card:' + card + ':')).map(([, request]) => dayjs(request.trigger.date).date());
+  await syncCardAlerts(db, date);
+  await syncCardAlerts(db, date);
+  assert.deepEqual(dates(), [20, 24, 26, 27, 28]);
+  const paid = dayjs('2027-01-15').valueOf();
+  await R.saveTxn(db, { type: 'transfer', account_id: bank, to_account_id: card, amount: 100, date: paid });
+  await syncCardAlerts(db, paid);
+  assert.deepEqual(dates(), []);
+});
+
+test('Issuer first, OTP ignored, later bank SMS links to the manual payment', async () => {
+  const db = await fresh();
+  const card = await R.saveAccount(db, { name: 'Card', type: 'card', last4: '5566' });
+  const bank = await account(db);
+  const message = { address: 'AD-ICICIT-S', date: now, id: 'issuer', body: 'Payment of Rs 300.00 has been received on your ICICI Bank Credit Card XX5566.' };
+  await S.processSmsBatch(db, [message, { ...message, id: 'otp', body: '123456 is your OTP for payment of Rs 300 on ICICI Bank Credit Card XX5566.' }], { autoImport: true });
+  assert.equal((await loadCards(db))[0].receipts.length, 1);
+  assert.equal((await R.listTxns(db)).length, 0);
+  await R.saveTxn(db, { type: 'transfer', amount: 300, account_id: bank, to_account_id: card, merchant: 'Credit card payment', payment_mode: 'netbanking', date: now });
+  await S.processSmsBatch(db, [{ ...debit, body: 'Your a/c XXXXX0327 debited for Rs. 300.00 towards ICICI Credit Card XX5566 payment, ref 672427567612.-IOB' }], { autoImport: true });
+  assert.equal((await R.listTxns(db)).length, 1);
+  assert.equal((await loadCards(db))[0].receipts.length, 0);
+  assert.ok((await R.listTxns(db))[0].sms_hash);
+});
 const pending = async db => (await R.listSms(db, ['pending']))[0];
 const txns = db => R.listTxns(db);
 const cashIn = { kind: 'in', date: now, amount: 500 };
@@ -132,6 +216,21 @@ test('F09 12,100 inbox rows, tied timestamps, inclusive lower and exclusive uppe
   await assert.rejects(S.readWindow(2, 1090, async () => all.slice(0, 1000)));
 });
 
+test('Partial SMS debit cannot close an EMI and a full debit links once', async () => {
+  const db = await fresh();
+  const bank = await account(db);
+  const id = await B.saveBill(db, { ...loan, account_id: bank });
+  for (const amount of [200, 500]) {
+    const txn = await R.saveTxn(db, { type: 'expense', amount, account_id: bank, source: 'sms', sms_hash: 'emi-' + amount, date: now });
+    const sms = { amount, date: now, text: 'Bike loan EMI' };
+    assert.equal(await S.payBillFromSms(db, sms, txn), amount === 500 ? loan.title : null);
+    assert.equal(await S.payBillFromSms(db, sms, txn), null);
+    assert.equal((await read(db)).paid_count, amount === 500 ? 1 : 0);
+  }
+  assert.equal((await R.listBillPayments(db, id)).length, 1);
+  assert.equal((await txns(db)).length, 2);
+});
+
 test('F10 another account cannot pay a loan, even with the same amount', async () => {
   const db = await fresh();
   const a = await account(db);
@@ -165,6 +264,68 @@ test('F12 failed payment rolls back, concurrent taps post one occurrence', async
   const bill = await read(db);
   await Promise.all([B.markRecurringPaid(db, bill), B.markRecurringPaid(db, bill)]);
   assert.deepEqual([(await R.listBillPayments(db, id)).length, (await read(db)).paid_count], [1, 1]);
+});
+
+test('Reclosing an early gap and deleting a later EMI reopens exactly the later month', async () => {
+  const db = await fresh();
+  const first = dayjs('2026-01-31T09:00').valueOf();
+  const id = await B.saveBill(db, { ...loan, first_due: first, next_date: first, tenure_months: 3 });
+  for (let i = 0; i < 3; i++) await pay(db);
+  const entries = await R.listBillPayments(db, id);
+  const getId = i => entries.find(t => t.recurring_due === E.emiDueDate(first, i)).id;
+  await R.deleteTxn(db, getId(0));
+  await pay(db);
+  assert.equal((await read(db)).active, 0);
+  await R.deleteTxn(db, getId(2));
+  const reopened = await read(db);
+  assert.equal(reopened.next_date, E.emiDueDate(first, 2));
+  assert.equal(E.installmentNumber(reopened), 3);
+  assert.deepEqual([...E.loanStatus(reopened, now).paidIndices].sort(), [0, 1]);
+  await pay(db);
+  assert.equal((await R.listBillPayments(db, id)).length, 3);
+  assert.equal((await read(db)).active, 0);
+});
+
+test('EMI stays due through the entire local due date, including a short month', () => {
+  const first = dayjs('2027-01-31T09:00').valueOf();
+  const b = { ...loan, first_due: first, next_date: E.emiDueDate(first, 1), active: 1, paid_count: 1 };
+  assert.equal(E.loanStatus(b, dayjs('2027-02-28T23:59:59').valueOf()).state, 'active');
+  assert.equal(E.loanStatus(b, dayjs('2027-03-01T00:00').valueOf()).overdue, 1);
+});
+
+test('Long EMI schedules reconcile every payment and principal to the paise', () => {
+  for (const [principal, yearlyRate, months] of [[100000,15,360], [10000,24,360], [3000000,8.5,240], [200000,12,1200], [1000,0,6]]) {
+    const emi = E.emiFor(principal, yearlyRate, months);
+    const rows = E.emiSchedule({ principal, yearlyRate, months, emi, firstDue: now });
+    const paise = value => Math.round(value * 100);
+    let balance = paise(principal);
+    for (const row of rows) {
+      assert.equal(paise(row.principal) + paise(row.interest), paise(row.emi));
+      assert.ok(row.interest >= 0 && row.principal >= 0);
+      balance -= paise(row.principal);
+      assert.equal(paise(row.balance), balance);
+    }
+    assert.equal(balance, 0);
+    const info = E.loanInfo({ principal, yearlyRate, months, emi, paid: months });
+    assert.equal(info.interestPaid, info.totalInterest);
+    assert.equal(info.remaining, 0);
+  }
+});
+
+test('Invalid EMI amounts, stale settings and changed linked payments cannot corrupt a loan', async () => {
+  const db = await fresh();
+  for (const invalid of [{ paid_count: 3 }, { paid_count: -1 }, { amount: 0 }, { interest_rate: -1 },
+    { amount: 0.01, loan_amount: 1, tenure_months: 160 }, { amount: 200, loan_amount: 1000 }]) {
+    await assert.rejects(B.saveBill(db, { ...loan, ...invalid }));
+  }
+  await B.saveBill(db, loan);
+  const before = await read(db);
+  await pay(db);
+  await assert.rejects(B.saveBill(db, before), /linked payments/);
+  const current = await read(db);
+  await assert.rejects(B.saveBill(db, { ...current, amount: 600 }), /linked payments/);
+  await B.saveBill(db, { ...current, title: 'Updated loan' });
+  assert.deepEqual([(await read(db)).paid_count, (await read(db)).amount], [1, 500]);
 });
 
 test('F13 deleting an older auto EMI reopens only that due date, survives restore', async () => {
@@ -364,7 +525,7 @@ test('F37 restart a v1 upgrade after a partial column addition', async () => {
   await db.execAsync('PRAGMA user_version=1; ALTER TABLE accounts ADD COLUMN sort INTEGER NOT NULL DEFAULT 0;');
   await migrateDb(db);
   await migrateDb(db);
-  assert.equal((await db.getFirstAsync('PRAGMA user_version')).user_version, 15);
+  assert.equal((await db.getFirstAsync('PRAGMA user_version')).user_version, 16);
 });
 
 test('F38 and F39 guard withdrawal and show full notification scope', async () => {

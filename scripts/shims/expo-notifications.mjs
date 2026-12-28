@@ -14,7 +14,7 @@ export const getPermissionsAsync = async () => permission;
 export const requestPermissionsAsync = async () => permission;
 export const scheduleNotificationAsync = async (req) => {
   sent.push(req);
-  const id = `n${sent.length}`;
+  const id = req.identifier ?? `n${sent.length}`;
   if (req.trigger && req.trigger.type) scheduled.set(id, req);
   return id;
 };

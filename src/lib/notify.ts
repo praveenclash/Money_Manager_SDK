@@ -7,9 +7,42 @@ import type { NotifKind, Recurring } from '@/db/types';
 import type { ImportResult } from './smsImport';
 import { formatMoney, monthPeriod } from './format';
 import { installmentNumber } from './emi';
+import { loadCards } from './creditCard';
 import { getSettings } from '@/store/settings';
 
 const CHANNEL = 'money';
+
+/** Reconcile only card reminders. A payment, archive or changed due day invalidates the old dates. */
+export async function syncCardAlerts(db: SQLiteDatabase, now = Date.now()) {
+  if (Platform.OS === 'web') return;
+  const scheduled = await scheduledReminderIds();
+  if (!scheduled) return;
+  const active = await db.getFirstAsync("SELECT 1 FROM accounts WHERE type='card' AND card_alerts=1 AND archived=0");
+  const wanted = new Map<string, { at: Date; title: string; url: string }>();
+  for (const ledger of active ? await loadCards(db, now) : []) {
+    if (!ledger.card.card_alerts) continue;
+    const bills = ledger.statements.filter(s => s.remaining > 0).map(({ close, due }) => ({ close, due }));
+    if (ledger.unbilled) bills.push({ close: ledger.next, due: ledger.nextDue });
+    for (const s of bills) {
+      for (const offset of [7, 3, 1, 0, -1]) {
+        const at = dayjs(s.due).startOf('day').subtract(offset, 'day').hour(10);
+        if (at.valueOf() <= Math.max(now, s.close)) continue;
+        const id = 'card:' + ledger.card.id + ':' + at.valueOf() + ':' + offset;
+        const when = offset < 0 ? 'overdue' : offset === 0 ? 'due today' : 'due ' + dayjs(s.due).format('D MMM');
+        wanted.set(id, { at: at.toDate(), title: 'Card payment ' + when, url: '/credit-cards?id=' + encodeURIComponent(ledger.card.id) });
+      }
+    }
+  }
+  for (const id of scheduled) if (id.startsWith('card:') && !wanted.has(id)) await cancelNotification(id);
+  for (const [identifier, item] of wanted) {
+    if (scheduled.has(identifier)) continue;
+    await Notifications.scheduleNotificationAsync({
+      identifier,
+      content: { title: item.title, body: 'Check the remaining amount on your card.', data: { kind: 'bill', nid: identifier, url: item.url } },
+      trigger: { type: Notifications.SchedulableTriggerInputTypes.DATE, date: item.at, channelId: CHANNEL },
+    });
+  }
+}
 
 export async function configureNotifications() {
   Notifications.setNotificationHandler({
@@ -237,6 +270,7 @@ export const SMS_NOTIFY_URL = '/sms';
  */
 /** Title, text and the screen to open for what an SMS read did (one entry → that entry; review → SMS screen). */
 export function smsImportMessage(r: ImportResult, currency: string): { title: string; body: string; url: string } | null {
+  if (r.cardNotices && !r.added && !r.repaid && !r.pending) return { title: 'Credit card update', body: 'Review statements and payment confirmations.', url: '/credit-cards' };
   if (!r.added && !r.pending && !r.upcoming && !r.matched && !r.repaid) return null;
   const money = (n: number) => formatMoney(n, currency);
   const line = (x: ImportResult['addedTxns'][number]) =>

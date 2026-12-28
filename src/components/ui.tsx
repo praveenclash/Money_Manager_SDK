@@ -363,10 +363,12 @@ export function HeroCard({ children, style }: { children: React.ReactNode; style
 }
 
 /** Round glass icon button (header actions). */
-export function HeaderIconButton({ icon, onPress, badge }: { icon: string; onPress: () => void; badge?: number }) {
+export function HeaderIconButton({ icon, onPress, badge, accessibilityLabel }: { icon: string; onPress: () => void; badge?: number; accessibilityLabel?: string }) {
   const t = useTheme();
   return (
     <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
       onPress={() => {
         tapFeedback();
         onPress();

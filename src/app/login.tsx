@@ -42,7 +42,6 @@ export default function Login() {
   };
 
   // Brand screen: fixed dark navy + teal (the logo's colours) in every theme, so text always reads clearly.
-  const skip = () => set(db, 'authSkipped', true);
   return (
     <View style={{ flex: 1, backgroundColor: BRAND.bg }}>
       <StatusBar style="light" />
@@ -83,21 +82,11 @@ export default function Login() {
         </View>
 
         <View style={{ gap: 12 }}>
-          {unavailable ? (
-            <>
-              <BrandButton title="Use without signing in" icon="arrow-right" primary onPress={skip} />
-              <BrandButton title="Continue with Google" icon="google" disabled onPress={signIn} />
-              <Text style={{ color: BRAND.textSoft, fontSize: 13, textAlign: 'center' }}>{unavailable}</Text>
-            </>
-          ) : (
-            <>
-              <BrandButton title="Continue with Google" icon="google" primary busy={busy} onPress={signIn} />
-              <BrandButton title="Use without signing in" onPress={skip} />
-            </>
-          )}
+          <BrandButton title="Continue with Google" icon="google" primary busy={busy} disabled={!!unavailable} onPress={signIn} />
+          {unavailable ? <Text style={{ color: BRAND.textSoft, fontSize: 13, textAlign: 'center' }}>{unavailable}</Text> : null}
           {error ? <Text style={{ color: '#FCA5A5', fontSize: 13, textAlign: 'center' }}>{error}</Text> : null}
           <Text style={{ color: BRAND.textFaint, fontSize: 12, textAlign: 'center', marginTop: 4 }}>
-            Your data stays on this phone. Google is used only for sign-in and your Drive backup.
+            Online approval required. Admins see your Google email, device code, platform, last check-in and any city you choose to share. Financial records stay on your phone or in your own backups.
           </Text>
         </View>
       </ScrollView>

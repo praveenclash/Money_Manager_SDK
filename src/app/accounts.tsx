@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { router } from 'expo-router';
 import { Alert, Pressable, View } from 'react-native';
 import { Text } from '@/components/AppText';
 import { useSQLiteContext } from 'expo-sqlite';
@@ -14,7 +15,7 @@ import { ColorDots, IconGrid, useMoney } from '@/components/finance';
 const TYPES: { key: AccountType; label: string; icon: string }[] = [
   { key: 'bank', label: 'Bank', icon: 'bank' },
   { key: 'cash', label: 'Cash', icon: 'wallet' },
-  { key: 'card', label: 'Card', icon: 'credit-card-outline' },
+  { key: 'card', label: 'Credit card', icon: 'credit-card-outline' },
   { key: 'wallet', label: 'Wallet', icon: 'cellphone-nfc' },
 ];
 
@@ -56,7 +57,7 @@ export default function Accounts() {
   const save = async () => {
     if (!draft?.name.trim()) return toast('Enter a name', 'error');
     const existing = data.all.find((a) => a.id === draft.id);
-    await saveAccount(db, {
+    const id = await saveAccount(db, {
       id: draft.id,
       name: draft.name,
       type: draft.type,
@@ -70,6 +71,7 @@ export default function Accounts() {
     });
     setDraft(null);
     toast(draft.id ? 'Account updated' : 'Account added');
+    if (draft.type === 'card' && !draft.archived) router.push({ pathname: '/credit-cards', params: { id } });
   };
 
   /** Balance = last bank SMS balance + entries after it (or back to opening balance + entries). */
@@ -200,6 +202,7 @@ export default function Accounts() {
               </View>
             </View>
             <Input label="Opening balance" value={draft.opening} onChangeText={(v) => setDraft({ ...draft, opening: v })} keyboardType="numbers-and-punctuation" />
+            {draft.type === 'card' ? <T v="tiny">Use a negative opening balance for debt you already owe. Set limit, billing dates and reminders after saving.</T> : null}
             {(() => {
               const a = draft.id ? data.all.find((x) => x.id === draft.id) : undefined;
               if (!a || a.sms_balance == null || draft.type === 'card') return null;

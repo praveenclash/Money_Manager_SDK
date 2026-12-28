@@ -15,12 +15,13 @@ import { migrateDb } from '@/db/schema';
 import { useSettings } from '@/store/settings';
 import { isSaverOn, setPhoneSaver, useBatterySaver } from '@/store/battery';
 import { applyFont } from '@/theme/fonts';
-import { bumpData } from '@/store/dataVersion';
+import { bumpData, useDataVersion } from '@/store/dataVersion';
 import { useTheme } from '@/theme';
 import { Button, Icon, T, ToastHost, toast } from '@/components/ui';
 import { GlassNavBar } from '@/components/NavBar';
 import {
   captureNotification,
+  syncCardAlerts,
   configureNotifications,
   checkBudgetAlerts,
   ensureNotificationPermission,
@@ -35,6 +36,7 @@ import { processDueRecurring, refreshOverdueReminders } from '@/lib/recurring';
 import { sweepAttachments } from '@/lib/attachments';
 import { processSmsBatch, scanInbox, senderKey, useSmsPermission } from '@/lib/smsImport';
 import { formatMoney } from '@/lib/format';
+import { DeviceGate, WhenVerified } from '@/components/DeviceGate';
 import { googleRestore } from '@/lib/google';
 import { backupToDrive, driveBackupStatus, restoreFromDrive, type DriveFile } from '@/lib/drive';
 import { backupDue, planFromSettings } from '@/lib/backupSchedule';
@@ -109,6 +111,12 @@ function usePhoneSaverWatch() {
   }, []);
 }
 
+function disableSmsAlerts() {
+  if (SmsReader.available) SmsReader.configureBackground({
+    enabled: false, only: false, senders: [], blocked: [], openUrl: Linking.createURL(SMS_NOTIFY_URL),
+  });
+}
+
 export default function RootLayout() {
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>
@@ -124,7 +132,9 @@ export default function RootLayout() {
 function Bootstrap() {
   const db = useSQLiteContext();
   const loaded = useSettings((s) => s.loaded);
-  const authed = useSettings((s) => !!s.authUser || s.authSkipped);
+  const user = useSettings((s) => s.authUser);
+  const authed = !!user;
+  useEffect(() => { if (!authed) disableSmsAlerts(); }, [authed]);
   const t = useTheme();
 
   usePhoneSaverWatch();
@@ -155,7 +165,7 @@ function Bootstrap() {
 
   if (!loaded || !fontSettled) return <View style={{ flex: 1, backgroundColor: t.bg }} />;
 
-  return (
+  const screens = (
     <>
       <Stack screenOptions={{ header: (p) => <GlassNavBar {...p} />, contentStyle: { backgroundColor: t.bg } }}>
         <Stack.Protected guard={!authed} redirectTo="(tabs)">
@@ -168,13 +178,17 @@ function Bootstrap() {
           <Stack.Screen name="sms" options={{ title: 'SMS auto-import' }} />
           <Stack.Screen name="sms-senders" options={{ title: 'Sender IDs' }} />
           <Stack.Screen name="budgets" options={{ title: 'Budgets' }} />
+          <Stack.Screen name="credit-cards" options={{ title: 'Credit cards' }} />
           <Stack.Screen name="accounts" options={{ title: 'Accounts' }} />
           <Stack.Screen name="categories" options={{ title: 'Categories' }} />
-          <Stack.Screen name="bills" options={{ title: 'Bills & recurring' }} />
+          <Stack.Screen name="bills" options={({ route }) => {
+            const params = route.params as { section?: string; emiCard?: string } | undefined;
+            return { title: params?.section === 'loans' || params?.emiCard ? 'Loans & EMIs' : params?.section === 'bills' ? 'Bills & subscriptions' : 'Bills & recurring' };
+          }} />
           <Stack.Screen name="compare" options={{ title: 'Compare months' }} />
           <Stack.Screen name="rules" options={{ title: 'Merchant rules' }} />
           <Stack.Screen name="data" options={{ title: 'CSV & backup' }} />
-          <Stack.Screen name="settings" options={{ title: 'Profile' }} />
+          <Stack.Screen name="settings" options={{ title: 'Profile & settings' }} />
           <Stack.Screen name="appearance" options={{ title: 'Appearance' }} />
           <Stack.Screen name="receipts" options={{ title: 'Bills & receipts' }} />
           <Stack.Screen name="pocket" options={{ title: 'Pocket savings' }} />
@@ -184,12 +198,13 @@ function Bootstrap() {
           <Stack.Screen name="notifications" options={{ title: 'Notifications' }} />
         </Stack.Protected>
       </Stack>
-      {authed ? <AppServices /> : null}
+      <WhenVerified><AppServices /></WhenVerified>
       {authed ? <LockGate /> : null}
       <ToastHost />
       <StatusBar style={t.dark ? 'light' : 'dark'} />
     </>
   );
+  return user ? <DeviceGate key={user.id} user={user} onBlocked={disableSmsAlerts}>{screens}</DeviceGate> : screens;
 }
 
 /** Background jobs while the app is open: SMS sync, live SMS, due bills, Drive backup. */
@@ -201,6 +216,7 @@ function AppServices() {
   const currency = useSettings((s) => s.currency);
   const granted = useSmsPermission((s) => s.granted);
   const saver = useBatterySaver();
+  const version = useDataVersion(s => s.version);
   const [foreground, setForeground] = useState(AppState.currentState === 'active');
   useEffect(() => {
     const sub = AppState.addEventListener('change', (s) => setForeground(s === 'active'));
@@ -220,8 +236,7 @@ function AppServices() {
       const s = useSettings.getState();
       if (!s.authUser) return;
       const user = await googleRestore();
-      if (user) await s.set(db, 'authUser', user);
-      if (!user) return;
+      if (!user || user.id !== s.authUser.id) return;
       // the user's schedule (Backup screen): daily / weekly on a weekday / monthly on a date, at a time
       const due = s.driveAutoBackup && backupDue(planFromSettings(s), s.driveLastBackup, Date.now());
       // this phone never used Drive (new phone / reinstall / reset): look for an old backup once per launch
@@ -318,6 +333,13 @@ function AppServices() {
     await sheetTick();
   }, [db, driveBackup, sheetTick]);
 
+  useEffect(() => {
+    if (!foreground) return;
+    const midnight = setTimeout(bumpData, dayjs().endOf('day').valueOf() - Date.now() + 1000);
+    const timer = setTimeout(() => syncCardAlerts(db).catch(e => console.warn('Card reminders', e)), 800);
+    return () => { clearTimeout(timer); clearTimeout(midnight); };
+  }, [db, foreground, version]);
+
   // bills / receipts of deleted entries (or after a restore / reset): rows and files go
   useEffect(() => {
     sweepAttachments(db).catch((e) => console.warn('attachments sweep', e));
@@ -326,13 +348,8 @@ function AppServices() {
   useEffect(() => {
     useSmsPermission.getState().refresh();
     sync();
-    const sub = AppState.addEventListener('change', (s) => {
-      if (s === 'active') {
-        useSmsPermission.getState().refresh();
-        sync();
-      }
-    });
-    return () => sub.remove();
+    // Remounted after each verified foreground return.
+    bumpData();
   }, [sync]);
 
   useEffect(() => {
@@ -348,7 +365,8 @@ function AppServices() {
         return;
       }
       const first = r.addedTxns[0];
-      if (first) toast(`${first.type === 'income' ? 'Credited' : 'Spent'} ${formatMoney(first.amount, currency, { hide })}${first.merchant ? ` · ${first.merchant}` : ''}`);
+      if (first) toast(`${first.type === 'income' ? 'Credited' : first.type === 'transfer' ? 'Transferred' : 'Spent'} ${formatMoney(first.amount, currency, { hide })}${first.merchant ? ` · ${first.merchant}` : ''}`);
+      else if (r.cardNotices) toast('Credit card update · check Credit cards', 'info');
       else if (r.matched) toast('Bank SMS matched the entry you added', 'info');
       else if (r.repaidTxns[0]) toast(`Got ${formatMoney(r.repaidTxns[0].amount, currency, { hide })} back from ${r.repaidTxns[0].person}`);
       else if (r.pending) toast('New bank SMS waiting for review', 'info');

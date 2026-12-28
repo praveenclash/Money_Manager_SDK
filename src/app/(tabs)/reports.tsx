@@ -12,6 +12,7 @@ import { exportMonthlyReportCsv, exportTransactionsCsv } from '@/lib/csv';
 import { Button, Card, Chip, ChipRow, GradientHeader, HeaderIconButton, Icon, Screen, SectionTitle, Segmented, T, toast } from '@/components/ui';
 import { DeltaPill, StatTile, TxnRow, useMoney } from '@/components/finance';
 import { PeriodPicker } from '@/components/PeriodPicker';
+import { ActivityReport } from '@/components/ActivityReport';
 import { DonutChart, IncomeExpenseBars, RankBars, SpendBars, SpendHeatmap, TrendChart } from '@/components/charts';
 
 const MODE_COLORS: Record<string, string> = { upi: '#7C3AED', card: '#2563EB', netbanking: '#0891B2', cash: '#16A34A', other: '#94A3B8' };
@@ -27,6 +28,7 @@ export default function Reports() {
   const [trendMonths, setTrendMonths] = useState<6 | 12>(6);
   const [donutType, setDonutType] = useState<'expense' | 'income'>('expense');
   const [dailyView, setDailyView] = useState<'bars' | 'calendar'>('bars');
+  const compare = () => router.push({ pathname: '/compare', params: { b: String(period.from), end: String(period.to), kind: period.kind } });
 
   const { data } = useDbQuery(
     async (db) => {
@@ -60,7 +62,7 @@ export default function Reports() {
   const daysInPeriod = dayjs(period.to).diff(dayjs(period.from), 'day');
   // Calendar heatmap draws one calendar month, so offer it only for month periods.
   const calendarOk = period.kind === 'month' && startDay === 1;
-  const elapsed = isCurrent ? dayjs().diff(dayjs(period.from), 'day') + 1 : daysInPeriod;
+  const elapsed = isCurrent ? dayjs(now).diff(dayjs(period.from), 'day') + 1 : daysInPeriod;
   const avgDay = expense / Math.max(1, elapsed);
   const projected = isCurrent ? avgDay * daysInPeriod : expense;
 
@@ -72,7 +74,9 @@ export default function Reports() {
   }));
 
   // category movers vs previous period
-  const movers = (data?.cats ?? [])
+  const movers = [...(data?.cats ?? []), ...(data?.prevCats ?? [])
+    .filter(c => !data?.cats.some(x => x.category_id === c.category_id))
+    .map(c => ({ ...c, total: 0 }))]
     .map((c) => {
       const prev = data?.prevCats.find((p) => p.category_id === c.category_id)?.total ?? 0;
       return { ...c, prev, diff: c.total - prev, change: change(prev, c.total) };
@@ -82,7 +86,7 @@ export default function Reports() {
 
   const weekdayData = WEEKDAYS.map((w, i) => ({ label: w, value: data?.weekdays.find((x) => Number(x.wd) === i)?.total ?? 0 }));
 
-  const insights = buildInsights({ data, income, expense, savingsRate, avgDay, projected, isCurrent, weekdayData, fmt });
+  const insights = buildInsights({ data, income, expense, savingsRate, avgDay, projected, isCurrent, weekdayData, fmt, elapsed, firstDay: period.start.day() });
 
   const share = async (fn: () => Promise<unknown>) => {
     try {
@@ -97,7 +101,7 @@ export default function Reports() {
       <GradientHeader
         title="Reports"
         subtitle="Insights & trends"
-        right={<HeaderIconButton icon="compare-horizontal" onPress={() => router.push({ pathname: '/compare', params: { b: String(period.from) } })} />}
+        right={<HeaderIconButton icon="compare-horizontal" onPress={compare} />}
       >
         <PeriodPicker period={period} onChange={setPeriod} light />
       </GradientHeader>
@@ -112,7 +116,7 @@ export default function Reports() {
           <StatTile label={isCurrent ? 'Projected spend' : 'Avg / day'} value={isCurrent ? fmt(projected) : fmt(avgDay)} icon="chart-timeline-variant" color={t.warning} hint={isCurrent ? `${fmt(avgDay)}/day so far` : undefined} />
         </View>
 
-        <Button title="Compare two months" icon="compare-horizontal" variant="gradient" onPress={() => router.push({ pathname: '/compare', params: { b: String(period.from) } })} />
+        <Button title="Compare periods" icon="compare-horizontal" variant="gradient" onPress={compare} />
 
         {insights.length ? (
           <Card style={{ gap: 10 }}>
@@ -144,8 +148,10 @@ export default function Reports() {
 
         <Card style={{ gap: 12 }}>
           <T v="h2">Income vs expense</T>
-          <IncomeExpenseBars points={(data?.trend ?? []).slice(-6)} />
+          <IncomeExpenseBars points={data?.trend ?? []} />
         </Card>
+
+        <ActivityReport period={period} startDay={startDay} months={trendMonths} />
 
         <Card style={{ gap: 12 }}>
           <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -160,6 +166,7 @@ export default function Reports() {
             ]}
           />
           <DonutChart
+            key={donutType + period.from + ':' + period.to}
             title={donutType === 'expense' ? 'Spent' : 'Earned'}
             data={(donutType === 'expense' ? (data?.cats ?? []) : (data?.incomeCats ?? [])).map((c) => ({ label: c.name, value: c.total, color: c.color, icon: c.icon }))}
             maxLegend={7}
@@ -168,7 +175,7 @@ export default function Reports() {
 
         {movers.length ? (
           <Card style={{ gap: 10 }}>
-            <SectionTitle title={`Change vs ${data?.prev.label ?? 'previous period'}`} action="Full compare" onAction={() => router.push({ pathname: '/compare', params: { b: String(period.from) } })} />
+            <SectionTitle title={`Change vs ${data?.prev.label ?? 'previous period'}`} action="Full compare" onAction={compare} />
             {movers.map((m) => (
               <View key={m.name} style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
                 <Icon name={m.icon} color={m.color} size={18} />
@@ -202,6 +209,7 @@ export default function Reports() {
         <Card style={{ gap: 12 }}>
           <T v="h2">Payment modes</T>
           <DonutChart
+            key={period.from + ':' + period.to}
             title="Paid via"
             data={(data?.modes ?? []).map((m) => ({ label: paymentModeLabel(m.payment_mode), value: m.total, color: MODE_COLORS[m.payment_mode] ?? '#94A3B8', icon: PAYMENT_MODES.find((p) => p.key === m.payment_mode)?.icon }))}
           />
@@ -227,7 +235,7 @@ export default function Reports() {
           <T v="h2">Export</T>
           <ChipRow>
             <Chip label="This period CSV" icon="file-delimited-outline" onPress={() => share(() => exportTransactionsCsv(db, { from: period.from, to: period.to }, periodSlug(period)))} />
-            <Chip label="12-month summary CSV" icon="table-large" onPress={() => share(() => exportMonthlyReportCsv(db, 12))} />
+            <Chip label="12-month summary CSV" icon="table-large" onPress={() => share(() => exportMonthlyReportCsv(db, 12, period, startDay))} />
             <Chip label="More options" icon="database-export-outline" onPress={() => router.push('/data')} />
           </ChipRow>
         </Card>
@@ -247,6 +255,8 @@ function buildInsights(p: {
   projected: number;
   isCurrent: boolean;
   weekdayData: { label: string; value: number }[];
+  elapsed: number;
+  firstDay: number;
   fmt: (n: number) => string;
 }): Insight[] {
   const out: Insight[] = [];
@@ -262,12 +272,16 @@ function buildInsights(p: {
     });
   if (p.isCurrent && p.income > 0 && p.projected > p.income)
     out.push({ icon: 'alert-outline', color: '#D97706', text: `At ${p.fmt(p.avgDay)}/day you may spend ${p.fmt(p.projected)} — more than this month's income.` });
-  if (p.savingsRate != null) out.push({ icon: 'piggy-bank-outline', text: p.savingsRate >= 20 ? `Great! You saved ${p.savingsRate.toFixed(0)}% of income.` : `You saved ${Math.max(0, p.savingsRate).toFixed(0)}% of income. 20%+ is a healthy target.` });
+  if (p.savingsRate != null) out.push({ icon: 'piggy-bank-outline', text: p.savingsRate < 0
+    ? `Expenses exceeded income by ${p.fmt(p.expense - p.income)}.`
+    : `You saved ${p.savingsRate.toFixed(0)}% of income.` });
   const wk = p.weekdayData;
-  const weekend = (wk[0].value + wk[6].value) / 2;
-  const weekday = wk.slice(1, 6).reduce((s, d) => s + d.value, 0) / 5;
-  if (weekend > weekday * 1.5 && weekend > 0) out.push({ icon: 'party-popper', text: `Weekend days cost ${(weekend / Math.max(1, weekday)).toFixed(1)}× a normal weekday.` });
+  let weekendDays = Math.floor(p.elapsed / 7) * 2;
+  for (let i = 0; i < p.elapsed % 7; i++) if ([0, 6].includes((p.firstDay + i) % 7)) weekendDays++;
+  const weekend = weekendDays ? (wk[0].value + wk[6].value) / weekendDays : 0;
+  const weekday = p.elapsed > weekendDays ? wk.slice(1, 6).reduce((s, d) => s + d.value, 0) / (p.elapsed - weekendDays) : 0;
+  if (weekday > 0 && weekend > weekday * 1.5) out.push({ icon: 'party-popper', text: `Weekend days cost ${(weekend / weekday).toFixed(1)}× a normal weekday.` });
   const freq = p.data.merchants.slice().sort((a, b) => b.count - a.count)[0];
-  if (freq && freq.count >= 4) out.push({ icon: 'repeat', text: `${freq.merchant}: ${freq.count} payments this month, ${p.fmt(freq.total)} total.` });
+  if (freq && freq.count >= 4) out.push({ icon: 'repeat', text: `${freq.count} payments to ${freq.merchant} this period, ${p.fmt(freq.total)} total.` });
   return out;
 }

@@ -20,8 +20,7 @@ export function emiFor(principal: number, yearlyRate: number, months: number): n
   if (!(principal > 0) || !(months > 0)) return 0;
   const r = (yearlyRate || 0) / 1200;
   if (r <= 0) return round2(principal / months);
-  const f = Math.pow(1 + r, months);
-  return round2((principal * r * f) / (f - 1));
+  return round2(principal * r / -Math.expm1(-months * Math.log1p(r)));
 }
 
 /** Principal still owed after `paid` EMIs (never below 0). */
@@ -47,11 +46,10 @@ function solveRate(principal: number, emi: number, months: number): number {
   const exact = (rate: number) => {
     const x = rate / 1200;
     if (x <= 0) return principal / months;
-    const f = Math.pow(1 + x, months);
-    return (principal * x * f) / (f - 1);
+    return principal * x / -Math.expm1(-months * Math.log1p(x));
   };
   let lo = 0;
-  let hi = 100;
+  let hi = Math.max(100, 1200 * emi / principal);
   for (let i = 0; i < 60; i++) {
     const mid = (lo + hi) / 2;
     if (exact(mid) > emi) hi = mid;
@@ -61,13 +59,13 @@ function solveRate(principal: number, emi: number, months: number): number {
 }
 
 /**
- * The yearly rate the loan really runs at. The stated rate, when its EMI is the EMI you pay (within ₹1); else the
+ * Use the stated rate when it gives the same EMI to the paise, otherwise use the
  * rate your EMI works out to (the bank's EMI can include insurance / fees). Card and schedule both use it, so they
  * always add up to EMI × months.
  */
 export function effectiveRate(principal: number | null | undefined, emi: number, months: number, stated?: number | null): number {
   if (!principal || !(principal > 0) || finalAdjustment(principal, emi, months)) return 0;
-  if (stated != null && Math.abs(emiFor(principal, stated, months) - emi) <= 1) return stated;
+  if (stated != null && stated >= 0 && Math.abs(emiFor(principal, stated, months) - emi) < 0.005) return stated;
   return solveRate(principal, emi, months);
 }
 
@@ -78,19 +76,24 @@ type Amort = { principal: number; interest: number; balance: number };
  * what is left, so principal adds up to the loan and principal + interest to EMI × months.
  */
 function amortize(principal: number, rate: number, emi: number, months: number): Amort[] {
-  const r = rate / 1200;
-  let left = principal;
+  // Project each balance directly. Feeding rounded monthly interest back into
+  // the next month compounds paise errors over long tenures.
+  const log = Math.log1p(rate / 1200);
+  const factor = -Math.expm1(-months * log);
+  const original = Math.round(principal * 100);
+  const regular = Math.round(emi * 100);
+  const last = regular + Math.round(finalAdjustment(principal, emi, months) * 100);
+  let left = original;
   const rows: Amort[] = [];
   for (let i = 0; i < months; i++) {
-    if (i === months - 1) {
-      const part = round2(left);
-      rows.push({ principal: part, interest: round2(Math.max(0, emi + finalAdjustment(principal, emi, months) - part)), balance: 0 });
-      break;
-    }
-    const interest = round2(left * r);
-    const part = Math.max(0, Math.min(round2(left), round2(emi - interest)));
-    left = Math.max(0, round2(left - part));
-    rows.push({ principal: part, interest: round2(emi - part), balance: left });
+    const remaining = months - i - 1;
+    const payment = remaining ? regular : last;
+    const target = factor ? Math.round(original * -Math.expm1(-remaining * log) / factor) : left - payment;
+    const capacity = remaining ? (remaining - 1) * regular + last : 0;
+    const balance = Math.max(0, left - payment, Math.min(left, target, capacity));
+    const part = left - balance;
+    rows.push({ principal: part / 100, interest: (payment - part) / 100, balance: balance / 100 });
+    left = balance;
   }
   return rows;
 }
@@ -244,7 +247,7 @@ export function loanStatus(
   for (let i = 0; i < months && paidIndices.size < paid; i++) paidIndices.add(i);
   let overdue = 0;
   if (b.active) {
-    const due = Math.min(months, emisDueBy(first, now - 1));
+    const due = Math.min(months, emisDueBy(first, dayjs(now).startOf('day').valueOf() - 1));
     for (let i = nextIndex; i < due; i++) if (!paidIndices.has(i)) overdue++;
   }
   const state: LoanState = months > 0 && paid >= months ? 'closed' : !b.active ? 'paused' : overdue ? 'overdue' : 'active';

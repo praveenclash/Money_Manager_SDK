@@ -12,7 +12,7 @@ import {
   txnExists,
   listAccounts,
   listTxns,
-  monthlyTotals,
+  summary,
   saveAccount,
   saveCategory,
   saveTxn,
@@ -22,7 +22,9 @@ import type { PaymentMode, TxnSource, TxnType } from '@/db/types';
 import { write } from '@/db/write';
 import { restoreBackup } from './restore';
 import { bumpData } from '@/store/dataVersion';
-import { hashString, paymentModeLabel, type Period } from './format';
+import { hashString, monthPeriod, paymentModeLabel, trendPeriods, type Period } from './format';
+import { activityFields, activityTotals } from './activityReport';
+import { getSettings } from '@/store/settings';
 
 dayjs.extend(customParseFormat);
 
@@ -137,19 +139,28 @@ export async function exportTransactionsCsv(db: SQLiteDatabase, filter: TxnFilte
   return table.length - 1;
 }
 
-/** Month-by-month income / expense / savings for the last N months. */
-export async function exportMonthlyReportCsv(db: SQLiteDatabase, months = 12) {
-  const from = dayjs().startOf('month').subtract(months - 1, 'month');
-  const rows = await monthlyTotals(db, from.valueOf(), dayjs().endOf('month').valueOf());
-  const byMonth = new Map(rows.map((r) => [r.month, r]));
-  const out: unknown[][] = [['Month', 'Income', 'Expense', 'Savings', 'Savings Rate %']];
-  for (let i = 0; i < months; i++) {
-    const m = from.add(i, 'month');
-    const r = byMonth.get(m.format('YYYY-MM'));
-    const inc = r?.income ?? 0;
-    const exp = r?.expense ?? 0;
-    out.push([m.format('MMM YYYY'), inc.toFixed(2), exp.toFixed(2), (inc - exp).toFixed(2), inc > 0 ? (((inc - exp) / inc) * 100).toFixed(1) : '']);
-  }
+export async function monthlyReportTable(db: SQLiteDatabase, months: number, period: Period, startDay: number) {
+  const cycles = trendPeriods(period, months, startDay);
+  const [totals, activity] = await Promise.all([
+    Promise.all(cycles.map(p => summary(db, p.from, p.to))),
+    activityTotals(db, cycles),
+  ]);
+  const out = [['Month', 'Income', 'Expense', 'Savings', 'Savings Rate %', 'From', 'Through',
+    'Card charges (includes card EMIs)', 'Card repayments', 'EMIs paid', 'EMI principal', 'EMI interest', 'EMI unsplit',
+    'Pocket added', 'Pocket withdrawn', 'Lent from Pocket', 'Returned to Pocket', 'Card credits recorded as income']];
+  cycles.forEach((p, i) => {
+    const { income: inc, expense: exp } = totals[i];
+    const a = activity[i];
+    out.push([p.start.format('MMM YYYY'), inc.toFixed(2), exp.toFixed(2), (inc - exp).toFixed(2),
+      inc > 0 ? (((inc - exp) / inc) * 100).toFixed(1) : '', p.start.format('YYYY-MM-DD'), dayjs(p.to - 1).format('YYYY-MM-DD'),
+      ...[a.purchases, a.repayments, a.emi, a.principal, a.interest, a.unsplit,
+        a.pocketIn, a.pocketOut, a.lent, a.returned, a.credits].map(value => value.toFixed(2))]);
+  });
+  return out;
+}
+
+export async function exportMonthlyReportCsv(db: SQLiteDatabase, months = 12, period?: Period, startDay = getSettings().monthStartDay) {
+  const out = await monthlyReportTable(db, months, period ?? monthPeriod(dayjs(), startDay), startDay);
   await shareText(`monthly_report_${stamp()}.csv`, toCsv(out), 'text/csv');
 }
 
@@ -166,6 +177,12 @@ export async function exportCompareCsv(db: SQLiteDatabase, a: Period, b: Period)
   const tx = ca.reduce((s, c) => s + c.total, 0);
   const ty = cb.reduce((s, c) => s + c.total, 0);
   out.push(['TOTAL', tx.toFixed(2), ty.toFixed(2), (ty - tx).toFixed(2), tx > 0 ? (((ty - tx) / tx) * 100).toFixed(1) : '']);
+  const [first, second] = await activityTotals(db, [a, b]);
+  out.push([], ['Activity details (amounts can overlap)', a.label, b.label, 'Difference', 'Change %']);
+  for (const [key, label] of activityFields) {
+    const x = first[key], y = second[key];
+    out.push([label, x.toFixed(2), y.toFixed(2), (y - x).toFixed(2), x > 0 ? (((y - x) / x) * 100).toFixed(1) : '']);
+  }
   await shareText(`compare_${a.short}_vs_${b.short}.csv`.replace(/\s/g, ''), toCsv(out), 'text/csv');
 }
 

@@ -283,7 +283,6 @@ export function EmiSchedule({ bill, payments, now, onPay, onOpen }: { bill: Recu
   const { paid, months } = s;
   const rows = emiSchedule({ emi: bill.amount, months, firstDue: bill.first_due ?? bill.next_date, principal: bill.loan_amount, yearlyRate: bill.interest_rate });
   const linked = new Map(payments.map(p => [p.recurring_due, p]));
-  const offset = Math.max(0, paid - payments.length);
   const known = bill.loan_amount != null && bill.loan_amount > 0;
 
   return (
@@ -316,8 +315,8 @@ export function EmiSchedule({ bill, payments, now, onPay, onOpen }: { bill: Recu
 
       {rows.map((x, i) => {
         const p = linked.get(x.due);
-        const isPaid = !!p || x.n <= offset;
-        const late = !isPaid && bill.active && x.due < now;
+        const isPaid = s.paidIndices.has(i);
+        const late = !isPaid && bill.active && dayjs(x.due).isBefore(now, 'day');
         const isNext = !isPaid && !late && bill.active && x.due === bill.next_date;
         const color = isPaid ? t.income : late ? t.danger : isNext ? t.primary : t.textMuted;
         const days = dayjs(x.due).startOf('day').diff(dayjs(now).startOf('day'), 'day');

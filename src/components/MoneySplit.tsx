@@ -67,7 +67,7 @@ export function MoneySplit({
           return (
             <View key={p.key} style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
               <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: p.color }} />
-              <T v="small">{due && p.key === 'card' ? 'Card due' : p.label}</T>
+              <T v="small">{due && p.key === 'card' ? 'Card debt' : p.label}</T>
               <T v="small" color={due ? t.danger : t.text} style={{ fontWeight: '700' }}>
                 {fmt(due && p.key === 'card' ? -p.amount : p.amount)}
               </T>
@@ -80,7 +80,7 @@ export function MoneySplit({
         {accounts.map((a) => {
           const due = a.type === 'card' && a.balance < 0;
           const sub = due
-            ? 'Card bill due'
+            ? 'Card outstanding'
             : a.sms_balance != null && followsSmsBalance(a)
               ? `As per bank SMS · ${dayjs(a.sms_balance_at ?? 0).format('D MMM')}`
               : [GROUPS.find((g) => g.key === a.type)?.label, a.last4 ? `••${a.last4}` : null].filter(Boolean).join(' · ');

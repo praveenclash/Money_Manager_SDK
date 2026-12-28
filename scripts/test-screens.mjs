@@ -8,20 +8,26 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import dayjs from 'dayjs';
 import * as format from '../src/lib/format.ts';
+import { billRemindAt, isPocketLoan } from '../src/db/repo.ts';
+import * as recurring from '../src/lib/recurring.ts';
 
 function render(screen, options = {}) {
   const views = [], alerts = [], routes = [], queries = [], deletes = [];
   const now = dayjs('2026-12-30T12:00').valueOf();
-  const settings = { currency: 'INR ', monthStartDay: 25, hideAmounts: !!options.hide, lendSkipped: [] };
+  const settings = { currency: 'INR ', monthStartDay: 25, hideAmounts: !!options.hide, lendSkipped: [], ...options.settings };
   const native = {
+    isPocketLoan, billRemindAt,
     Platform: { OS: 'android' }, StyleSheet: { create: x => x }, Alert: { alert: (...args) => alerts.push(args) },
     useSQLiteContext: () => ({}), useTheme: () => ({}), withAlpha: () => '', useSafeAreaInsets: () => ({ top: 0 }),
-    useNow: () => now, useSettings: fn => fn(settings), usePullRefresh: () => ({}), smsSupported: () => false,
-    defaultLendRemind: () => now, useLocalSearchParams: () => ({ entry: options.entry }),
+    useNow: () => now, useSettings: fn => fn ? fn(settings) : settings, usePullRefresh: () => ({}), smsSupported: () => false,
+    FONT_OPTIONS: [{ key: 'inter', label: 'Inter' }], ACCENTS: { teal: { name: 'Teal' } }, tapFeedback: () => {},
+    loansSummary: bills => ({ count: bills.length, perMonth: 0, left: 0 }),
+    defaultLendRemind: () => now, useLocalSearchParams: () => ({ entry: options.entry, id: options.card, ...options.params }),
+    useLayoutWidth: () => [320, () => {}],
     router: { push: route => routes.push(route) }, toast: () => {},
     useDbQuery: (query, deps, initial) => {
       queries.push({ query, deps });
-      return { data: options.data ?? initial };
+      return { data: options.results?.[queries.length - 1] ?? options.data ?? initial };
     },
     deleteTxn: async (_, id) => { deletes.push(id); return null; }, syncBillReminder: async () => {},
   };
@@ -34,14 +40,15 @@ function render(screen, options = {}) {
       return target[name];
     },
   });
-  const react = options.period ? {
+  const react = options.period || options.tab ? {
     ...React,
     useState: initial => React.useState(() => {
       const value = typeof initial === 'function' ? initial() : initial;
-      return value?.kind === 'month' ? options.period : value;
+      if (options.tab && value === 'Cards') return options.tab;
+      return options.period && value?.kind === 'month' ? options.period : value;
     }),
   } : React;
-  const imports = { react, dayjs, '@/lib/format': format, '@/db/repo': options.repo ?? native };
+  const imports = { react, dayjs, '@/lib/format': format, '@/lib/recurring': recurring, '@/db/repo': options.repo ?? native };
   const load = path => {
     const file = new URL('../src/' + path + '.tsx', import.meta.url);
     const code = ts.transpileModule(readFileSync(file, 'utf8'), {
@@ -54,8 +61,11 @@ function render(screen, options = {}) {
     return exports;
   };
   imports['@/components/finance'] = { ...components, ...load('components/finance') };
-  const Screen = load('app/' + screen).default;
-  const html = renderToStaticMarkup(React.createElement(Screen));
+  imports['./finance'] = imports['@/components/finance'];
+  if (screen === '(tabs)/more' || screen === 'settings') imports['@/components/AppearanceCard'] = load('components/AppearanceCard');
+  const Screen = options.chart ? load('components/charts')[screen]
+    : screen === 'ActivityReport' ? load('components/ActivityReport').ActivityReport : load('app/' + screen).default;
+  const html = renderToStaticMarkup(React.createElement(Screen, options.props));
   return { views, alerts, routes, queries, deletes, html, now };
 }
 
@@ -107,6 +117,69 @@ test('F42 Pocket and lending open the specified ID even with identical names and
   }
 });
 
+test('Pocket offers Money reminder only on Take out', () => {
+  for (const kind of ['out', 'in']) {
+    const data = { list: [{ id: 'one', kind, amount: 10, date: 123 }], accounts: [], sum: { byPerson: [], total: 100, inBalance: 0, got: 100, tookOut: 0 } };
+    const { views } = render('pocket', { data, entry: 'one' });
+    const toggle = views.find(v => v.title === 'Money reminder');
+    assert.equal(toggle?.value, kind === 'out' ? false : undefined);
+  }
+});
+
+test('More and Settings show the current appearance and open the full editor', () => {
+  for (const screen of ['(tabs)/more', 'settings']) {
+    const { views, routes, html } = render(screen, { settings: { themeMode: 'dark', accent: 'teal', fontStyle: 'inter' } });
+    assert.match(html, /Dark mode/);
+    assert.match(html, /Teal/);
+    assert.match(html, /Inter/);
+    const card = views.find(v => v.accessibilityLabel === 'Appearance, Dark mode, Teal, Inter font');
+    assert.equal(card.accessibilityRole, 'button');
+    card.onPress();
+    assert.deepEqual(routes, ['/appearance']);
+  }
+});
+
+test('More and Settings expose the same payment destinations', () => {
+  for (const screen of ['(tabs)/more', 'settings']) {
+    const { views, routes } = render(screen);
+    for (const title of ['Loans & EMIs', 'Credit cards', 'Bills & subscriptions']) {
+      views.find(v => v.title === title).onPress();
+    }
+    assert.deepEqual(routes, [
+      { pathname: '/bills', params: { section: 'loans' } },
+      '/credit-cards',
+      { pathname: '/bills', params: { section: 'bills' } },
+    ]);
+  }
+});
+
+test('Loans and bills shortcuts filter the totals, lists and add buttons independently', () => {
+  const base = { next_date: dayjs('2027-01-10').valueOf(), frequency: 'monthly', active: 1, type: 'expense', remind_days_before: 1 };
+  const data = { bills: [
+    { ...base, kind: 'emi', id: 'one', title: 'Bike', amount: 500, tenure_months: 12 },
+    { ...base, kind: 'bill', id: 'two', title: 'Netflix', amount: 200 },
+  ], cats: [], accs: [] };
+  for (const [section, total] of [['loans', 500], ['bills', 200], [undefined, 700]]) {
+    const { views, html } = render('bills', { params: { section }, results: [[], data] });
+    assert.ok(html.includes(String(total)), section);
+    assert.equal(views.some(v => v.name === 'EmiCard'), section !== 'bills');
+    assert.equal(html.includes('Netflix'), section !== 'loans');
+    assert.equal(views.some(v => v.title === 'Add loan EMI'), section !== 'bills');
+    assert.equal(views.some(v => v.title === 'Add bill'), section !== 'loans');
+  }
+});
+
+test('Credit card screen opens the selected account and sends its ID to the EMI form', () => {
+  const cards = ['first', 'second'].map(id => ({
+    card: { id, name: id, credit_limit: 10000 }, liability: 250, available: 9750, next: 1, nextDue: 2,
+    history: [], statements: [], receipts: [], advance: 0, overdue: 0, payable: 0, unbilled: 250,
+  }));
+  const { views, routes } = render('credit-cards', { data: { cards, sources: [] }, card: 'second' });
+  assert.ok(views.find(v => v.title === 'Record payment'));
+  views.find(v => v.title === 'Add card EMI').onPress();
+  assert.deepEqual(routes.at(-1), { pathname: '/bills', params: { emiCard: 'second' } });
+});
+
 test('F14 and F43 long press requires confirmation and hides Duplicate on linked rows', async () => {
   const { views, alerts, deletes } = render('(tabs)/transactions');
   const list = views.find(v => v.renderItem);
@@ -134,4 +207,43 @@ test('F29 changing only the range end invalidates Home and Reports', () => {
     }).queries[0].deps;
     assert.notDeepEqual(deps('2026-10-15'), deps('2026-10-16'));
   }
+});
+
+test('Reports keeps both custom dates when opening Compare', () => {
+  const period = format.rangePeriod(dayjs('2026-10-03'), dayjs('2026-10-15'));
+  const { views, routes } = render('(tabs)/reports', { period });
+  views.find(v => v.title === 'Compare periods').onPress();
+  const compare = render('compare', { params: routes[0].params });
+  assert.deepEqual(compare.queries[0].deps.slice(2), [period.from, period.to]);
+});
+
+test('Activity report tabs send the selected totals and correct series to each graph', () => {
+  const period = format.monthPeriod(dayjs('2027-01-06'), 25);
+  const cycles = format.trendPeriods(period, 12, 25);
+  const selected = { purchases: 1250, repayments: 300, emi: 550, interest: 50, principal: 500, pocketOut: 400, pocketIn: 1150, lent: 400, returned: 150 };
+  const series = cycles.map(() => selected);
+  for (const [tab, out, incoming] of [['Cards',1250,300], ['Loans',550,50], ['Pocket',400,1150], ['Lending',400,150]]) {
+    const { views } = render('ActivityReport', { tab, props: { period, months: 12, startDay: 25 }, results: [{ selected, series, cycles, period }] });
+    const points = views.find(v => v.name === 'TrendChart').points;
+    assert.equal(points.length, 12);
+    assert.deepEqual([points[11].expense, points[11].income], [out, incoming]);
+    assert.deepEqual(views.find(v => v.name === 'RankBars').items.map(i => i.value), [out, incoming]);
+  }
+});
+
+test('Chart components retain all twelve months, legend labels and hidden amounts', () => {
+  const points = Array.from({ length: 12 }, (_, i) => ({ label: String(i + 1), expense: 100 + i, income: 40 + i }));
+  const options = { chart: true, hide: true, props: { points, labels: ['Charges', 'Payments'] } };
+  const trend = render('TrendChart', options);
+  const line = trend.views.find(v => v.name === 'LineChart');
+  assert.deepEqual(line.data.map(d => d.value), points.map(p => p.expense));
+  assert.deepEqual(line.data2.map(d => d.value), points.map(p => p.income));
+  assert.match(trend.html, /Charges/);
+  assert.match(trend.html, /Payments/);
+  assert.doesNotMatch(line.formatYLabel('12345'), /\d/);
+  const popup = renderToStaticMarkup(line.pointerConfig.pointerLabelComponent([], null, 11));
+  assert.doesNotMatch(popup, /111|51/);
+  const bars = render('IncomeExpenseBars', options).views.find(v => v.name === 'BarChart');
+  assert.deepEqual(bars.data.map(d => d.value), points.flatMap(p => [p.income, p.expense]));
+  assert.doesNotMatch(bars.formatYLabel('12345'), /\d/);
 });

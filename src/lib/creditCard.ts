@@ -1,0 +1,156 @@
+import dayjs from 'dayjs';
+import type { SQLiteDatabase } from 'expo-sqlite';
+import type { Account, Transaction } from '@/db/types';
+import { bumpData } from '@/store/dataVersion';
+
+export type CardEvent = {
+  id: string;
+  account_id: string;
+  kind: 'statement' | 'receipt';
+  date: number;
+  amount: number;
+  minimum?: number | null;
+  due?: number | null;
+};
+
+type Row = Pick<Transaction, 'id' | 'date' | 'type' | 'account_id' | 'to_account_id' | 'amount' | 'merchant' | 'note'>;
+export type Statement = {
+  close: number;
+  due: number;
+  billed: number;
+  remaining: number;
+  totalAtClose: number;
+  reported?: CardEvent;
+  allocations: { id: string; date: number; amount: number }[];
+};
+
+const cents = (value: number) => Math.round(value * 100);
+const money = (value: number) => value / 100;
+const dateIn = (month: dayjs.Dayjs, day: number) => month.startOf('month').date(Math.min(day, month.daysInMonth()));
+export function closingAt(time: number, day: number) {
+  const month = dayjs(time).startOf('month');
+  const end = dateIn(month, day).endOf('day');
+  return (time <= end.valueOf() ? end : dateIn(month.add(1, 'month'), day).endOf('day')).valueOf();
+}
+export function dueAt(close: number, day: number) {
+  const month = dayjs(close).startOf('month');
+  const due = dateIn(month, day).endOf('day');
+  return (due.valueOf() > close ? due : dateIn(month.add(1, 'month'), day).endOf('day')).valueOf();
+}
+
+// Rebuild from the ledger so backdated entries, edits, deletions and restores all use the same allocation.
+export function cardLedger(card: Account, rows: Row[], events: CardEvent[], now: number) {
+  const day = card.statement_day || 7;
+  const next = closingAt(now, day);
+  const cycles = new Map<number, Statement>();
+  const cycle = (close: number) => {
+    let s = cycles.get(close);
+    if (!s) {
+      s = { close, due: dueAt(close, card.payment_day || 27), billed: 0, remaining: 0, totalAtClose: 0, allocations: [] };
+      cycles.set(close, s);
+    }
+    return s;
+  };
+  for (const e of events.filter(e => e.kind === 'statement')) {
+    const s = cycle(dateIn(dayjs(e.date), day).endOf('day').valueOf());
+    s.reported = e;
+    if (e.due) s.due = dayjs(e.due).endOf('day').valueOf();
+  }
+  const history = rows.filter(r => r.date <= now).sort((a, b) => a.date - b.date);
+  let credit = cents(card.opening_balance);
+  let debt = 0;
+  const pending: Statement[] = [];
+  let firstUnpaid = 0;
+  const add = (s: Statement, delta: number) => {
+    const used = Math.min(credit, delta);
+    credit -= used;
+    s.remaining += delta - used;
+    debt += delta - used;
+  };
+  if (credit < 0) {
+    const opening = -credit;
+    credit = 0;
+    add(cycle(closingAt(history[0]?.date ?? card.created_at, day)), opening);
+  }
+  const groups = new Map<number, Row[]>();
+  for (const row of history) {
+    const close = closingAt(row.date, day);
+    cycle(close);
+    if (!groups.has(close)) groups.set(close, []);
+    groups.get(close)!.push(row);
+  }
+  const ordered = [...cycles.values()].sort((a, b) => a.close - b.close);
+  for (const s of ordered) {
+    pending.push(s);
+    for (const r of groups.get(s.close) ?? []) {
+      const amount = cents(r.amount);
+      if (r.account_id === card.id && r.type !== 'income') {
+        add(s, amount);
+        continue;
+      }
+      let left = amount;
+      while (left && firstUnpaid < pending.length) {
+        const bill = pending[firstUnpaid];
+        const applied = Math.min(left, bill.remaining);
+        if (applied && bill !== s) bill.allocations.push({ id: r.id, date: r.date, amount: money(applied) });
+        bill.remaining -= applied;
+        debt -= applied;
+        left -= applied;
+        if (bill === s) break;
+        if (!bill.remaining) firstUnpaid++;
+      }
+      credit += left;
+    }
+    s.billed = money(s.remaining);
+    s.totalAtClose = money(debt);
+  }
+  let overdue = 0, payable = 0, unbilled = 0;
+  for (const s of ordered) {
+    if (s.close >= now) unbilled += s.remaining;
+    else if (now > s.due) overdue += s.remaining;
+    else payable += s.remaining;
+    s.remaining = money(s.remaining);
+  }
+  const statements = ordered.filter(s => s.close < now && (s.billed || s.reported)).reverse();
+  // A bank transfer can satisfy one issuer receipt, even when SMS arrive in reverse order.
+  const payments = history.filter(r => r.type === 'transfer' && r.to_account_id === card.id && r.account_id);
+  const used = new Set<string>();
+  const receipts = events.filter(e => e.kind === 'receipt').filter(e => {
+    const matches = payments.filter(r => !used.has(r.id) && cents(r.amount) === cents(e.amount) && Math.abs(r.date - e.date) <= 2 * 86400000);
+    if (matches.length !== 1) return true;
+    used.add(matches[0].id);
+    return false;
+  });
+  return { card, statements, history: history.reverse(), next, nextDue: cycles.get(next)?.due ?? dueAt(next, card.payment_day || 27), receipts, overdue: money(overdue), payable: money(payable),
+    unbilled: money(unbilled), liability: money(debt), advance: money(credit),
+    available: card.credit_limit ? money(cents(card.credit_limit) - debt + credit) : null };
+}
+
+export type CardLedger = ReturnType<typeof cardLedger>;
+
+export async function loadCards(db: SQLiteDatabase, now = Date.now()) {
+  const cards = await db.getAllAsync<Account>("SELECT * FROM accounts WHERE type='card' AND archived=0 ORDER BY sort, created_at");
+  return Promise.all(cards.map(async card => {
+    const rows = await db.getAllAsync<Row>(
+      "SELECT id,date,type,account_id,to_account_id,amount,merchant,note FROM transactions WHERE (account_id=? OR (type='transfer' AND to_account_id=?)) AND date<=? ORDER BY date,created_at",
+      [card.id, card.id, now]);
+    const events = await db.getAllAsync<CardEvent>('SELECT * FROM card_events WHERE account_id=? AND dismissed=0 ORDER BY date', [card.id]);
+    return cardLedger(card, rows, events, now);
+  }));
+}
+
+export async function saveCardEvent(db: SQLiteDatabase, e: CardEvent) {
+  await db.runAsync(
+    `INSERT INTO card_events(id,account_id,kind,date,amount,minimum,due) VALUES(?,?,?,?,?,?,?)
+     ON CONFLICT(id) DO UPDATE SET amount=excluded.amount,minimum=excluded.minimum,due=excluded.due,date=excluded.date`,
+    [e.id, e.account_id, e.kind, e.date, e.amount, e.minimum ?? null, e.due ?? null]);
+  bumpData();
+}
+
+export async function saveCardSettings(db: SQLiteDatabase, id: string, day: number, due: number, limit: number, alerts: boolean) {
+  if (![day, due].every(n => Number.isInteger(n) && n >= 1 && n <= 31)) throw new Error('Choose days from 1 to 31');
+  if (!Number.isFinite(limit) || limit < 0) throw new Error('Enter a valid credit limit');
+  await db.runAsync("UPDATE accounts SET statement_day=?, payment_day=?, credit_limit=?, card_alerts=? WHERE id=? AND type='card'",
+    [day, due, limit || null, alerts ? 1 : 0, id]);
+  bumpData();
+}

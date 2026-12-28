@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Alert, Linking, Platform, View } from 'react-native';
-import { router } from 'expo-router';
+import { router, useLocalSearchParams } from 'expo-router';
 import { useSQLiteContext } from 'expo-sqlite';
 import dayjs from 'dayjs';
 import { useTheme } from '@/theme';
@@ -47,7 +47,8 @@ const num = (s: string) => {
   const v = evalAmount(s);
   return v && v > 0 ? v : 0;
 };
-const int = (s: string) => Math.max(0, Math.floor(Number(s.replace(/[^\d]/g, '')) || 0));
+const whole = (s: string) => /^\d*$/.test(s.trim()) && Number.isSafeInteger(Number(s));
+const int = (s: string) => whole(s) ? Number(s) : 0;
 const minuteOf = (ms: number) => dayjs(ms).hour() * 60 + dayjs(ms).minute();
 const timeText = (minute: number) => dayjs().startOf('day').add(minute, 'minute').format('h:mm A');
 const lowerFirst = (s: string) => s.charAt(0).toLowerCase() + s.slice(1);
@@ -56,7 +57,7 @@ const remindText = (daysBefore: number, minute: number) => `${daysBefore === 0 ?
 /** The EMI the form will save: typed, else worked out from loan amount, rate and tenure. */
 function draftEmi(d: Draft) {
   const raw = int(d.years) * 12 + int(d.months);
-  const months = Number.isSafeInteger(raw) && raw <= MAX_EMI_MONTHS ? raw : 0;
+  const months = whole(d.years) && whole(d.months) && raw <= MAX_EMI_MONTHS ? raw : 0;
   const typed = num(d.amount);
   const calc = emiFor(num(d.loan_amount), Number(d.interest_rate) || 0, months);
   return { months, typed, calc, emi: typed || calc };
@@ -80,7 +81,10 @@ export default function Bills() {
     null,
   );
 
-  const all = data?.bills ?? [];
+  const { section, emiCard } = useLocalSearchParams<{ section?: string; emiCard?: string }>();
+  const loansOnly = section === 'loans' || !!emiCard;
+  const billsOnly = !loansOnly && section === 'bills';
+  const all = (data?.bills ?? []).filter(b => loansOnly ? b.kind === 'emi' : !billsOnly || b.kind !== 'emi');
   const emis = all.filter((b) => b.kind === 'emi');
   const bills = all.filter((b) => b.kind !== 'emi');
   const perMonth = (b: Recurring) => installmentAmount(b) * ({ daily: 30, weekly: 4.33, monthly: 1, yearly: 1 / 12 } as const)[b.frequency];
@@ -88,7 +92,7 @@ export default function Bills() {
   const emiTotal = emis.filter((b) => b.active).reduce((s, b) => s + perMonth(b), 0);
   const loans = loansSummary(emis);
 
-  const open = (b?: Recurring, kind: 'bill' | 'emi' = 'bill') => {
+  const open = (b?: Recurring, kind: 'bill' | 'emi' = 'bill', cardId?: string) => {
     const k = b?.kind ?? kind;
     const tenure = b?.tenure_months ?? 0;
     const first = b?.first_due ?? dayjs().add(1, 'month').startOf('day').hour(9).valueOf();
@@ -118,7 +122,7 @@ export default function Bills() {
             amount: '',
             type: 'expense',
             category_id: k === 'emi' ? emiCat : (data?.cats.find((c) => c.name === 'Bills & Utilities')?.id ?? null),
-            account_id: data?.accs[0]?.id ?? null,
+            account_id: cardId ?? data?.accs[0]?.id ?? null,
             frequency: 'monthly',
             next_date: dayjs().add(1, 'month').startOf('day').hour(9).valueOf(),
             remind_days_before: 1,
@@ -138,6 +142,12 @@ export default function Bills() {
     );
   };
 
+  const [openedCard, setOpenedCard] = useState<string>();
+  if (emiCard && emiCard !== openedCard && data?.accs.some(a => a.type === 'card' && a.id === emiCard)) {
+    setOpenedCard(emiCard);
+    open(undefined, 'emi', emiCard);
+  }
+
   const showSaved = async (id: string, closed: boolean) => {
     const saved = (await listRecurring(db)).find(b => b.id === id);
     if (!saved) return;
@@ -145,7 +155,7 @@ export default function Bills() {
     if (closed) return toast('Loan saved · all EMIs paid');
     if (!saved.active) return toast(`${label} saved · paused`);
     if (!saved.notification_id) {
-      if (billRemindAt(saved.next_date, saved.remind_days_before, saved.remind_minute) <= Date.now()) {
+      if (!dayjs(billRemindAt(saved.next_date, saved.remind_days_before, saved.remind_minute)).isAfter(dayjs())) {
         return toast(`${label} saved. The reminder time has passed. Choose a future time for an alert.`, 'info');
       }
       if (Platform.OS === 'web') return toast(`${label} saved without a phone alert.`, 'info');
@@ -163,10 +173,15 @@ export default function Bills() {
     if (draft.kind === 'emi') {
       const { months, emi } = draftEmi(draft);
       if (!months) return toast('Enter a tenure of 1 to 1,200 months', 'error');
+      if (!whole(draft.paid_count) || int(draft.paid_count) > months) return toast(`Enter 0 to ${months} paid EMIs`, 'error');
+      if (draft.interest_rate.trim() && (!/^\d*\.?\d+$/.test(draft.interest_rate.trim()) || !Number.isFinite(Number(draft.interest_rate)))) return toast('Enter a valid annual interest rate', 'error');
+      if (draft.amount.trim() && !num(draft.amount)) return toast('Enter a positive EMI or clear it to calculate', 'error');
+      if (draft.loan_amount.trim() && !num(draft.loan_amount)) return toast('Check the loan amount', 'error');
+      if (draft.down_payment.trim() && (evalAmount(draft.down_payment) ?? -1) < 0) return toast('Check the down payment', 'error');
       if (!emi) return toast('Enter the EMI, or the loan amount and interest rate', 'error');
       if (dayjs(draft.bought_on).startOf('day').valueOf() > draft.first_due) return toast('Bought on should be before the first EMI date', 'error');
       if (num(draft.loan_amount) && emi * months + finalAdjustment(num(draft.loan_amount), emi, months) + 0.001 < num(draft.loan_amount)) return toast(`${months} EMIs of ${fmt(emi)} do not cover the loan amount: check the EMI or tenure`, 'error');
-      const paid = Math.min(months, int(draft.paid_count));
+      const paid = int(draft.paid_count);
       const principal = num(draft.loan_amount) || null;
       const rate = draft.interest_rate.trim() ? Number(draft.interest_rate) || 0 : principal ? rateForEmi(principal, emi, months) : null;
       const done = paid >= months;
@@ -256,7 +271,8 @@ export default function Bills() {
     const when = lowerFirst(remindText(b.remind_days_before, b.remind_minute ?? 540));
     const daily = timeText(b.remind_minute ?? 540);
     if (at > now) return `${when} · next ${dayjs(at).format('ddd, D MMM · h:mm A')}`;
-    return b.next_date < now
+    if (b.auto_add) return 'Auto-add on the due date · check Activity for the payment';
+    return dayjs(b.next_date).isBefore(now, 'day')
       ? `EMI ${installmentNumber(b)} overdue · every day at ${daily} until it is marked paid`
       : `${when} · not paid by the due date: every day at ${daily} from ${dayjs(b.next_date).add(1, 'day').format('D MMM')}`;
   };
@@ -293,7 +309,7 @@ export default function Bills() {
   const d = draft;
   const preview = d?.kind === 'emi' ? draftEmi(d) : null;
   const previewInfo = preview && preview.emi && preview.months ? loanInfo({ emi: preview.emi, months: preview.months, paid: Math.min(preview.months, int(d!.paid_count)), principal: num(d!.loan_amount) || null, yearlyRate: d!.interest_rate.trim() ? Number(d!.interest_rate) || 0 : null, down: num(d!.down_payment) }) : null;
-  const dueByNow = d?.kind === 'emi' ? emisDueBy(d.first_due, now) : 0;
+  const dueByNow = d?.kind === 'emi' ? emisDueBy(d.first_due, dayjs(now).endOf('day').valueOf()) : 0;
   // the next reminder, from the due date + reminder day / time (bills: next due; EMI: next unpaid EMI)
   const original = d?.id ? all.find(b => b.id === d.id) : null;
   const unchanged = original && d && original.first_due === d.first_due && original.paid_count === int(d.paid_count);
@@ -305,18 +321,19 @@ export default function Bills() {
   return (
     <Screen>
       <Card style={{ gap: 4 }}>
-        <T v="small">Committed every month</T>
+        <T v="small">{loansOnly ? 'Monthly EMIs' : billsOnly ? 'Monthly recurring expenses' : 'Committed every month'}</T>
         <T v="title">{fmt(monthlyTotal)}</T>
         <T v="small">
-          {all.filter((b) => b.active).length} active · {fmt(emiTotal)} in EMIs
+          {all.filter((b) => b.active).length} active{loansOnly ? ` · ${fmt(loans.left)} still to pay` : billsOnly ? '' : ` · ${fmt(emiTotal)} in EMIs`}
         </T>
       </Card>
 
-      {all.length === 0 ? (
-        <EmptyState icon="calendar-clock" title="No bills yet" subtitle="Rent, EB, Netflix, loan EMIs… get a reminder before each due date. UPI AutoPay SMS can create these for you." />
+      {data && all.length === 0 ? (
+        loansOnly ? <EmptyState icon="bank-outline" title="No loans yet" subtitle="Add your first loan to track EMIs, interest and payment reminders." />
+          : <EmptyState icon="calendar-clock" title="No bills yet" subtitle="Track rent, utilities and subscriptions with recurring reminders." />
       ) : null}
 
-      {emis.length ? (
+      {emis.length && !loansOnly ? (
         <View style={{ gap: 2 }}>
           <SectionTitle title="Loans & EMIs" />
           {loans.count ? (
@@ -356,8 +373,8 @@ export default function Bills() {
       ))}
 
       <View style={{ flexDirection: 'row', gap: 8 }}>
-        <Button title="Add bill" icon="plus" variant="gradient" style={{ flex: 1 }} onPress={() => open(undefined, 'bill')} />
-        <Button title="Add loan EMI" icon="bank-plus" variant="secondary" style={{ flex: 1 }} onPress={() => open(undefined, 'emi')} />
+        {!loansOnly ? <Button title="Add bill" icon="plus" variant="gradient" style={{ flex: 1 }} onPress={() => open(undefined, 'bill')} /> : null}
+        {!billsOnly ? <Button title="Add loan EMI" icon="bank-plus" variant={loansOnly ? 'gradient' : 'secondary'} style={{ flex: 1 }} onPress={() => open(undefined, 'emi')} /> : null}
       </View>
 
       <Sheet visible={!!d} onClose={() => setDraft(null)} title={d?.id ? (d.kind === 'emi' ? 'Edit loan EMI' : 'Edit bill') : d?.kind === 'emi' ? 'New loan EMI' : 'New bill'}>

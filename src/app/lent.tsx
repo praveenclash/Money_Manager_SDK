@@ -11,6 +11,7 @@ import {
   deleteLending,
   findBackTwins,
   findLendTwins,
+  isPocketLoan,
   lendingRows,
   listAccounts,
   listLendings,
@@ -222,7 +223,7 @@ export default function Lent() {
   const remove = (l: Lending) =>
     Alert.alert(
       `Delete reminder for ${l.person}?`,
-      l.account_id || l.returned
+      isPocketLoan(l.id) ? 'This removes the Pocket withdrawal and its repayments. Bank SMS receipts stay as income.' : l.account_id || l.returned
         ? 'Entries you added by hand are removed. Ones from a bank SMS stay in Activity as expense / income, since that money really moved, so your balance still matches the bank.'
         : 'Only this reminder is removed.',
       [
@@ -248,7 +249,12 @@ export default function Lent() {
       {
         text: 'Mark due',
         onPress: async () => {
-          const kept = await reopenLending(db, l.id);
+          let kept: string[];
+          try {
+            kept = await reopenLending(db, l.id);
+          } catch (error) {
+            return toast((error as Error).message, 'error');
+          }
           // those incomes are not this money back: no "Money back?" for them again
           if (kept.length) await setSetting(db, 'lendSkipped', [...lendSkipped, ...kept.flatMap((x) => [`${l.id}:${x}`, `*:${x}`])].slice(-300));
           await syncReminder(db, l.id);
@@ -353,7 +359,7 @@ export default function Lent() {
               />
             ) : null}
             <T v="small">Money went out of</T>
-            {bankOut ? (
+            {isPocketLoan(draft.id) ? <T v="label">Pocket savings</T> : bankOut ? (
               <T v="tiny" color={t.textMuted}>
                 {fmt(bankOut.amount)} left {accName(bankOut.account_id) ?? 'the account'} as its bank SMS says, so that stays. Changing the amount here only changes what is to collect.
               </T>
@@ -371,7 +377,7 @@ export default function Lent() {
             <DateTimeField label="Given on" value={draft.lent_on} onChange={(ms) => setDraft({ ...draft, lent_on: ms })} showTime={false} />
             <LendRemindFields remind={draft.remind} remindAt={draft.remind_at} onChange={(remind, remind_at) => setDraft({ ...draft, remind, remind_at })} />
             <Input label="Note" icon="note-text-outline" value={draft.note} onChangeText={(v) => setDraft({ ...draft, note: v })} placeholder="e.g. For his bike repair, return by Pongal" multiline />
-            <Button title="Save" icon="check" variant="gradient" onPress={() => save()} />
+            <Button title="Save" icon="check" variant="gradient" onPress={() => save().catch(e => toast(e.message, 'error'))} />
             {draft.id ? (
               <Button
                 title="Delete reminder"
@@ -405,7 +411,7 @@ export default function Lent() {
               {data.accounts.map((a) => (
                 <Chip key={a.id} label={a.name} icon={a.icon} color={a.color} selected={receive.account_id === a.id} onPress={() => setReceive({ ...receive, account_id: a.id })} />
               ))}
-              <Chip label="Not into an account" icon="note-text-outline" selected={!receive.account_id} onPress={() => setReceive({ ...receive, account_id: null })} />
+              <Chip label={isPocketLoan(receive.lending.id) ? 'Pocket savings' : 'Not into an account'} icon="note-text-outline" selected={!receive.account_id} onPress={() => setReceive({ ...receive, account_id: null })} />
             </ChipRow>
             {!receive.account_id && receive.lending.account_id ? (
               <T v="tiny" color={t.warning}>
@@ -432,7 +438,7 @@ export default function Lent() {
             </T>
             <T v="small" numberOfLines={1}>
               Given {dayjs(l.lent_on).format('D MMM')}
-              {l.account_id ? ` · from ${accName(l.account_id) ?? 'account'}` : ''}
+              {isPocketLoan(l.id) ? ' · from Pocket' : l.account_id ? ` · from ${accName(l.account_id) ?? 'account'}` : ''}
             </T>
           </View>
           <View style={{ alignItems: 'flex-end' }}>
@@ -486,7 +492,7 @@ export default function Lent() {
             </View>
           ))}
         <View style={{ flexDirection: 'row', gap: 8 }}>
-          <Button title="Got it back" icon="hand-coin" small style={{ flex: 1 }} onPress={() => setReceive({ lending: l, amount: String(due), account_id: l.account_id ?? data.accounts[0]?.id ?? null })} />
+          <Button title="Got it back" icon="hand-coin" small style={{ flex: 1 }} onPress={() => setReceive({ lending: l, amount: String(due), account_id: isPocketLoan(l.id) ? null : l.account_id ?? data.accounts[0]?.id ?? null })} />
           <Button title="Edit" icon="pencil-outline" small variant="secondary" style={{ flex: 1 }} onPress={() => edit(l)} />
         </View>
       </Card>
@@ -518,7 +524,7 @@ function Timeline({ l, rows, accName, fmt, t, onNotThis }: TimelineProps) {
       icon: 'arrow-top-right',
       color: t.expense,
       title: `Gave ${fmt(l.amount)}`,
-      sub: `${when(out?.date ?? l.lent_on)} · ${l.account_id ? `from ${accName(l.account_id) ?? 'an account'}` : 'just a note'}${out?.sms_hash ? ' · bank SMS' : ''}`,
+      sub: `${when(out?.date ?? l.lent_on)} · ${isPocketLoan(l.id) ? 'from Pocket' : l.account_id ? `from ${accName(l.account_id) ?? 'an account'}` : 'just a note'}${out?.sms_hash ? ' · bank SMS' : ''}`,
     },
     ...backs.map((r) => ({
       key: r.id,
@@ -528,7 +534,7 @@ function Timeline({ l, rows, accName, fmt, t, onNotThis }: TimelineProps) {
       sub: `${when(r.date)} · into ${accName(r.to_account_id) ?? 'an account'}${r.sms_hash ? ' · bank SMS' : ''}`,
       row: r,
     })),
-    ...(noAccount > 0.005 ? [{ key: 'na', icon: 'arrow-bottom-left', color: t.income, title: `Got back ${fmt(noAccount)}`, sub: 'Not added to an account' }] : []),
+    ...(noAccount > 0.005 ? [{ key: 'na', icon: 'arrow-bottom-left', color: t.income, title: `Got back ${fmt(noAccount)}`, sub: isPocketLoan(l.id) ? 'Returned to Pocket' : 'Not added to an account' }] : []),
     l.settled_at
       ? { key: 'end', icon: 'check-circle', color: t.income, title: 'Paid back in full', sub: when(l.settled_at) }
       : {

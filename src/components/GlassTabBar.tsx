@@ -25,6 +25,7 @@ const ICONS: Record<string, string> = {
   transactions: 'receipt-text',
   reports: 'chart-box',
   more: 'view-grid',
+  admin: 'shield-account',
 };
 
 /**

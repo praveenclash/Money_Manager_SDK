@@ -9,8 +9,9 @@ import Constants from 'expo-constants';
 import { useSettings } from '@/store/settings';
 import { resetAll, wipeAll } from '@/db/repo';
 import { cancelAllNotifications, cancelNotification, scheduleDailyReminder } from '@/lib/notify';
-import { applyFont, FONT_OPTIONS } from '@/theme/fonts';
-import { ACCENTS, type PresetAccent } from '@/theme';
+import { applyFont } from '@/theme/fonts';
+import { CitySharing } from '@/components/DeviceGate';
+import { AppearanceCard } from '@/components/AppearanceCard';
 import { Button, Card, Chip, ChipRow, HeroCard, Icon, Input, Row, Screen, SectionTitle, SwitchRow, T, toast } from '@/components/ui';
 import { Avatar } from '@/components/Avatar';
 import { useDbQuery } from '@/hooks/useDbQuery';
@@ -98,6 +99,7 @@ export default function Settings() {
           <ProfileStat value={user ? (s.driveLastBackup ? dayjs(s.driveLastBackup).format('D MMM') : 'Not yet') : 'Off'} label="Drive backup" />
         </View>
       </HeroCard>
+      <CitySharing />
 
       <View style={{ flexDirection: 'row', gap: 8 }}>
         {user ? (
@@ -125,19 +127,14 @@ export default function Settings() {
         </ChipRow>
       </Card>
 
-      <Card style={{ gap: 0 }}>
-        <SectionTitle title="Appearance" />
-        <Row
-          icon="palette-outline"
-          title="Theme, colours & font"
-          subtitle={[
-            s.themeMode === 'system' ? 'System mode' : s.themeMode === 'dark' ? 'Dark' : 'Light',
-            s.accent === 'custom' ? 'Custom colour' : (ACCENTS[s.accent as PresetAccent]?.name ?? 'Teal'),
-            FONT_OPTIONS.find((f) => f.key === s.fontStyle)?.label ?? 'System',
-          ].join(' · ')}
-          onPress={() => router.push('/appearance')}
-        />
+      <Card style={{ gap: 2 }}>
+        <SectionTitle title="Payment settings" />
+        <Row icon="bank-outline" title="Loans & EMIs" subtitle="Edit a loan to change its account, auto-add or reminders" onPress={() => router.push({ pathname: '/bills', params: { section: 'loans' } })} />
+        <Row icon="credit-card-outline" title="Credit cards" subtitle="Credit limits, statement dates and due alerts" onPress={() => router.push('/credit-cards')} />
+        <Row icon="calendar-clock" title="Bills & subscriptions" subtitle="Recurring dates and reminders" onPress={() => router.push({ pathname: '/bills', params: { section: 'bills' } })} />
       </Card>
+
+      <AppearanceCard />
 
       <Card style={{ gap: 0 }}>
         <SectionTitle title="Security & privacy" />

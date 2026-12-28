@@ -1,0 +1,28 @@
+# Money Manager device approval
+
+## Project setup
+
+1. Open [SQL Editor](https://supabase.com/dashboard/project/ghvmgyqtnqcsowagpxbe/sql/new) as the project owner. Run the whole [device-approval.sql](./device-approval.sql) once. Re-running it preserves device decisions.
+2. In [Authentication → Providers](https://supabase.com/dashboard/project/ghvmgyqtnqcsowagpxbe/auth/providers) enable Google. Use the existing Google Cloud **Web application** OAuth client matching `EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID` in .env. Put the web client ID first, then any additional native client IDs required by the project. Paste the matching OAuth client secret only into Supabase. Register the callback shown there in Google's authorized redirect URIs. Use only Google as the OAuth provider for this app.
+3. Confirm that the Android package and signing certificate SHA-1 for the installed build match a Google Android OAuth client in the same Google project. Google testing mode requires adding test accounts. For iOS set `EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID` before building.
+4. Build and install a new native app with this project's EAS configuration. Expo Go and older APKs cannot enforce this gate. Only the project URL and publishable key belong in public Supabase environment variables. Never bundle a service-role key or OAuth client secret.
+5. Sign in as praveenclash004@gmail.com or praveenvenkatesh05@gmail.com. The server automatically approves new installations for these verified admin accounts. Open the shield tab. Other accounts stay pending until approved. The contact button emails the first admin.
+
+## Verify with two phones
+
+- Open the app on the second phone as a different Google user. Match the eight-character device code with the one in Admin. Refresh the admin list after new requests. Tap Approve and confirm.
+- Share a city from the waiting screen or Profile & settings. Confirm the city name before sending. Declining has no effect on approval. Remove it from the same screen. Only the last shared city and timestamp are shown. The phone uses its geocoder and sends no coordinates to Supabase.
+- Lock the installation while it is open. Check that it switches to App locked. Unlock and retry. Check offline, background return, sign-out and a fresh installation. Realtime is backed by a 25-second foreground check with a 12-second timeout. Last check-in is approximate and updates at most every five minutes.
+- Device entries are account and installation pairs. Counts exclude admins and include old installs until removed by the project owner. They cannot prove that an APK is still installed. Lock affects this app only. It does not erase local data, disable other apps or cancel alerts already scheduled by the operating system. A modified or older APK could bypass local checks. Keep protected server resources behind server-side authorization.
+- If both admin devices are locked, the project owner can change status in Table Editor. Do not grant app clients direct write access.
+
+## Local database tests
+
+From the project root in PowerShell, run against a temporary PostgreSQL database with mock Auth claims.
+
+```powershell
+npm install --prefix "$env:TEMP\money-device-db-test" @electric-sql/pglite
+Copy-Item scripts/test-device-access.mjs "$env:TEMP\money-device-db-test\test.mjs"
+node "$env:TEMP\money-device-db-test\test.mjs"
+```
+

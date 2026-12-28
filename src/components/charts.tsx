@@ -85,7 +85,7 @@ export function DonutChart({ data, title = 'Total', maxLegend = 6, onSlicePress 
 }
 
 /** Gradient area lines: income vs expense trend. */
-export function TrendChart({ points, height = 190, showIncome = true }: { points: { label: string; income: number; expense: number }[]; height?: number; showIncome?: boolean }) {
+export function TrendChart({ points, height = 190, showIncome = true, labels = ['Expense', 'Income'] }: { points: { label: string; income: number; expense: number }[]; height?: number; showIncome?: boolean; labels?: readonly [string, string] }) {
   const t = useTheme();
   const [width, onLayout] = useLayoutWidth();
   const { compact } = useMoney();
@@ -99,9 +99,8 @@ export function TrendChart({ points, height = 190, showIncome = true }: { points
       {width > 0 ? (
       <LineChart
         areaChart
-        curved
         isAnimated
-        data={points.map((p) => ({ value: p.expense, label: p.label }))}
+        data={points.map((p, i) => ({ value: p.expense, label: spacing < 30 && i % 2 ? '' : p.label }))}
         data2={showIncome ? points.map((p) => ({ value: p.income })) : undefined}
         height={height}
         width={chartWidth}
@@ -136,23 +135,23 @@ export function TrendChart({ points, height = 190, showIncome = true }: { points
           pointerStripWidth: 1,
           pointerColor: t.primary,
           radius: 5,
-          pointerLabelWidth: 130,
+          pointerLabelWidth: 160,
           pointerLabelHeight: 70,
           activatePointersOnLongPress: true,
           autoAdjustPointerLabelPosition: true,
           pointerLabelComponent: (items: { value: number }[], _s: unknown, index: number) => (
             <View style={{ backgroundColor: t.card, borderRadius: 10, padding: 8, borderWidth: 1, borderColor: t.border, gap: 2 }}>
               <Text style={{ color: t.textMuted, fontSize: 11 }}>{points[index]?.label}</Text>
-              <Text style={{ color: t.expense, fontSize: 12, fontWeight: '700' }}>Out {compact(items[0]?.value ?? 0)}</Text>
-              {showIncome ? <Text style={{ color: t.income, fontSize: 12, fontWeight: '700' }}>In {compact(items[1]?.value ?? 0)}</Text> : null}
+              <Text style={{ color: t.expense, fontSize: 12, fontWeight: '700' }}>{labels[0]} {compact(points[index]?.expense ?? items[0]?.value ?? 0)}</Text>
+              {showIncome ? <Text style={{ color: t.income, fontSize: 12, fontWeight: '700' }}>{labels[1]} {compact(points[index]?.income ?? items[1]?.value ?? 0)}</Text> : null}
             </View>
           ),
         }}
       />
       ) : null}
       <View style={{ flexDirection: 'row', gap: 16, justifyContent: 'center', marginTop: 8 }}>
-        <Legend color={t.expense} label="Expense" />
-        {showIncome ? <Legend color={t.income} label="Income" /> : null}
+        <Legend color={t.expense} label={labels[0]} />
+        {showIncome ? <Legend color={t.income} label={labels[1]} /> : null}
       </View>
     </View>
   );
@@ -224,11 +223,12 @@ export function IncomeExpenseBars({ points, height = 170 }: { points: { label: s
   if (!points.some((p) => p.income > 0 || p.expense > 0)) return <NoChartData height={height} text="No income or expense yet" />;
   const avail = Math.max(0, width - Y_LABEL - 12);
   const group = avail / Math.max(1, points.length);
-  const barWidth = Math.max(6, Math.min(18, group * 0.32));
+  const barWidth = Math.max(3, Math.min(18, group * 0.32));
+  const gap = Math.min(3, group * 0.12);
   const max = Math.max(1, ...points.flatMap((p) => [p.income, p.expense]));
-  const data = points.flatMap((p) => [
-    { value: p.income, label: p.label, spacing: 3, frontColor: t.income, gradientColor: withAlpha(t.income, 0.4), labelWidth: barWidth * 2 + 6 },
-    { value: p.expense, frontColor: t.expense, gradientColor: withAlpha(t.expense, 0.4), spacing: Math.max(6, group - barWidth * 2 - 3) },
+  const data = points.flatMap((p, i) => [
+    { value: p.income, label: group < 30 && i % 2 ? '' : p.label, spacing: gap, frontColor: t.income, gradientColor: withAlpha(t.income, 0.4), labelWidth: Math.max(30, barWidth * 2 + 6) },
+    { value: p.expense, frontColor: t.expense, gradientColor: withAlpha(t.expense, 0.4), spacing: Math.max(2, group - barWidth * 2 - gap) },
   ]);
   const lbl = { color: t.textFaint, fontSize: 10 };
   return (

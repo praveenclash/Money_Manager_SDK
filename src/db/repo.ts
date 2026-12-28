@@ -472,7 +472,8 @@ async function unpayBill(db: SQLiteDatabase, billId: string, paidAt: number, due
     const before = r.paid_count ?? 0;
     if (before <= 0) return null;
     const paid = before - 1;
-    const next = Math.min(r.next_date, due ?? (r.first_due ? emiDueDate(r.first_due, paid) : r.next_date));
+    const removedDue = due ?? (r.first_due ? emiDueDate(r.first_due, paid) : r.next_date);
+    const next = before >= r.tenure_months ? removedDue : Math.min(r.next_date, removedDue);
     await db.runAsync('UPDATE recurring SET paid_count = ?, next_date = ?, active = CASE WHEN ? THEN 1 ELSE active END WHERE id = ?', [paid, next, before >= r.tenure_months ? 1 : 0, billId]);
     return billId;
   }
@@ -631,8 +632,9 @@ export async function topMerchants(db: SQLiteDatabase, from: number, to: number,
 
 export async function paymentModeTotals(db: SQLiteDatabase, from: number, to: number) {
   return db.getAllAsync<{ payment_mode: PaymentMode; total: number; count: number }>(
-    `SELECT payment_mode, SUM(amount) total, COUNT(*) count FROM transactions
-     WHERE type='expense' AND date >= ? AND date < ? GROUP BY payment_mode ORDER BY total DESC`,
+    `SELECT CASE WHEN a.type='card' AND t.payment_mode='other' THEN 'card' ELSE t.payment_mode END payment_mode,
+            SUM(t.amount) total, COUNT(*) count FROM transactions t LEFT JOIN accounts a ON a.id=t.account_id
+     WHERE t.type='expense' AND t.date >= ? AND t.date < ? GROUP BY 1 ORDER BY total DESC`,
     [from, to],
   );
 }
@@ -909,7 +911,7 @@ export async function recategorizeMerchant(db: SQLiteDatabase, merchant: string,
 /* Backup / restore                                                     */
 /* ------------------------------------------------------------------ */
 
-const BACKUP_TABLES = ['accounts', 'categories', 'transactions', 'budgets', 'recurring', 'merchant_rules', 'goals', 'lendings', 'pocket', 'sync_tombstones', 'settings'] as const;
+const BACKUP_TABLES = ['accounts', 'categories', 'transactions', 'budgets', 'recurring', 'merchant_rules', 'goals', 'lendings', 'pocket', 'sync_tombstones', 'card_events', 'settings'] as const;
 
 /** Settings that belong to this phone / login, never taken from (or put in) a backup. */
 const DEVICE_SETTINGS = ['authUser', 'authSkipped', 'driveLastBackup', 'driveSeenModified', 'driveAskedFor', 'smsLastScan', 'reminderNotificationId', 'appLock', 'sheetLastSync', 'sheetLastStatus', 'sheetLastOk'];
@@ -932,6 +934,7 @@ async function validateBackup(db: SQLiteDatabase, data: Record<string, BackupRow
   const legacy = ['goals', 'lendings', 'pocket', 'sync_tombstones', 'sms_messages'];
   const ids = new Map<string, Set<string>>();
   for (const table of [...BACKUP_TABLES, 'sms_messages']) {
+    if (table === 'card_events' && !(table in data)) continue;
     if (version === 1 && legacy.includes(table) && !(table in data)) continue;
     const rows = data[table];
     if (!Array.isArray(rows)) throw new Error(`Missing backup table: ${table}`);
@@ -1026,7 +1029,9 @@ export async function wipeAll(db: SQLiteDatabase) {
   await write(db, async () => {
     // Standalone savings stay. Entries posted to accounts are deleted with their transactions.
     await db.execAsync('DELETE FROM pocket WHERE account_id IS NOT NULL');
-    for (const t of ['transactions', 'attachments', 'budgets', 'recurring', 'sms_messages', 'merchant_rules', 'lendings', 'notifications']) await db.runAsync(`DELETE FROM ${t}`);
+    // Keep the savings history editable after its reminders are cleared.
+    await db.execAsync("UPDATE pocket SET id = 'saved-' || id WHERE id GLOB 'pl-*'");
+    for (const t of ['transactions', 'attachments', 'budgets', 'recurring', 'sms_messages', 'merchant_rules', 'lendings', 'card_events', 'notifications']) await db.runAsync(`DELETE FROM ${t}`);
   });
   bumpData();
 }
@@ -1206,7 +1211,12 @@ export async function getLending(db: SQLiteDatabase, id: string) {
   return db.getFirstAsync<Lending>('SELECT * FROM lendings WHERE id = ?', [id]);
 }
 
+// Pocket loans share their lending ID with the withdrawal. Returns append ":<uuid>".
+export const isPocketLoan = (id?: string) => !!id?.startsWith('pl-');
+
 export type LendingInput = {
+  /** Created in Pocket. Replace an existing entry when converting a withdrawal. */
+  pocket?: { replaceId?: string };
   id?: string;
   person: string;
   amount: number;
@@ -1226,7 +1236,8 @@ export type LendingInput = {
  * The amount can't go below what was already got back.
  */
 export async function saveLending(db: SQLiteDatabase, l: LendingInput): Promise<string> {
-  const id = l.id ?? randomUUID();
+  const id = l.id ?? (l.pocket && !l.account_id ? 'pl-' : '') + randomUUID();
+  if (isPocketLoan(id) && l.account_id) throw new Error('This loan came from Pocket.');
   const now = Date.now();
   const prev = l.id ? await getLending(db, l.id) : null;
   const returned = prev?.returned ?? 0;
@@ -1243,6 +1254,20 @@ export async function saveLending(db: SQLiteDatabase, l: LendingInput): Promise<
   const bankOut = l.id ? await db.getFirstAsync<Transaction>('SELECT * FROM transactions WHERE id = ? AND sms_hash IS NOT NULL', [txId]) : null;
   const accountId = bankOut ? bankOut.account_id : l.account_id;
   await write(db, async () => {
+    const replace = l.pocket?.replaceId;
+    if (replace) {
+      await db.runAsync('DELETE FROM pocket WHERE id = ?', [replace]);
+      await db.runAsync('DELETE FROM transactions WHERE id = ?', [pocketTxnId(replace)]);
+    }
+    if (isPocketLoan(id)) {
+      await db.runAsync(
+        `INSERT INTO pocket (id, kind, amount, person, note, date, created_at) VALUES (?, 'out', ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET amount=excluded.amount, person=excluded.person, note=excluded.note, date=excluded.date`,
+        [id, amount, person, note, l.lent_on, now],
+      );
+      await db.runAsync("UPDATE pocket SET person = ? WHERE instr(id, ?) = 1", [person, id + ':']);
+    }
+    if (replace || isPocketLoan(id)) await checkPocketBalance(db);
     await db.runAsync(
       `INSERT INTO lendings (id, person, amount, returned, account_id, note, lent_on, remind_at, notification_id, settled_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)
        ON CONFLICT(id) DO UPDATE SET person=excluded.person, amount=excluded.amount, account_id=excluded.account_id, note=excluded.note,
@@ -1332,6 +1357,12 @@ export async function receiveLendingTxn(
   const txnId = into ? randomUUID() : null;
   await write(db, async () => {
     await db.runAsync('UPDATE lendings SET returned = ?, settled_at = ? WHERE id = ?', [returned, settled ? now : null, id]);
+    if (!into && isPocketLoan(id)) {
+      await db.runAsync(
+        "INSERT INTO pocket (id, kind, amount, person, note, date, created_at) VALUES (?, 'in', ?, ?, 'Money returned', ?, ?)",
+        [id + ':' + randomUUID(), take, l.person, when, now],
+      );
+    }
     // the income goes first: its SMS link (sms_hash is unique) moves to the money-back row
     if (from) {
       await db.runAsync('DELETE FROM transactions WHERE id = ?', [from.id]);
@@ -1477,6 +1508,10 @@ export async function reopenLending(db: SQLiteDatabase, id: string): Promise<str
     for (const k of kept) await db.runAsync(TO_INCOME_SQL, [other, Date.now(), k.id]);
     await db.runAsync('DELETE FROM transactions WHERE lending_id = ? AND id != ?', [id, lendOutId(id)]);
     await db.runAsync('UPDATE lendings SET returned = 0, settled_at = NULL WHERE id = ?', [id]);
+    if (isPocketLoan(id)) {
+      await db.runAsync('DELETE FROM pocket WHERE instr(id, ?) = 1', [id + ':']);
+      await checkPocketBalance(db);
+    }
   });
   bumpData();
   return kept.map((k) => k.id);
@@ -1557,6 +1592,7 @@ export async function deleteLending(db: SQLiteDatabase, id: string): Promise<{ k
     );
     await db.runAsync('DELETE FROM transactions WHERE lending_id = ?', [id]);
     await db.runAsync('DELETE FROM lendings WHERE id = ?', [id]);
+    if (isPocketLoan(id)) await db.runAsync('DELETE FROM pocket WHERE id = ? OR instr(id, ?) = 1', [id, id + ':']);
   });
   bumpData();
   // the money-back ones are now plain incomes: the caller keeps them off other reminders (lendSkipped "*:<id>")

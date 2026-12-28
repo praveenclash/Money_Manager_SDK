@@ -17,6 +17,7 @@ import { Button, Card, GradientHeader, HeaderIconButton, Icon, IconCircle, Progr
 import { TxnRow, useMoney } from '@/components/finance';
 import { PeriodPicker } from '@/components/PeriodPicker';
 import { MoneySplit } from '@/components/MoneySplit';
+import { CardSummary } from '@/components/CardSummary';
 import { Avatar } from '@/components/Avatar';
 import { DonutChart, SpendBars } from '@/components/charts';
 import type { UpcomingInfo } from '@/lib/smsImport';
@@ -168,12 +169,15 @@ export default function Home() {
             <MoneySplit
               accounts={data.accounts}
               pocket={data.pocket.total}
-              onAccount={(id) => router.push({ pathname: '/transactions', params: { account: id, at: String(nowMs()) } })}
+              onAccount={(id) => data.accounts.some(a => a.id === id && a.type === 'card')
+                ? router.push({ pathname: '/credit-cards', params: { id } })
+                : router.push({ pathname: '/transactions', params: { account: id, at: String(nowMs()) } })}
               onPocket={() => router.push('/pocket')}
               onManage={() => router.push('/accounts')}
             />
           ) : null}
 
+          {data?.accounts.some(a => a.type === 'card') ? <CardSummary /> : null}
           {smsSupported() ? null : (
             <Card style={{ flexDirection: 'row', gap: 12, alignItems: 'center' }} onPress={() => router.push('/sms')}>
               <IconCircle icon="information-outline" color={t.transfer} />
@@ -253,7 +257,7 @@ export default function Home() {
             <Card style={{ gap: 6 }}>
               <SectionTitle title="Bills due soon" action="All bills" onAction={() => router.push('/bills')} />
               {dueSoon.map((b) => {
-                const overdue = b.next_date < now;
+                const overdue = b.kind === 'emi' ? dayjs(b.next_date).isBefore(now, 'day') : b.next_date < now;
                 return (
                   <View key={b.id} style={{ flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 6 }}>
                     <IconCircle icon={b.category_icon ?? 'calendar-clock'} color={b.category_color ?? t.primary} size={38} />

@@ -40,12 +40,21 @@ export function useDbQuery<T>(fn: (db: SQLiteDatabase) => Promise<T>, deps: unkn
   return { data: state.data, loading: state.loading, reload };
 }
 
-/** Current time, refreshed whenever the screen gains focus (keeps render pure). */
+/** Refresh on focus and at local midnight so due dates roll over on an open screen. */
 export function useNow() {
   const [now, setNow] = useState(() => Date.now());
   useFocusEffect(
     useCallback(() => {
-      setNow(Date.now());
+      let timer: ReturnType<typeof setTimeout>;
+      const refresh = () => {
+        const current = Date.now();
+        setNow(current);
+        const tomorrow = new Date(current);
+        tomorrow.setHours(24, 0, 0, 0);
+        timer = setTimeout(refresh, tomorrow.valueOf() - current + 50);
+      };
+      refresh();
+      return () => clearTimeout(timer);
     }, []),
   );
   return now;

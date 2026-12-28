@@ -2,8 +2,7 @@
  * Google Sign-In (app login) + access token for Google Drive.
  *
  * The native module only exists in the Android / iOS build (not in Expo Go),
- * so it is required lazily: in Expo Go `google()` returns null and the login
- * screen offers "continue without sign-in".
+ * so it is required lazily: in Expo Go `google()` returns null and access stays closed.
  *
  * Client IDs come from .env (see .env.example):
  *   EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID  — OAuth "Web application" client (required)
@@ -46,7 +45,7 @@ function google(): Lib | null {
 export function googleUnavailableReason(): string | null {
   if (!google()) return 'Google sign-in works in the installed app build (not in Expo Go).';
   if (Platform.OS === 'ios' && !/^[\w-]+\.apps\.googleusercontent\.com$/.test(IOS_CLIENT_ID)) {
-    return 'Google sign-in is unavailable in this iOS build. You can continue without signing in.';
+    return 'Google sign-in is unavailable in this iOS build.';
   }
   if (!WEB_CLIENT_ID) return 'Google client ID is not set yet (EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID in .env).';
   return null;
@@ -106,6 +105,15 @@ export async function googleRestore(): Promise<GoogleUser | null> {
   } catch {
     return null;
   }
+}
+
+export async function googleIdentityToken(expectedId: string) {
+  const g = ensureConfigured();
+  const restored = await g.GoogleSignin.signInSilently();
+  if (restored.type !== 'success' || restored.data.user.id !== expectedId) throw new Error('Sign in again');
+  const { idToken } = await g.GoogleSignin.getTokens();
+  if (!idToken) throw new Error('Google ID token unavailable');
+  return idToken;
 }
 
 export async function googleSignOut() {

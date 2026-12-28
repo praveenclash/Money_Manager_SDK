@@ -2,6 +2,7 @@
 // Run: npm run test:app   (node --import ./scripts/register-ts.mjs scripts/test-app.ts)
 import { existsSync } from 'node:fs';
 import dayjs from 'dayjs';
+import { closingAt, dueAt, loadCards, saveCardSettings } from '../src/lib/creditCard.ts';
 import { openTestDb } from './shims/test-db.ts';
 import { DEFAULT_EXPENSE_CATEGORIES, DEFAULT_INCOME_CATEGORIES, DEFAULT_SUBCATEGORIES, migrateDb, SCHEMA_V1, seedDefaults } from '../src/db/schema.ts';
 import {
@@ -136,7 +137,7 @@ async function main() {
   {
     const db = await freshDb();
     const subTotal = Object.values(DEFAULT_SUBCATEGORIES).reduce((n, l) => n + l.length, 0);
-    eq('fresh db is v15', (await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 15);
+    eq('fresh db is v16', (await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 16);
     ok('notifications.deleted_at exists', (await db.getAllAsync<{ name: string }>('PRAGMA table_info(notifications)')).some((c) => c.name === 'deleted_at'));
     ok('notifications table exists', !!(await db.getFirstAsync("SELECT 1 FROM sqlite_master WHERE name='notifications'")));
     eq('accounts get SMS-balance columns', (await db.getAllAsync<{ name: string }>('PRAGMA table_info(accounts)')).filter((c) => ['sms_balance_hash', 'balance_from_sms'].includes(c.name)).length, 2);
@@ -151,7 +152,7 @@ async function main() {
     await seedDefaults(old);
     await old.execAsync('PRAGMA user_version = 1');
     await migrateDb(old);
-    eq('v1 → v15 upgrade', (await old.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 15);
+    eq('v1 → v16 upgrade', (await old.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 16);
     ok('upgrade adds transactions.recurring_id', (await old.getAllAsync<{ name: string }>('PRAGMA table_info(transactions)')).some((c) => c.name === 'recurring_id'));
     ok('upgrade adds the pocket savings table', (await old.getAllAsync<{ name: string }>('PRAGMA table_info(pocket)')).some((c) => c.name === 'person'));
     const rcols = (await old.getAllAsync<{ name: string }>('PRAGMA table_info(recurring)')).map((c) => c.name);
@@ -1048,6 +1049,49 @@ async function main() {
     const p = { from: dayjs('2026-12-01').valueOf(), to: dayjs('2027-01-01').valueOf() };
     eq('card spend 300, card bill 300 paid from IOB: card back to 0, IOB 700', [(await s.bal())['ICICI Card'], (await s.bal()).IOB], [0, 700]);
     eq('…reports count the spend once (300, not 600)', (await summary(s.db, p.from, p.to)).expense, 300);
+    const receipt = { id: 'issuer', address: 'AD-ICICIT-S', body: 'Payment of Rs 300.00 has been received on your ICICI Bank Credit Card XX5566 through Bharat Bill Payment System.', date: T + 864e5 };
+    eq('issuer confirmation matched to bank transfer', (await processSmsBatch(s.db, [receipt])).cardNotices, 1);
+    eq('no second payment to review', (await loadCards(s.db, T + 2 * 864e5))[0].receipts.length, 0);
+    eq('same issuer SMS is skipped', (await processSmsBatch(s.db, [receipt])).duplicates, 1);
+    const cc = await setup();
+    const at = (d: string) => dayjs(d).valueOf();
+    const ledger = async (d: string) => (await loadCards(cc.db, at(d)))[0];
+    const split = async (d: string) => {
+      const x = await ledger(d);
+      return [x.overdue, x.payable, x.unbilled, x.available];
+    };
+    await saveCardSettings(cc.db, cc.card, 7, 27, 100000, true);
+    await saveTxn(cc.db, { type: 'expense', account_id: cc.card, amount: 20000, date: at('2027-01-07T19:00') });
+    await saveTxn(cc.db, { type: 'expense', account_id: cc.card, amount: 6000, date: at('2027-01-08') });
+    eq('closing day included', await split('2027-01-07T23:59'), [0, 0, 20000, 80000]);
+    eq('new cycle separated', await split('2027-01-08'), [0, 20000, 6000, 74000]);
+    const bill = { id: 'bill', address: 'AD-ICICIT-S', body: 'Your ICICI Credit Card XX5566 statement has been generated. Total amount due Rs.20,000. Minimum due Rs.1,000. Due date 27-Jan-2027.', date: at('2027-01-07T21:00') };
+    eq('statement SMS detected', (await processSmsBatch(cc.db, [bill])).cardNotices, 1);
+    const st = (await ledger('2027-01-09')).statements[0];
+    eq('statement total, minimum, due', [st.reported?.amount, st.reported?.minimum, dayjs(st.due).date()], [20000, 1000, 27]);
+    await processSmsBatch(cc.db, [{ ...receipt, date: at('2027-01-20'), body: receipt.body.replace('300.00', '15,000.00') }]);
+    eq('issuer alone waits for account', (await ledger('2027-01-21')).receipts.length, 1);
+    const pay = (amount: number, date: string) => saveTxn(cc.db, { type: 'transfer', amount, account_id: cc.iob, to_account_id: cc.card, date: at(date) });
+    await pay(15000, '2027-01-20');
+    eq('partial payment on due day', await split('2027-01-27T23:59'), [0, 5000, 6000, 89000]);
+    eq('after due day', await split('2027-01-28'), [5000, 0, 6000, 89000]);
+    eq('overdue never counted twice', await split('2027-02-08'), [5000, 6000, 0, 89000]);
+    await pay(6000, '2027-02-09');
+    eq('oldest bill first', await split('2027-02-10'), [0, 5000, 0, 95000]);
+    const extra = await pay(7000, '2027-02-11');
+    eq('advance credit', (await ledger('2027-02-12')).advance, 2000);
+    await deleteTxn(cc.db, extra);
+    eq('deleted payment opens the bill again', await split('2027-02-12'), [0, 5000, 0, 95000]);
+    await saveTxn(cc.db, { type: 'income', account_id: cc.card, amount: 500, merchant: 'Refund', date: at('2027-02-13') });
+    eq('card refund reduces debt', await split('2027-02-14'), [0, 4500, 0, 95500]);
+    await pay(5000, '2027-02-15');
+    await saveTxn(cc.db, { type: 'expense', account_id: cc.card, amount: 900, date: at('2027-02-16') });
+    eq('later spending uses advance first', await split('2027-02-17'), [0, 0, 400, 99600]);
+    const restored = await freshDb();
+    await importAll(restored, await exportAll(cc.db));
+    const afterRestore = (await loadCards(restored, at('2027-02-12')))[0];
+    eq('card settings, allocations and statements survive restore', [afterRestore.card.credit_limit, afterRestore.payable, afterRestore.statements[1].reported?.minimum], [100000, 5000, 1000]);
+    eq('month end and next month due', dayjs(dueAt(closingAt(at('2028-02-01'), 31), 5)).format('YYYY-MM-DD'), '2028-03-05');
     const s2 = await setup();
     await deleteAccountWith(s2.db, s2.card, { kind: 'deleteTxns' });
     await processSmsBatch(s2.db, [{ id: 'cc3', address: 'JK-IOBCHN-S', body: 'Your a/c XXXXX27 debited for Rs. 300.00 on 2026-12-26 towards ICICI Credit Card XX5566 payment, ref 672427567614.-IOB', date: T }]);
@@ -1269,6 +1313,22 @@ async function main() {
     const bal = async (id: string) => (await listAccounts(db3)).find((a) => a.id === id)!.balance;
     const when = dayjs('2026-12-20T10:00').valueOf();
     const kept = await savePocket(db3, { kind: 'in', amount: 1000, person: 'Amma', date: when });
+    const loan = { person: 'Ravi', amount: 400, account_id: null, lent_on: when, remind_at: when + 864e5 };
+    const withdrawal = await savePocket(db3, { kind: 'out', amount: 400, date: when });
+    const loanId = await saveLending(db3, { ...loan, pocket: { replaceId: withdrawal } });
+    eq('Pocket withdrawal becomes a reminder once', [(await pocketSummary(db3)).total, (await listLendings(db3))[0].remind_at, (await listTxns(db3)).length], [600, loan.remind_at, 0]);
+    await saveLending(db3, { ...loan, id: loanId, amount: 500 });
+    eq('editing the reminder updates the withdrawal', (await pocketSummary(db3)).total, 500);
+    await receiveLending(db3, loanId, 200, null);
+    eq('part returned to Pocket', (await pocketSummary(db3)).total, 700);
+    await receiveLending(db3, loanId, 300, iob);
+    eq('rest returned to bank only', [(await pocketSummary(db3)).total, await bal(iob)], [700, 1300]);
+    await reopenLending(db3, loanId);
+    eq('undo both repayments', [(await pocketSummary(db3)).total, await bal(iob)], [500, 1000]);
+    await receiveLending(db3, loanId, 500, null);
+    eq('full return restores Pocket', (await pocketSummary(db3)).total, 1000);
+    await deleteLending(db3, loanId);
+    eq('delete clears linked entries', (await listPocket(db3)).map(e => e.id), [kept]);
     const merged = await savePocket(db3, { kind: 'in', amount: 2000, person: 'Appa', note: 'Diwali', date: when + 1000, account_id: iob });
     let s3 = await pocketSummary(db3);
     eq('toggle ON: Appa ₹2000 goes into IOB (3000), kept aside stays 1000', [await bal(iob), s3.total, s3.inBalance], [3000, 1000, 2000]);

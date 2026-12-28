@@ -5,7 +5,7 @@ import type { Frequency, Recurring } from '@/db/types';
 import { write } from '@/db/write';
 import { bumpData } from '@/store/dataVersion';
 import { randomUUID } from 'expo-crypto';
-import { emiDueDate, installmentAmount, installmentNumber, MAX_EMI_MONTHS } from './emi';
+import { emiDueDate, finalAdjustment, installmentAmount, installmentNumber, MAX_EMI_MONTHS } from './emi';
 import { cancelNotification, scheduleBillReminder, scheduledReminderIds, syncLendReminder } from './notify';
 
 export { installmentAmount };
@@ -41,12 +41,14 @@ async function post(db: SQLiteDatabase, snapshot: Recurring, paidAt: number, opt
   return write(db, async () => {
     const r = await db.getFirstAsync<Recurring>('SELECT * FROM recurring WHERE id=?', [snapshot.id]);
     if (!r?.active || r.next_date !== snapshot.next_date || r.amount !== snapshot.amount || r.account_id !== snapshot.account_id || (opts.auto && !r.auto_add)) return null;
+    if (isEmi(r) && (opts.skip || (r.paid_count ?? 0) >= r.tenure_months! || installmentAmount(r) !== installmentAmount(snapshot))) return null;
     const key = `rec-${r.id}-${r.next_date}`;
     const deleted = await isTombstoned(db, key);
     if (opts.auto && deleted && isEmi(r)) return null;
     const existing = await db.getFirstAsync('SELECT 1 FROM transactions WHERE recurring_id=? AND recurring_due=?', [r.id, r.next_date]);
     const record = !opts.skip && !existing && !(opts.auto && (deleted || await txnExists(db, key)));
     const amount = installmentAmount(r);
+    if (isEmi(r) && (!Number.isFinite(amount) || amount <= 0)) throw new Error('Check the loan amount, EMI and tenure.');
     let added = false;
     if (record) {
       const from = opts.fromTxnId;
@@ -64,10 +66,13 @@ async function post(db: SQLiteDatabase, snapshot: Recurring, paidAt: number, opt
     }
     const paid = (r.paid_count ?? 0) + Number(isEmi(r) && record);
     const closed = isEmi(r) && paid >= r.tenure_months!;
-    let next = advanceDate(r.next_date, r.frequency, r.due_day);
+    const advance = (due: number) => isEmi(r) && r.first_due
+      ? emiDueDate(r.first_due, installmentNumber({ ...r, next_date: due }))
+      : advanceDate(due, r.frequency, r.due_day);
+    let next = closed && r.first_due ? emiDueDate(r.first_due, r.tenure_months!) : advance(r.next_date);
     // A historical payment was removed. Jump over later installments that are still paid.
     while (isEmi(r) && !closed && await db.getFirstAsync('SELECT 1 FROM transactions WHERE recurring_id=? AND recurring_due=?', [r.id, next])) {
-      next = advanceDate(next, r.frequency, r.due_day);
+      next = advance(next);
     }
     const bill = { ...r, next_date: next, paid_count: paid, active: closed ? 0 : r.active };
     await saveRecurring(db, bill, true);
@@ -114,13 +119,33 @@ export async function syncAffectedReminders(db: SQLiteDatabase, affected: { bill
 
 /** Saves a bill and (re)schedules its reminder. */
 export async function saveBill(db: SQLiteDatabase, r: Partial<Recurring> & { title: string; amount: number; next_date: number }) {
-  if (r.kind === 'emi' && (!Number.isSafeInteger(r.tenure_months) || r.tenure_months! < 1 || r.tenure_months! > MAX_EMI_MONTHS)) {
-    throw new Error('Invalid loan tenure');
+  if (r.kind === 'emi') {
+    r = { ...r, amount: Math.round(r.amount * 100) / 100 };
+    const months = r.tenure_months ?? 0;
+    const paid = r.paid_count ?? 0;
+    if (!Number.isSafeInteger(months) || months < 1 || months > MAX_EMI_MONTHS) throw new Error('Invalid loan tenure');
+    if (!Number.isSafeInteger(paid) || paid < 0 || paid > months) throw new Error('Check the number of paid EMIs');
+    if (![r.loan_amount ?? 0, r.interest_rate ?? 0, r.down_payment ?? 0].every(n => Number.isFinite(n) && n >= 0)) throw new Error('Check the loan amount, down payment and interest rate');
+    const adjustment = finalAdjustment(r.loan_amount, r.amount, months);
+    if (!Number.isSafeInteger(Math.round(r.amount * months * 100)) || r.amount < 0.01 || r.amount + adjustment < 0.005 ||
+        Math.round((r.amount * months + adjustment) * 100) < Math.round((r.loan_amount ?? 0) * 100)) {
+      throw new Error('Check the EMI and tenure. Each payment must be positive and together cover the loan.');
+    }
+    r = { ...r, frequency: 'monthly', type: 'expense', active: paid === months ? 0 : r.active };
   }
-  const old = r.id ? await db.getFirstAsync<Recurring>('SELECT * FROM recurring WHERE id=?', [r.id]) : null;
-  const due = r.kind === 'emi' && r.first_due ? r.first_due : r.next_date;
-  const dueDay = old?.next_date === r.next_date && r.kind !== 'emi' ? old.due_day : dayjs(due).date();
-  const id = await saveRecurring(db, { ...r, id: r.id ?? randomUUID(), due_day: dueDay, notification_id: old?.notification_id ?? null });
+  const id = await write(db, async () => {
+    const old = r.id ? await db.getFirstAsync<Recurring>('SELECT * FROM recurring WHERE id=?', [r.id]) : null;
+    if (old?.kind === 'emi' && await db.getFirstAsync('SELECT 1 FROM transactions WHERE recurring_id=? LIMIT 1', [old.id])) {
+      if (r.kind !== 'emi' || r.amount !== old.amount || r.first_due !== old.first_due || r.next_date !== old.next_date ||
+          r.tenure_months !== old.tenure_months || r.paid_count !== old.paid_count ||
+          finalAdjustment(r.loan_amount, r.amount, r.tenure_months!) !== finalAdjustment(old.loan_amount, old.amount, old.tenure_months!)) {
+        throw new Error('This loan has linked payments. Check its schedule before changing the amount or dates.');
+      }
+    }
+    const due = r.kind === 'emi' && r.first_due ? r.first_due : r.next_date;
+    const dueDay = old?.next_date === r.next_date && r.kind !== 'emi' ? old.due_day : dayjs(due).date();
+    return saveRecurring(db, { ...r, id: r.id ?? randomUUID(), due_day: dueDay, notification_id: old?.notification_id ?? null }, true);
+  });
   await syncBillReminder(db, id);
   return id;
 }

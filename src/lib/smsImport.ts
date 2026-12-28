@@ -3,7 +3,8 @@ import { create } from 'zustand';
 import type { SQLiteDatabase } from 'expo-sqlite';
 import { SmsReader, type RawSms } from '@modules/sms-reader';
 import { write } from '@/db/write';
-import { bankFromSms, findRef, classifySms, isPhoneNumberSender, isPromoSender, senderCode, type ParsedTxn } from './smsParser';
+import { bankFromSms, cardNotice, findRef, classifySms, isPhoneNumberSender, isPromoSender, senderCode, type ParsedTxn } from './smsParser';
+import { saveCardEvent } from './creditCard';
 import { findSenderRule, isBlockedSender, senderKey } from './senders';
 import { guessCategory } from './categorize';
 import { hashString } from './format';
@@ -65,6 +66,7 @@ export type UpcomingInfo = {
 };
 
 export type ImportResult = {
+  cardNotices?: number;
   scanned: number;
   errors?: number;
   added: number;
@@ -202,6 +204,18 @@ export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: 
       }
       const rule = decision.rule;
       const c = classifySms(sms.address, sms.body, { trusted: !!rule });
+      const notice = cardNotice(sms.body);
+      if (notice && (c.status !== 'ignore' || ['card-bill-paid', 'no-txn-verb', 'upcoming-no-amount'].includes(c.reason))) {
+        const cards = await db.getAllAsync<{ id: string; last4: string | null }>("SELECT id,last4 FROM accounts WHERE type='card' AND archived=0");
+        const hits = cards.filter(card => notice.tail ? card.last4?.endsWith(notice.tail) : rule?.accountId ? card.id === rule.accountId : cards.length === 1);
+        if (hits.length === 1) {
+          await saveCardEvent(db, { ...notice, id, account_id: hits[0].id, date: notice.date ?? (sms.date || Date.now()) });
+          await insertSms(db, { id, sms_id: sms.id, address: sms.address, body: '', date: sms.date || Date.now(), status: 'ignored', parsed: null, txn_id: null });
+          res.cardNotices = (res.cardNotices ?? 0) + 1;
+          continue;
+        }
+        if (notice.kind === 'receipt') { res.ignored++; continue; }
+      }
 
       if (c.status === 'ignore') {
         res.ignored++;
@@ -219,7 +233,10 @@ export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: 
       const type = t.kind === 'debit' ? 'expense' : 'income';
       const accountId = await resolveAccount(db, t, settings.smsAutoCreateAccounts, rule?.accountId ?? null, sms.body);
       // a spend in USD / EUR…: the rupee amount is not in the SMS, so the user fills it in Review
-      const needsAccount = !!t.accountTail && !accountId && (await accountTailMatches(db, t.accountTail)).length > 1;
+      const cardTo = type === 'expense' && accountId ? await cardPaymentTarget(db, sms.body, accountId) : null;
+      const unresolvedCard = !cardTo && type === 'expense' && CARD_PAY_RE.test(sms.body) &&
+        !!await db.getFirstAsync("SELECT 1 FROM accounts WHERE type='card' AND archived=0");
+      const needsAccount = unresolvedCard || (!!t.accountTail && !accountId && (await accountTailMatches(db, t.accountTail)).length > 1);
       const autoAdd = !needsAccount && !t.currency && (opts.autoImport ?? (rule?.mode === 'auto' ? true : rule?.mode === 'review' ? false : autoImport));
       const when = sms.date || t.bodyDate || Date.now();
       // A balance belongs to the account the SMS names (its last digits). An SMS with no / unknown digits
@@ -247,8 +264,7 @@ export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: 
       };
       // Card bill paid from a bank account: the money moves bank → card (the card's own spends are the expenses),
       // so the card's balance comes back to 0 and reports do not count the bill and its spends twice.
-      const cardTo = type === 'expense' && accountId ? await cardPaymentTarget(db, sms.body, accountId) : null;
-      if (cardTo) {
+      if (cardTo || unresolvedCard) {
         draft.type = 'transfer';
         draft.to_account_id = cardTo;
         draft.category_id = null;
@@ -257,8 +273,9 @@ export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: 
       const kind = draft.type;
 
       // Already added by hand? Link the SMS to that entry instead of adding it twice.
-      const matches = await findSmsMatches(db, { type: kind, amount: t.amount, date: when, account_id: accountId });
-      if (autoAdd && matches.length === 1 && !merchantConflict(matches[0], t.merchant, sms.body)) {
+      const matches = (await findSmsMatches(db, { type: kind, amount: t.amount, date: when, account_id: accountId }))
+        .filter(m => !cardTo || m.to_account_id === cardTo);
+      if (autoAdd && matches.length === 1 && (cardTo || !merchantConflict(matches[0], t.merchant, sms.body))) {
         const m = matches[0];
         await linkSmsToTxn(db, m.id, id, { account_id: accountId, merchant: t.merchant, category_id: draft.category_id, payment_mode: t.mode });
         await insertSms(db, { id, sms_id: sms.id, address: sms.address, body: sms.body, date: when, status: 'imported', parsed: JSON.stringify({ ...draft, matched: true }), txn_id: m.id });
@@ -381,6 +398,7 @@ export async function acceptPendingSms(
   if (original.currency && !(override.amount && override.amount > 0)) throw new Error('Edit this SMS and enter the amount in rupees.');
   const { matched: _m, dupOf: _d, currency: _c, needsAccount: _a, ...draft } = { ...original, ...override };
   if (_a && !draft.account_id) throw new Error('Choose the bank account in Edit.');
+  if (draft.type === 'transfer' && (!draft.to_account_id || draft.to_account_id === draft.account_id)) throw new Error('Choose the destination account in Edit.');
   await validateDraft(db, draft);
   if (_d?.length && !opts.addNew) throw new Error('Choose an entry or select Add as new.');
   const text = `${draft.merchant ?? ''} ${msg.body}`;
@@ -391,7 +409,8 @@ export async function acceptPendingSms(
     if (bySelf) await payBillFromSms(db, { amount: draft.amount, date: draft.date, text }, txnId);
   };
   if (!opts.addNew) {
-    const matches = await findSmsMatches(db, { type: draft.type, amount: draft.amount, date: draft.date, account_id: draft.account_id });
+    const matches = (await findSmsMatches(db, { type: draft.type, amount: draft.amount, date: draft.date, account_id: draft.account_id }))
+      .filter(m => draft.type !== 'transfer' || draft.to_account_id === m.to_account_id);
     if (matches.length > 1 || merchantConflict(matches[0], draft.merchant, pending.body)) {
       // A matching manual entry may have appeared after this SMS first entered Review.
       const updated = { ...original, dupOf: matches.map(t => t.id) };
@@ -476,7 +495,7 @@ export async function linkPendingSms(db: SQLiteDatabase, msg: SmsMessage, txnId:
     if (d.currency || d.needsAccount) throw new Error('Edit this SMS first.');
     await validateDraft(db, d);
     const candidates = await findSmsMatches(db, d);
-    if (!candidates.some(t => t.id === txnId)) throw new Error('That entry changed. Review it again.');
+    if (!candidates.some(t => t.id === txnId && (d.type !== 'transfer' || d.to_account_id === t.to_account_id))) throw new Error('That entry changed. Review it again.');
     const ok = await linkSmsToTxn(db, txnId, msg.id, d);
     if (!ok) throw new Error('That entry is already linked to another SMS');
     const { dupOf: _d, ...rest } = d;
@@ -534,8 +553,8 @@ export async function cardPaymentTarget(db: SQLiteDatabase, body: string, fromAc
   const cards = accs.filter((a) => a.type === 'card');
   if (!cards.length) return null;
   const digits = [...body.matchAll(/card[^0-9]{0,24}?(\d{4,})\b/gi)].map((m) => m[1].slice(-4));
-  const hit = cards.find((c) => c.last4 && digits.some((d) => d.endsWith(c.last4!.slice(-4)) || c.last4!.endsWith(d)));
-  return hit?.id ?? (cards.length === 1 ? cards[0].id : null);
+  const hits = cards.filter(c => c.last4 && digits.includes(c.last4.slice(-4)));
+  return hits.length === 1 ? hits[0].id : !digits.length && cards.length === 1 ? cards[0].id : null;
 }
 
 /**

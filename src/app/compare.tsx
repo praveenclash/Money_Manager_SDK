@@ -9,8 +9,9 @@ import { useTheme, withAlpha } from '@/theme';
 import { useSettings } from '@/store/settings';
 import { useDbQuery, useNow } from '@/hooks/useDbQuery';
 import { categoryTotals, dailyTotals, summary } from '@/db/repo';
-import { change, lastYearPeriod, monthPeriod, periodDays, shiftPeriod, type Period } from '@/lib/format';
+import { change, lastYearPeriod, monthPeriod, periodDays, rangePeriod, shiftPeriod, type Period } from '@/lib/format';
 import { exportCompareCsv } from '@/lib/csv';
+import { activityFields, activityTotals } from '@/lib/activityReport';
 import { Button, Card, Chip, ChipRow, Icon, Screen, SectionTitle, T, toast, useLayoutWidth } from '@/components/ui';
 import { DeltaPill, useMoney } from '@/components/finance';
 import { PeriodPicker } from '@/components/PeriodPicker';
@@ -23,8 +24,10 @@ export default function Compare() {
   const { fmt, compact } = useMoney();
   const [width, onChartLayout] = useLayoutWidth();
   const startDay = useSettings((s) => s.monthStartDay);
-  const params = useLocalSearchParams<{ b?: string }>();
-  const [b, setB] = useState<Period>(() => monthPeriod(params.b ? dayjs(Number(params.b)) : dayjs(), startDay));
+  const params = useLocalSearchParams<{ b?: string; end?: string; kind?: string }>();
+  const [b, setB] = useState<Period>(() => params.kind === 'range' && Number(params.end) > Number(params.b)
+    ? rangePeriod(Number(params.b), Number(params.end) - 1)
+    : monthPeriod(params.b ? dayjs(Number(params.b)) : dayjs(), startDay));
   const [a, setA] = useState<Period>(() => shiftPeriod(b, -1, startDay));
 
   const colorA = t.dark ? '#94A3B8' : '#64748B';
@@ -32,15 +35,16 @@ export default function Compare() {
 
   const { data } = useDbQuery(
     async (db) => {
-      const [sa, sb, ca, cb, da, dbb] = await Promise.all([
+      const [sa, sb, ca, cb, da, dbb, activity] = await Promise.all([
         summary(db, a.from, a.to),
         summary(db, b.from, b.to),
         categoryTotals(db, a.from, a.to),
         categoryTotals(db, b.from, b.to),
         dailyTotals(db, a.from, a.to),
         dailyTotals(db, b.from, b.to),
+        activityTotals(db, [a, b]),
       ]);
-      return { sa, sb, ca, cb, da, db: dbb };
+      return { sa, sb, ca, cb, da, db: dbb, activity };
     },
     [a.from, a.to, b.from, b.to],
     null,
@@ -80,6 +84,8 @@ export default function Compare() {
   const elapsed = (p: Period) => Math.max(1, Math.min(periodDays(p), Math.floor((now - p.from) / 86_400_000) + 1));
   const daysA = periodDays(a);
   const daysB = periodDays(b);
+  const movements = data ? activityFields.map(([key, label]) => ({ label, a: data.activity[0][key], b: data.activity[1][key] }))
+    .filter(row => row.a || row.b) : [];
 
   const kpis = data
     ? [
@@ -160,6 +166,15 @@ export default function Compare() {
             <View style={{ width: 62, alignItems: 'flex-end' }}>
               <DeltaPill value={change(Math.abs(k.a), Math.abs(k.b))} goodWhenUp={k.good} />
             </View>
+          </View>
+        ))}
+        {movements.length ? <T v="tiny">Activity details · last column shows B − A. Amounts can overlap.</T> : null}
+        {movements.map(row => (
+          <View key={row.label} style={{ flexDirection: 'row', alignItems: 'center', paddingVertical: 6 }}>
+            <T v="small" style={{ flex: 1.2 }}>{row.label}</T>
+            <T v="muted" fit style={{ flex: 1, textAlign: 'right' }}>{compact(row.a)}</T>
+            <T v="label" fit style={{ flex: 1, textAlign: 'right' }}>{compact(row.b)}</T>
+            <T v="tiny" fit style={{ width: 62, textAlign: 'right' }}>{compact(row.b - row.a)}</T>
           </View>
         ))}
       </Card>

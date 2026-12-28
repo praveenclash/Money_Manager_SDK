@@ -306,6 +306,25 @@ export function findBodyDate(body: string): number | undefined {
 /* Classification                                                       */
 /* ------------------------------------------------------------------ */
 
+/** Issuer notices are evidence for a statement or payment, never a second posting. */
+export function cardNotice(body: string) {
+  const text = body.replace(/\s+/g, ' ');
+  if (!/\b(?:credit\s*)?card\b/i.test(text) || /\b(?:otp|one.time.password|failed|declined|pending|unsuccessful|not received|debited)\b/i.test(text)) return null;
+  const tail = findAccountTail(text);
+  const total = text.match(/\b(?:total\s+(?:amount\s+)?due|total outstanding|statement balance|TAD)\s*(?:is|of)?\s*[:=-]?\s*(?:(?:INR|Rs\.?|₹)\s*)?([\d,]+(?:\.\d+)?)/i);
+  const min = text.match(/\b(?:min(?:imum)?\.?\s+(?:amount\s+)?due|MAD)\s*(?:is|of)?\s*[:=-]?\s*(?:(?:INR|Rs\.?|₹)\s*)?([\d,]+(?:\.\d+)?)/i);
+  if (total && /statement|due date|pay by|minimum due/i.test(text)) {
+    const date = findBodyDate(text.match(/statement (?:date|dated|generated on)(.{0,22})/i)?.[1] ?? '');
+    const due = findBodyDate(text.match(/(?:due date|pay by|due on)(.{0,24})/i)?.[1] ?? '');
+    return { kind: 'statement' as const, tail, amount: Number(total[1].replace(/,/g, '')), minimum: min ? Number(min[1].replace(/,/g, '')) : null, date, due };
+  }
+  if (/\b(?:re)?payment\b.{0,90}\b(?:received|credited)\b|\breceived\b.{0,40}\bpayment\b|\b(?:credit card (?:bill )?payment|repayment)\b.{0,60}\bsuccessful\b/i.test(text)) {
+    const amount = findAmounts(text)[0]?.value;
+    if (amount) return { kind: 'receipt' as const, tail, amount };
+  }
+  return null;
+}
+
 const IGNORE_RULES: [RegExp, string][] = [
   [/\b(?:not|never)\s+(?:been\s+)?(?:debited|credited|deducted|charged|paid)\b|\b(?:refund|reversal)\b.{0,80}\b(?:pending|being processed|initiated|will be|in progress)\b/i, 'failed'],
   [/\b(otp|one[\s-]?time[\s-]?password|verification code)\b.*\b(is|for)\b|\bis your otp\b/i, 'otp'],

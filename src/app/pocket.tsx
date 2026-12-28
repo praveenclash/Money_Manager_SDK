@@ -1,5 +1,8 @@
 import React, { useState } from 'react';
-import { useLocalSearchParams } from 'expo-router';
+import { router, useLocalSearchParams } from 'expo-router';
+import { defaultLendRemind, LendRemindFields } from '@/components/LendRemindFields';
+import { syncLendReminder } from '@/lib/notify';
+import { isPocketLoan, saveLending } from '@/db/repo';
 import { Alert, Pressable, View } from 'react-native';
 import { useSQLiteContext } from 'expo-sqlite';
 import dayjs from 'dayjs';
@@ -24,6 +27,11 @@ export default function Pocket() {
   const db = useSQLiteContext();
   const { fmt } = useMoney();
   const [draft, setDraft] = useState<Draft | null>(null);
+  const [lend, setLend] = useState(false);
+  const [remind, setRemind] = useState(true);
+  const [remindAt, setRemindAt] = useState(defaultLendRemind);
+  const [saving, setSaving] = useState(false);
+  const lending = draft?.kind === 'out' && lend;
   const [who, setWho] = useState<string | null>(null);
   const { data } = useDbQuery(
     async (db) => {
@@ -56,12 +64,16 @@ export default function Pocket() {
   }
   const people = sum.byPerson.map((p) => p.person).filter((p) => p !== 'Someone');
 
-  const open = (kind: 'in' | 'out', e?: PocketView) =>
+  const open = (kind: 'in' | 'out', e?: PocketView) => {
+    setLend(false);
+    setRemind(true);
+    setRemindAt(defaultLendRemind());
     setDraft(
       e
         ? { id: e.id, kind: e.kind, amount: String(e.amount), person: e.person ?? '', note: e.note ?? '', date: e.date, account_id: e.account_id ?? null }
         : { kind, amount: '', person: '', note: '', date: nowMs(), account_id: null },
     );
+  };
 
   const { entry } = useLocalSearchParams<{ entry?: string }>();
   const [opened, setOpened] = useState<string>();
@@ -72,7 +84,7 @@ export default function Pocket() {
   }
 
   const save = async () => {
-    if (!draft) return;
+    if (!draft || saving) return;
     const amount = evalAmount(draft.amount);
     if (!amount || amount <= 0) return toast('Enter the amount', 'error');
     if (draft.kind === 'out' && !draft.account_id) {
@@ -80,6 +92,23 @@ export default function Pocket() {
       const prev = draft.id ? list.find((e) => e.id === draft.id) : null;
       const have = sum.total + (prev && !prev.account_id ? (prev.kind === 'in' ? -prev.amount : prev.amount) : 0);
       if (amount > have + 0.005) return toast(`Only ${fmt(Math.max(0, have))} in your pocket`, 'error');
+    }
+    if (lending) {
+      if (!draft.person.trim()) return toast('Enter who you lent it to', 'error');
+      if (remind && remindAt <= nowMs()) return toast('Pick a reminder time in the future', 'error');
+      setSaving(true);
+      try {
+        const id = await saveLending(db, {
+          pocket: { replaceId: draft.id }, amount, person: draft.person, note: draft.note,
+          account_id: draft.account_id, lent_on: draft.date, remind_at: remind ? remindAt : null,
+        });
+        setDraft(null);
+        await syncLendReminder(db, id);
+        toast('Saved to Money reminders');
+      } finally {
+        setSaving(false);
+      }
+      return;
     }
     await savePocket(db, { id: draft.id, kind: draft.kind, amount, person: draft.person, note: draft.note, date: draft.date, account_id: draft.account_id });
     if (draft.account_id) setLastAccount(draft.account_id);
@@ -170,7 +199,7 @@ export default function Pocket() {
             return (
               <Pressable
                 key={e.id}
-                onPress={() => open(e.kind, e)}
+                onPress={() => isPocketLoan(e.id) ? router.push({ pathname: '/lent', params: { entry: e.id.split(':')[0] } }) : open(e.kind, e)}
                 accessibilityLabel={`${isIn ? 'Got' : 'Took out'} ${fmt(e.amount)}`}
                 style={({ pressed }) => ({ flexDirection: 'row', gap: 12, opacity: pressed ? 0.75 : 1 })}
               >
@@ -181,7 +210,7 @@ export default function Pocket() {
                 </View>
                 <View style={{ flex: 1, minWidth: 0, paddingBottom: 12 }}>
                   <T v="label" numberOfLines={1}>
-                    {isIn ? `From ${e.person || 'someone'}` : e.person ? `Took out · ${e.person}` : 'Took out'}
+                    {isPocketLoan(e.id) ? `${isIn ? 'Returned by' : 'Lent to'} ${e.person}` : isIn ? `From ${e.person || 'someone'}` : e.person ? `Took out · ${e.person}` : 'Took out'}
                   </T>
                   <T v="tiny" numberOfLines={2}>
                     {dayjs(e.date).format('D MMM YYYY, h:mm A')}
@@ -203,9 +232,9 @@ export default function Pocket() {
                   </T>
                   {!who && after.has(e.id) ? <T v="tiny">Pocket {fmt(after.get(e.id) ?? 0)}</T> : null}
                 </View>
-                <Pressable onPress={() => remove(e)} hitSlop={10} accessibilityLabel="Delete entry" style={{ paddingTop: 6, paddingLeft: 2 }}>
+                {isPocketLoan(e.id) ? <Icon name="bell-outline" size={18} color={t.primary} /> : <Pressable onPress={() => remove(e)} hitSlop={10} accessibilityLabel="Delete entry" style={{ paddingTop: 6, paddingLeft: 2 }}>
                   <Icon name="trash-can-outline" size={18} color={withAlpha(t.danger, 0.85)} />
-                </Pressable>
+                </Pressable>}
               </Pressable>
             );
           })}
@@ -230,13 +259,22 @@ export default function Pocket() {
               ))}
               {draft.kind === 'out' && sum.total > 0 ? <Chip label="All of it" icon="wallet-outline" onPress={() => setDraft({ ...draft, amount: String(sum.total) })} /> : null}
             </ChipRow>
+            {draft.kind === 'out' ? (
+              <SwitchRow icon="hand-coin-outline" title="Money reminder" subtitle="Lent to someone · get it back later" value={lend} onChange={setLend} />
+            ) : null}
             <Input
-              label={draft.kind === 'in' ? 'Who gave it?' : 'What for? (optional)'}
+              label={lending ? 'Who did you lend it to?' : draft.kind === 'in' ? 'Who gave it?' : 'What for? (optional)'}
               icon={draft.kind === 'in' ? 'account-heart-outline' : 'tag-outline'}
               value={draft.person}
               onChangeText={(v) => setDraft({ ...draft, person: v })}
-              placeholder={draft.kind === 'in' ? 'e.g. Amma, Appa, Uncle' : 'e.g. Books, Trip'}
+              placeholder={lending ? 'Enter a name' : draft.kind === 'in' ? 'e.g. Amma, Appa, Uncle' : 'e.g. Books, Trip'}
             />
+            {lending ? (
+              <LendRemindFields remind={remind} remindAt={remindAt} onChange={(on, at) => {
+                setRemind(on);
+                setRemindAt(at);
+              }} />
+            ) : null}
             {draft.kind === 'in' && people.length ? (
               <ChipRow>
                 {people.slice(0, 8).map((p) => (
@@ -248,9 +286,9 @@ export default function Pocket() {
             {/* merge into the main balance, or keep it apart in the pocket */}
             <SwitchRow
               icon="bank-transfer"
-              title="Add to my main balance"
+              title={lending ? 'Lend from a main account' : 'Add to my main balance'}
               subtitle={
-                draft.account_id
+                lending ? (draft.account_id ? 'Saved as a transfer in Money reminders. Pocket stays unchanged.' : 'Deduct from Pocket and track the money to collect.') : draft.account_id
                   ? `Counts in your balance and reports as ${draft.kind === 'in' ? 'income' : 'an expense'}`
                   : 'Off: stays in pocket savings only, not in your balance'
               }
@@ -265,7 +303,7 @@ export default function Pocket() {
               </ChipRow>
             ) : null}
             <Input label="Note" icon="note-text-outline" value={draft.note} onChangeText={(v) => setDraft({ ...draft, note: v })} placeholder="Optional (e.g. Pongal gift)" multiline />
-            <Button title="Save" icon="check" variant="gradient" onPress={() => save().catch(e => toast(e.message, 'error'))} />
+            <Button title="Save" loading={saving} icon="check" variant="gradient" onPress={() => save().catch(e => toast(e.message, 'error'))} />
             {draft.id ? (
               <Button
                 title="Delete entry"
