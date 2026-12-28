@@ -54,7 +54,11 @@ export default function Goals() {
     if (!money) return;
     const v = evalAmount(money.value);
     if (!v || v <= 0) return toast('Enter an amount', 'error');
-    await addToGoal(db, money.goal.id, money.sign * v);
+    try {
+      await addToGoal(db, money.goal.id, money.sign * v);
+    } catch (error) {
+      return toast((error as Error).message, 'error');
+    }
     const after = money.goal.saved + money.sign * v;
     setMoney(null);
     toast(after >= money.goal.target ? `🎉 "${money.goal.name}" reached!` : money.sign > 0 ? `Added ${fmt(v)}` : `Took out ${fmt(v)}`);

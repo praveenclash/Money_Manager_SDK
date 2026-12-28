@@ -11,10 +11,12 @@ import { runSheetSync } from './sheets';
  */
 export async function refreshAll(db: SQLiteDatabase): Promise<string> {
   const parts: string[] = [];
+  const failed: string[] = [];
   try {
     const bills = await processDueRecurring(db);
     if (bills) parts.push(`${bills} bill${bills > 1 ? 's' : ''} added`);
   } catch (e) {
+    failed.push('bills');
     console.warn('refresh: bills', e);
   }
   try {
@@ -24,6 +26,7 @@ export async function refreshAll(db: SQLiteDatabase): Promise<string> {
     if (r?.repaid) parts.push(`${r.repaid} money back`);
     if (r?.pending) parts.push(`${r.pending} to review`);
   } catch (e) {
+    failed.push('sms');
     console.warn('refresh: sms', e);
   }
   const s = getSettings();
@@ -32,9 +35,11 @@ export async function refreshAll(db: SQLiteDatabase): Promise<string> {
       const r = await runSheetSync(db);
       if (r?.added) parts.push(`${r.added} from Sheet`);
     } catch (e) {
-      console.warn('refresh: sheet', e);
+      failed.push('sheet');
+    console.warn('refresh: sheet', e);
     }
   }
+  if (failed.length) parts.push(`Failed: ${failed.join(', ')}. Pull to retry.`);
   bumpData();
   return parts.length ? parts.join(' · ') : 'Up to date';
 }

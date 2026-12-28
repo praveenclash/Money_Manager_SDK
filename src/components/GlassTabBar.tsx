@@ -116,6 +116,7 @@ export function GlassTabBar({ state, descriptors, navigateToTab, insets }: TabBa
   const items: { key: string; label: string; icon: string; color: string; href: Parameters<typeof router.push>[0] }[] = [
     { key: 'txn', label: 'Add transaction', icon: 'swap-vertical-circle', color: t.primary, href: '/transaction/new' },
     { key: 'lend', label: 'Money reminder', icon: 'hand-coin', color: t.warning, href: '/lent' },
+    { key: 'pocket', label: 'Pocket savings', icon: 'wallet-giftcard', color: '#9333EA', href: '/pocket' },
   ];
   const menuView = (
     <Animated.View

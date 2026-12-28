@@ -1,7 +1,7 @@
 import React, { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Alert, SectionList, StyleSheet, View } from 'react-native';
+import { Alert, Platform, SectionList, StyleSheet, View } from 'react-native';
 import { Text } from '@/components/AppText';
-import { router } from 'expo-router';
+import { router, useLocalSearchParams } from 'expo-router';
 import { useSQLiteContext } from 'expo-sqlite';
 import dayjs from 'dayjs';
 import { useTheme } from '@/theme';
@@ -11,6 +11,8 @@ import { deleteTxn, duplicateTxn, listAccounts, listCategories, listTxns, type T
 import type { TxnSource, TxnType, TxnView } from '@/db/types';
 import { dayLabel, monthPeriod, periodSlug } from '@/lib/format';
 import { exportTransactionsCsv } from '@/lib/csv';
+import { syncLendReminder } from '@/lib/notify';
+import { syncBillReminder } from '@/lib/recurring';
 import { Backdrop, Chip, ChipRow, contentColumn, EmptyState, TAB_BAR_SPACE, GradientHeader, HeaderIconButton, Icon, Input, Sheet, T, toast, Button } from '@/components/ui';
 import { TxnRow, useMoney } from '@/components/finance';
 import { PeriodPicker } from '@/components/PeriodPicker';
@@ -31,8 +33,21 @@ export default function Transactions() {
   const [type, setType] = useState<TxnType | 'all'>('all');
   const [source, setSource] = useState<TxnSource | undefined>();
   const [categoryId, setCategoryId] = useState<string | undefined>();
-  const [accountId, setAccountId] = useState<string | undefined>();
+  // Home's account tiles open this tab filtered to one account (at = tap time, so the same tile works again)
+  const params = useLocalSearchParams<{ account?: string; at?: string }>();
+  const [accountId, setAccountId] = useState<string | undefined>(params.account || undefined);
   const [search, setSearch] = useState('');
+  const [openedAt, setOpenedAt] = useState(params.at);
+  if (params.at !== openedAt) {
+    setOpenedAt(params.at);
+    if (params.account) {
+      setAccountId(params.account);
+      setType('all');
+      setSource(undefined);
+      setCategoryId(undefined);
+      setSearch('');
+    }
+  }
   const [filtersOpen, setFiltersOpen] = useState(false);
   // Search inside the Filters sheet (long category / account lists).
   const [filterQuery, setFilterQuery] = useState('');
@@ -95,16 +110,16 @@ export default function Transactions() {
   const onLong = (x: TxnView) =>
     Alert.alert(x.merchant || x.category_name || 'Transaction', fmt(x.amount), [
       { text: 'Edit', onPress: () => edit(x) },
-      {
+      ...(x.recurring_id || x.lending_id || x.id.startsWith('pocket-') ? [] : [{
         text: 'Duplicate',
         onPress: async () => {
           await duplicateTxn(db, x.id);
           toast('Duplicated for today');
         },
-      },
-      { text: 'Delete', style: 'destructive', onPress: () => remove(x) },
-      { text: 'Cancel', style: 'cancel' },
-    ]);
+      }]),
+      { text: 'Delete', style: 'destructive', onPress: () => confirmDelete(x) },
+      ...(Platform.OS === 'android' ? [] : [{ text: 'Cancel', style: 'cancel' as const }]),
+    ], { cancelable: true });
 
   const edit = (x: TxnView) => router.push({ pathname: '/transaction/[id]', params: { id: x.id } });
 
@@ -112,9 +127,9 @@ export default function Transactions() {
   const confirmDelete = (x: TxnView) =>
     Alert.alert(
       'Delete this transaction?',
-      `${x.merchant || x.category_name || 'Transaction'} · ${fmt(x.amount)}${x.source === 'sms' ? '\nThis bank SMS will not be imported again.' : ''}${
-        x.lending_id ? (x.account_id ? '\nThe money reminder stays, without taking money from your balance.' : '\nThis amount becomes due again in Money reminders.') : ''
-      }`,
+      `${x.merchant || x.category_name || 'Transaction'} · ${fmt(x.amount)}${x.sms_hash ? '\nThis bank SMS will not be imported again.' : ''}${
+        x.lending_id ? (x.id === 'lend-' + x.lending_id ? '\nThe money reminder stays, without taking money from your balance.' : '\nThis amount becomes due again in Money reminders.') : ''
+      }${x.recurring_id ? '\nThis removes a bill payment and may reopen the bill or EMI.' : ''}${x.id.startsWith('pocket-') ? '\nThe matching Pocket entry will also be removed.' : ''}`,
       [
         { text: 'Cancel', style: 'cancel' },
         { text: 'Delete', style: 'destructive', onPress: () => remove(x) },
@@ -122,8 +137,10 @@ export default function Transactions() {
     );
 
   const remove = async (x: TxnView) => {
-    await deleteTxn(db, x.id);
-    toast('Deleted');
+    const bill = await deleteTxn(db, x.id);
+    await syncBillReminder(db, bill);
+    if (x.lending_id) await syncLendReminder(db, x.lending_id);
+    toast(bill ? 'Deleted · due again in Bills' : 'Deleted');
   };
 
   const swipeTipSeen = useSettings((x) => x.swipeTipSeen);
@@ -193,6 +210,10 @@ export default function Transactions() {
       <View style={[contentColumn, { paddingHorizontal: 16, paddingTop: 12, gap: 10 }]}>
         <Input icon="magnify" placeholder="Search merchant, note, category, amount" value={search} onChangeText={setSearch} returnKeyType="search" />
         <ChipRow>
+          {/* one account picked (Filters or a Home account tile): tap to clear */}
+          {accountId ? (
+            <Chip label={data.accs.find((a) => a.id === accountId)?.name ?? 'Account'} icon="close" color={data.accs.find((a) => a.id === accountId)?.color} selected onPress={() => setAccountId(undefined)} />
+          ) : null}
           <Chip label={range === 'month' ? 'This period' : 'All time'} icon="calendar-range" selected onPress={() => setRange(range === 'month' ? 'all' : 'month')} />
           {(['all', 'expense', 'income', 'transfer'] as const).map((k) => (
             <Chip

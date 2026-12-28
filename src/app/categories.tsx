@@ -3,11 +3,12 @@ import { Alert, Pressable, View } from 'react-native';
 import { useSQLiteContext } from 'expo-sqlite';
 import { useTheme } from '@/theme';
 import { useDbQuery } from '@/hooks/useDbQuery';
+import { syncAffectedReminders } from '@/lib/recurring';
 import { deleteCategoryWith, listCategories, saveCategory, saveOrder, setCategoryArchived, usageCounts, type DeleteMode } from '@/db/repo';
 import type { Category, CategoryType } from '@/db/types';
 import { Button, Card, Chip, ChipRow, EmptyState, Icon, IconCircle, Input, Screen, Segmented, Sheet, SwitchRow, T, tapFeedback, toast } from '@/components/ui';
 import { ColorDots, IconGrid, useMoney } from '@/components/finance';
-import { compactMoney } from '@/lib/format';
+
 
 
 type Draft = { id?: string; name: string; type: CategoryType; icon: string; color: string; archived: number; parent_id: string | null };
@@ -15,7 +16,7 @@ type Draft = { id?: string; name: string; type: CategoryType; icon: string; colo
 export default function Categories() {
   const t = useTheme();
   const db = useSQLiteContext();
-  const { currency } = useMoney();
+  const { compact } = useMoney();
   const [type, setType] = useState<CategoryType>('expense');
   const [showArchived, setShowArchived] = useState(false);
   const [arrange, setArrange] = useState(false);
@@ -99,9 +100,16 @@ export default function Categories() {
         text: 'Delete',
         style: 'destructive',
         onPress: async () => {
-          await deleteCategoryWith(db, removing.id, mode === 'move' && n ? { kind: 'move', to: target!.id } : mode === 'deleteTxns' ? { kind: 'deleteTxns' } : { kind: 'detach' });
-          setRemoving(null);
-          toast('Category deleted');
+          try {
+            const affected = await deleteCategoryWith(db, removing.id, mode === 'move' && n ? { kind: 'move', to: target!.id } : mode === 'deleteTxns' ? { kind: 'deleteTxns' } : { kind: 'detach' });
+            setRemoving(null);
+            await syncAffectedReminders(db, affected).then(
+              () => toast('Category deleted'),
+              () => toast('Category deleted. Check reminder settings.', 'error'),
+            );
+          } catch (e) {
+            toast((e as Error).message, 'error');
+          }
         },
       },
     ]);
@@ -283,7 +291,7 @@ export default function Categories() {
             {c.name}
           </T>
           <T v="tiny" numberOfLines={1}>
-            {u ? `${u.n} transactions · ${compactMoney(u.total, currency)}` : 'Not used yet'}
+            {u ? `${u.n} transactions · ${compact(u.total)}` : 'Not used yet'}
           </T>
         </View>
         {arrange && !c.archived ? (

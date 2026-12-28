@@ -4,7 +4,8 @@
  * user can also see / download it from drive.google.com.
  */
 import type { SQLiteDatabase } from 'expo-sqlite';
-import { exportAll, importAll } from '@/db/repo';
+import { restoreBackup } from './restore';
+import { exportAll } from '@/db/repo';
 import { useSettings } from '@/store/settings';
 import { googleAccessToken } from './google';
 import { isOwnBackup } from './driveSync';
@@ -92,7 +93,7 @@ export async function restoreFromDrive(db: SQLiteDatabase): Promise<DriveFile | 
   const file = await findBackup();
   if (!file) return null;
   const res = await call(`${API}/${file.id}?alt=media`);
-  await importAll(db, (await res.json()) as Parameters<typeof importAll>[1]);
+  await restoreBackup(db, (await res.json()) as Parameters<typeof restoreBackup>[1]);
   await useSettings.getState().load(db);
   await markSynced(db, file);
   return file;

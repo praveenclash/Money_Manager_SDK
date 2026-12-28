@@ -2,6 +2,16 @@
  * Loan / EMI maths (reducing balance, monthly EMI). Pure: no React Native imports (Node tests use it).
  *   EMI = P·r·(1+r)^n / ((1+r)^n − 1), r = yearly rate / 12 / 100
  */
+import dayjs from 'dayjs';
+import type { Recurring } from '@/db/types';
+
+export const MAX_EMI_MONTHS = 1200;
+
+/** Reconcile the final paise when principal / months rounds to a regular zero-interest EMI. */
+export function finalAdjustment(principal: number | null | undefined, emi: number, months: number) {
+  if (!principal || !months || round2(principal / months) !== round2(emi)) return 0;
+  return round2(principal - round2(emi * months));
+}
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
@@ -28,15 +38,61 @@ export function outstandingAfter(principal: number, yearlyRate: number, emi: num
  * cover the principal; bisection, good to 0.01 %.
  */
 export function rateForEmi(principal: number, emi: number, months: number): number {
+  return Math.round(solveRate(principal, emi, months) * 100) / 100;
+}
+
+/** rateForEmi, not rounded (the schedule uses it, so it ends at 0 to the paisa). */
+function solveRate(principal: number, emi: number, months: number): number {
   if (!(principal > 0) || !(emi > 0) || !(months > 0) || emi * months <= principal + 0.005) return 0;
+  const exact = (rate: number) => {
+    const x = rate / 1200;
+    if (x <= 0) return principal / months;
+    const f = Math.pow(1 + x, months);
+    return (principal * x * f) / (f - 1);
+  };
   let lo = 0;
   let hi = 100;
   for (let i = 0; i < 60; i++) {
     const mid = (lo + hi) / 2;
-    if (emiFor(principal, mid, months) > emi) hi = mid;
+    if (exact(mid) > emi) hi = mid;
     else lo = mid;
   }
-  return Math.round(((lo + hi) / 2) * 100) / 100;
+  return (lo + hi) / 2;
+}
+
+/**
+ * The yearly rate the loan really runs at. The stated rate, when its EMI is the EMI you pay (within ₹1); else the
+ * rate your EMI works out to (the bank's EMI can include insurance / fees). Card and schedule both use it, so they
+ * always add up to EMI × months.
+ */
+export function effectiveRate(principal: number | null | undefined, emi: number, months: number, stated?: number | null): number {
+  if (!principal || !(principal > 0) || finalAdjustment(principal, emi, months)) return 0;
+  if (stated != null && Math.abs(emiFor(principal, stated, months) - emi) <= 1) return stated;
+  return solveRate(principal, emi, months);
+}
+
+type Amort = { principal: number; interest: number; balance: number };
+
+/**
+ * Reducing-balance rows. Each EMI pays the month's interest first, the rest cuts the principal; the last EMI clears
+ * what is left, so principal adds up to the loan and principal + interest to EMI × months.
+ */
+function amortize(principal: number, rate: number, emi: number, months: number): Amort[] {
+  const r = rate / 1200;
+  let left = principal;
+  const rows: Amort[] = [];
+  for (let i = 0; i < months; i++) {
+    if (i === months - 1) {
+      const part = round2(left);
+      rows.push({ principal: part, interest: round2(Math.max(0, emi + finalAdjustment(principal, emi, months) - part)), balance: 0 });
+      break;
+    }
+    const interest = round2(left * r);
+    const part = Math.max(0, Math.min(round2(left), round2(emi - interest)));
+    left = Math.max(0, round2(left - part));
+    rows.push({ principal: part, interest: round2(emi - part), balance: left });
+  }
+  return rows;
 }
 
 /** "3 years 6 months" / "18 months" / "1 year". */
@@ -52,11 +108,53 @@ export function tenureText(months: number): string {
 /** Whole EMI dates from the first EMI up to `now` (both included): a loan already running when it is added. */
 export function emisDueBy(firstDue: number, now: number): number {
   if (firstDue > now) return 0;
-  const a = new Date(firstDue);
-  const b = new Date(now);
-  let n = (b.getFullYear() - a.getFullYear()) * 12 + (b.getMonth() - a.getMonth());
-  if (b.getDate() >= a.getDate()) n += 1;
-  return Math.max(0, n);
+  const a = dayjs(firstDue);
+  const b = dayjs(now);
+  const n = (b.year() - a.year()) * 12 + b.month() - a.month();
+  return n + Number(emiDueDate(firstDue, n) <= now);
+}
+
+/** Due date of EMI number `index` + 1 (0 = the first EMI): same day every month, 31st → 28 Feb → 31 Mar. */
+export function emiDueDate(firstDue: number, index: number): number {
+  const first = dayjs(firstDue);
+  const d = first.add(Math.max(0, index), 'month');
+  return d.date(Math.min(first.date(), d.daysInMonth())).valueOf();
+}
+
+export function installmentAmount(r: Recurring) {
+  if (r.kind !== 'emi' || !r.first_due || !r.tenure_months || r.next_date !== emiDueDate(r.first_due, r.tenure_months - 1)) return r.amount;
+  return round2(r.amount + finalAdjustment(r.loan_amount, r.amount, r.tenure_months));
+}
+
+export function installmentNumber(r: Pick<Recurring, 'first_due' | 'next_date' | 'paid_count'>) {
+  return r.first_due ? Math.max(1, emisDueBy(r.first_due, r.next_date)) : (r.paid_count ?? 0) + 1;
+}
+
+export type ScheduleRow = {
+  /** 1-based EMI number */
+  n: number;
+  due: number;
+  emi: number;
+  /** principal / interest inside this EMI (null when the loan amount is not known) */
+  principal: number | null;
+  interest: number | null;
+  /** principal still owed after this EMI */
+  balance: number | null;
+};
+
+/** Month-by-month EMI schedule (reducing balance). Without the loan amount only the dates and EMIs are known. */
+export function emiSchedule(l: { emi: number; months: number; firstDue: number; principal?: number | null; yearlyRate?: number | null }): ScheduleRow[] {
+  const months = Number.isFinite(l.months) ? Math.min(MAX_EMI_MONTHS, Math.max(0, Math.round(l.months))) : 0;
+  const principal = l.principal && l.principal > 0 ? l.principal : null;
+  const am = principal ? amortize(principal, effectiveRate(principal, l.emi, months, l.yearlyRate), l.emi, months) : [];
+  return Array.from({ length: months }, (_, i) => ({
+    n: i + 1,
+    due: emiDueDate(l.firstDue, i),
+    emi: i === months - 1 ? round2(l.emi + finalAdjustment(principal, l.emi, months)) : l.emi,
+    principal: am[i]?.principal ?? null,
+    interest: am[i]?.interest ?? null,
+    balance: am[i]?.balance ?? null,
+  }));
 }
 
 export type LoanInfo = {
@@ -76,17 +174,32 @@ export type LoanInfo = {
   interestPaid: number | null;
   progress: number;
   done: boolean;
+  /** down payment (0 when not given) */
+  down: number;
+  /** what it cost: loan amount + down payment (null when the loan amount is not known) */
+  price: number | null;
+  /** all you pay for it: down payment + every EMI */
+  totalPay: number;
+  /** the yearly rate the schedule runs at (null when the loan amount is not known) */
+  rate: number | null;
+  /** the stated rate does not give this EMI (the bank's EMI has more in it): `rate` is what the EMI works out to */
+  rateDiffers: boolean;
 };
 
 /** Everything the EMI card shows. */
-export function loanInfo(l: { emi: number; months: number; paid: number; principal?: number | null; yearlyRate?: number | null }): LoanInfo {
-  const months = Math.max(0, Math.round(l.months));
+export function loanInfo(l: { emi: number; months: number; paid: number; paidIndices?: ReadonlySet<number>; principal?: number | null; yearlyRate?: number | null; down?: number | null }): LoanInfo {
+  const months = Number.isFinite(l.months) ? Math.min(MAX_EMI_MONTHS, Math.max(0, Math.round(l.months))) : 0;
   const paid = Math.min(months, Math.max(0, Math.round(l.paid)));
-  const totalCost = round2(l.emi * months);
+  const totalCost = round2(l.emi * months + finalAdjustment(l.principal, l.emi, months));
   const principal = l.principal && l.principal > 0 ? l.principal : null;
-  const rate = l.yearlyRate ?? (principal ? rateForEmi(principal, l.emi, months) : 0);
-  const outstanding = principal ? (paid >= months ? 0 : outstandingAfter(principal, rate, l.emi, paid)) : null;
-  const paidSoFar = round2(l.emi * paid);
+  const rate = principal ? effectiveRate(principal, l.emi, months, l.yearlyRate) : null;
+  // the same rows as the schedule, so the card and the schedule always agree
+  const am = principal && rate != null ? amortize(principal, rate, l.emi, months) : [];
+  const included = (i: number) => l.paidIndices?.has(i) ?? (i < paid);
+  const payments = am.filter((_, i) => included(i));
+  const outstanding = principal ? round2(principal - payments.reduce((n, x) => n + x.principal, 0)) : null;
+  const paidSoFar = round2(l.emi * paid + (included(months - 1) ? finalAdjustment(principal, l.emi, months) : 0));
+  const down = l.down && l.down > 0 ? round2(l.down) : 0;
   return {
     emi: l.emi,
     months,
@@ -95,10 +208,54 @@ export function loanInfo(l: { emi: number; months: number; paid: number; princip
     totalCost,
     totalInterest: principal ? Math.max(0, round2(totalCost - principal)) : 0,
     paidSoFar,
-    remaining: round2(l.emi * (months - paid)),
+    remaining: round2(totalCost - paidSoFar),
     outstanding,
-    interestPaid: principal && outstanding != null ? Math.max(0, round2(paidSoFar - (principal - outstanding))) : null,
+    interestPaid: principal ? round2(payments.reduce((n, x) => n + x.interest, 0)) : null,
     progress: months ? paid / months : 0,
     done: months > 0 && paid >= months,
+    down,
+    price: principal ? round2(principal + down) : null,
+    totalPay: round2(down + totalCost),
+    rate: rate == null ? null : Math.round(rate * 100) / 100,
+    rateDiffers: !!principal && l.yearlyRate != null && rate !== l.yearlyRate,
+  };
+}
+
+export type LoanState = 'active' | 'overdue' | 'closed' | 'paused';
+
+/**
+ * Where a loan EMI stands today: the next unpaid EMI (number + date), how many EMIs are past their date and not
+ * marked paid, the last EMI's date. The EMI card and its schedule both use this.
+ */
+export function loanStatus(
+  b: { tenure_months?: number | null; paid_count?: number | null; first_due?: number | null; next_date: number; active: number; paidDueDates?: number[] },
+  now: number,
+): { state: LoanState; paid: number; months: number; overdue: number; paidIndices: Set<number>; nextN: number | null; next: number | null; end: number | null } {
+  const months = Math.min(MAX_EMI_MONTHS, Math.max(0, b.tenure_months ?? 0));
+  const paid = Math.min(months, Math.max(0, b.paid_count ?? 0));
+  const first = b.first_due ?? b.next_date;
+  const nextIndex = b.first_due ? Math.max(0, emisDueBy(first, b.next_date) - 1) : paid;
+  const paidIndices = new Set<number>();
+  for (const due of b.paidDueDates ?? []) {
+    const i = emisDueBy(first, due) - 1;
+    if (i >= 0 && i < months && paidIndices.size < paid) paidIndices.add(i);
+  }
+  // Existing payments entered as a count precede the payments recorded in Activity.
+  for (let i = 0; i < months && paidIndices.size < paid; i++) paidIndices.add(i);
+  let overdue = 0;
+  if (b.active) {
+    const due = Math.min(months, emisDueBy(first, now - 1));
+    for (let i = nextIndex; i < due; i++) if (!paidIndices.has(i)) overdue++;
+  }
+  const state: LoanState = months > 0 && paid >= months ? 'closed' : !b.active ? 'paused' : overdue ? 'overdue' : 'active';
+  return {
+    state,
+    paid,
+    months,
+    overdue,
+    paidIndices,
+    nextN: paid < months ? nextIndex + 1 : null,
+    next: paid < months ? b.next_date : null,
+    end: months ? emiDueDate(first, months - 1) : null,
   };
 }

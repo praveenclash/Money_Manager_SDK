@@ -3,9 +3,9 @@ import { Keyboard, Pressable, ScrollView, View } from 'react-native';
 import dayjs from 'dayjs';
 import { Text } from './AppText';
 import type { Payee } from '@/db/repo';
-import { formatMoney } from '@/lib/format';
+import { useMoney } from './finance';
 import { isExactPayee, rankPayees } from '@/lib/payees';
-import { useSettings } from '@/store/settings';
+
 import { useTheme, withAlpha } from '@/theme';
 import { Chip, Icon, Input, Sheet, T } from './ui';
 
@@ -33,7 +33,7 @@ export function PayeeField({ label, placeholder, value, onChangeText, payees, on
   const [all, setAll] = useState(false);
   const [search, setSearch] = useState('');
   const [picked, setPicked] = useState<Payee | null>(null);
-  const currency = useSettings((s) => s.currency);
+  const { fmt } = useMoney();
   // The input's blur can come before the row's press (web: on pointer down). Close the list a
   // moment later, and not while a finger / mouse is still down on it.
   const pressing = useRef(false);
@@ -148,7 +148,7 @@ export function PayeeField({ label, placeholder, value, onChangeText, payees, on
           </T>
           {onUseAmount ? (
             <View style={{ flexDirection: 'row' }}>
-              <Chip label={`Same amount · ${formatMoney(pickedNow.last_amount, currency)}`} icon="repeat" onPress={() => onUseAmount(pickedNow.last_amount)} />
+              <Chip label={`Same amount · ${fmt(pickedNow.last_amount)}`} icon="repeat" onPress={() => onUseAmount(pickedNow.last_amount)} />
             </View>
           ) : null}
         </View>
@@ -197,9 +197,9 @@ function PayeeRow({
   divider: boolean;
 }) {
   const t = useTheme();
-  const currency = useSettings((s) => s.currency);
+  const { fmt } = useMoney();
   const color = p.category_color ?? t.primary;
-  const sub = [`${p.uses} time${p.uses === 1 ? '' : 's'}`, p.category_name, `last ${formatMoney(p.last_amount, currency)} on ${dayjs(p.last_date).format('D MMM')}`]
+  const sub = [`${p.uses} time${p.uses === 1 ? '' : 's'}`, p.category_name, `last ${fmt(p.last_amount)} on ${dayjs(p.last_date).format('D MMM')}`]
     .filter(Boolean)
     .join(' · ');
   return (

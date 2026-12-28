@@ -4,6 +4,6 @@ import { TransactionForm } from '@/components/TransactionForm';
 import type { TxnType } from '@/db/types';
 
 export default function NewTransaction() {
-  const { type } = useLocalSearchParams<{ type?: TxnType }>();
-  return <TransactionForm initialType={type} />;
+  const { type, sms } = useLocalSearchParams<{ type?: TxnType; sms?: string }>();
+  return <TransactionForm initialType={type} pendingId={sms} />;
 }

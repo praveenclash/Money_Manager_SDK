@@ -8,16 +8,21 @@ import dayjs from 'dayjs';
 import { useTheme, withAlpha } from '@/theme';
 import { useSettings } from '@/store/settings';
 import { useDbQuery, useNow } from '@/hooks/useDbQuery';
-import { categoryTotals, dailyTotals, followsSmsBalance, lendingSummary, listAccounts, unreadNotificationCount, listBudgets, listRecurring, listSms, listTxns, summary } from '@/db/repo';
-import { monthPeriod, shiftPeriod, change, type Period } from '@/lib/format';
+import { categoryTotals, dailyTotals, lendingSummary, listAccounts, unreadNotificationCount, listBudgets, listRecurring, listSms, listTxns, pocketSummary, summary } from '@/db/repo';
+import { spendingDaysLeft, monthPeriod, shiftPeriod, change, type Period } from '@/lib/format';
+import { installmentAmount } from '@/lib/emi';
 import { smsSupported } from '@/lib/smsImport';
 import { usePullRefresh } from '@/components/PullRefresh';
 import { Button, Card, GradientHeader, HeaderIconButton, Icon, IconCircle, ProgressBar, Screen, SectionTitle, T, EmptyState } from '@/components/ui';
 import { TxnRow, useMoney } from '@/components/finance';
 import { PeriodPicker } from '@/components/PeriodPicker';
+import { MoneySplit } from '@/components/MoneySplit';
 import { Avatar } from '@/components/Avatar';
 import { DonutChart, SpendBars } from '@/components/charts';
 import type { UpcomingInfo } from '@/lib/smsImport';
+
+// tap time, so the same account tile opens Activity filtered again
+const nowMs = () => Date.now();
 
 export default function Home() {
   const t = useTheme();
@@ -29,29 +34,31 @@ export default function Home() {
   const hide = useSettings((s) => s.hideAmounts);
   const setSetting = useSettings((s) => s.set);
   const [period, setPeriod] = useState<Period>(() => monthPeriod(dayjs(), startDay));
+  const budgetPeriod = monthPeriod(dayjs(now), startDay);
   const insets = useSafeAreaInsets();
   const pull = usePullRefresh(insets.top + 8);
 
   const { data } = useDbQuery(
     async (db) => {
       const prev = shiftPeriod(period, -1, startDay);
-      const [sum, prevSum, cats, days, recent, accounts, budgets, bills, pending, upcoming, lent, unreadNotifs] = await Promise.all([
+      const [sum, prevSum, cats, days, recent, accounts, budgets, bills, pending, upcoming, lent, unreadNotifs, pocket] = await Promise.all([
         summary(db, period.from, period.to),
         summary(db, prev.from, prev.to),
         categoryTotals(db, period.from, period.to),
         dailyTotals(db, period.from, period.to),
         listTxns(db, { limit: 6 }),
         listAccounts(db),
-        listBudgets(db, period.from, period.to),
+        listBudgets(db, budgetPeriod.from, budgetPeriod.to),
         listRecurring(db),
         listSms(db, ['pending'], 500),
         listSms(db, ['upcoming'], 5),
         lendingSummary(db),
         unreadNotificationCount(db),
+        pocketSummary(db),
       ]);
-      return { sum, prevSum, cats, days, recent, accounts, budgets, bills, pending: pending.length, upcoming, lent, unreadNotifs };
+      return { sum, prevSum, cats, days, recent, accounts, budgets, bills, pending: pending.length, upcoming, lent, unreadNotifs, pocket };
     },
-    [period.from, period.to],
+    [period.from, period.to, budgetPeriod.from, budgetPeriod.to],
     null,
   );
 
@@ -60,7 +67,7 @@ export default function Home() {
   const expense = data?.sum.expense ?? 0;
   const overall = data?.budgets.find((b) => b.category_id == null);
   const isCurrent = now >= period.from && now < period.to;
-  const daysLeft = Math.max(1, dayjs(period.to).diff(dayjs(), 'day'));
+  const daysLeft = spendingDaysLeft(budgetPeriod.to, now);
   const elapsedDays = Math.max(1, Math.min(dayjs(period.to).diff(dayjs(period.from), 'day'), dayjs().diff(dayjs(period.from), 'day') + 1));
   const dueSoon = (data?.bills ?? []).filter((b) => b.active && b.next_date < dayjs().add(10, 'day').valueOf()).slice(0, 3);
 
@@ -156,6 +163,17 @@ export default function Home() {
             </Card>
           ) : null}
 
+          {/* where the money is: bank / card / cash / pocket wise */}
+          {data ? (
+            <MoneySplit
+              accounts={data.accounts}
+              pocket={data.pocket.total}
+              onAccount={(id) => router.push({ pathname: '/transactions', params: { account: id, at: String(nowMs()) } })}
+              onPocket={() => router.push('/pocket')}
+              onManage={() => router.push('/accounts')}
+            />
+          ) : null}
+
           {smsSupported() ? null : (
             <Card style={{ flexDirection: 'row', gap: 12, alignItems: 'center' }} onPress={() => router.push('/sms')}>
               <IconCircle icon="information-outline" color={t.transfer} />
@@ -188,21 +206,20 @@ export default function Home() {
           {overall ? (
             <Card onPress={() => router.push('/budgets')} style={{ gap: 10 }}>
               <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                <T v="h2">Monthly budget</T>
+                <T v="h2">Current budget</T>
                 <T v="label" color={overall.spent > overall.amount ? t.danger : t.textMuted}>
                   {Math.round((overall.spent / Math.max(1, overall.amount)) * 100)}%
                 </T>
               </View>
+              <T v="tiny">{budgetPeriod.label} · {daysLeft} days including today</T>
               <ProgressBar value={overall.spent / Math.max(1, overall.amount)} height={10} />
               <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
                 <T v="small">
                   {fmt(overall.spent)} of {fmt(overall.amount)}
                 </T>
-                {isCurrent ? (
                   <T v="small" color={overall.amount - overall.spent < 0 ? t.danger : t.income}>
                     {overall.amount - overall.spent >= 0 ? `${fmt((overall.amount - overall.spent) / daysLeft)}/day left` : `${fmt(overall.spent - overall.amount)} over`}
                   </T>
-                ) : null}
               </View>
             </Card>
           ) : (
@@ -247,7 +264,7 @@ export default function Home() {
                         {dayjs(b.next_date).format('D MMM')}
                       </T>
                     </View>
-                    <T v="label">{fmt(b.amount)}</T>
+                    <T v="label">{fmt(installmentAmount(b))}</T>
                   </View>
                 );
               })}
@@ -264,24 +281,6 @@ export default function Home() {
             )}
           </Card>
 
-          {/* Accounts strip */}
-          <Card style={{ gap: 8 }}>
-            <SectionTitle title="Accounts" action="Manage" onAction={() => router.push('/accounts')} />
-            {(data?.accounts ?? []).map((a) => (
-              <View key={a.id} style={{ flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 4 }}>
-                <IconCircle icon={a.icon} color={a.color} size={36} />
-                <View style={{ flex: 1 }}>
-                  <T v="label">{a.name}</T>
-                  {a.sms_balance != null ? (
-                    <T v="tiny">{followsSmsBalance(a) ? `As per bank SMS · ${dayjs(a.sms_balance_at ?? 0).format('D MMM')}` : `Bank SMS balance ${fmt(a.sms_balance)}`}</T>
-                  ) : null}
-                </View>
-                <T v="label" color={a.balance < 0 ? t.danger : t.text}>
-                  {fmt(a.balance)}
-                </T>
-              </View>
-            ))}
-          </Card>
           <Button title="Pull down to sync bank SMS" variant="ghost" icon="gesture-swipe-down" small onPress={pull.refresh} />
         </View>
       </Screen>

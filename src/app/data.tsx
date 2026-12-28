@@ -3,6 +3,7 @@ import { Alert, View } from 'react-native';
 import { useSQLiteContext } from 'expo-sqlite';
 import { router } from 'expo-router';
 import dayjs from 'dayjs';
+import { useDbQuery } from '@/hooks/useDbQuery';
 import { useSettings } from '@/store/settings';
 import { monthPeriod } from '@/lib/format';
 import {
@@ -21,6 +22,11 @@ import { Button, Card, Chip, ChipRow, Row, Screen, SectionTitle, T, toast } from
 
 export default function DataScreen() {
   const db = useSQLiteContext();
+  const { data: fileCount } = useDbQuery(async db =>
+    (await db.getFirstAsync<{ n: number }>('SELECT COUNT(*) n FROM attachments a JOIN transactions t ON t.id=a.txn_id'))?.n ?? 0, [], 0);
+  const files = fileCount ? `${fileCount} receipt file${fileCount === 1 ? '' : 's'} on this phone.` : 'Receipt files stay on this phone.';
+  const restoreWarning = `Replaces local records. ${files} Backups exclude these files. Share them first because receipts without matching entries will be removed.`;
+  const shareReceipts = () => router.push('/receipts');
   const startDay = useSettings((s) => s.monthStartDay);
   const load = useSettings((s) => s.load);
   const user = useSettings((s) => s.authUser);
@@ -67,8 +73,9 @@ export default function DataScreen() {
   };
 
   const restoreDrive = () =>
-    Alert.alert('Restore from Drive?', 'Data on this phone will be replaced by your Google Drive backup.', [
+    Alert.alert('Restore from Drive?', restoreWarning, [
       { text: 'Cancel', style: 'cancel' },
+      { text: 'View receipts', onPress: shareReceipts },
       {
         text: 'Restore',
         style: 'destructive',
@@ -128,6 +135,7 @@ export default function DataScreen() {
     <Screen>
       <Card style={{ gap: 10 }}>
         <SectionTitle title="Google Drive backup" />
+        <T v="small">{files} Drive backups exclude these files. Share them separately before moving phones.</T>
         <T v="small">
           {driveBlocked ??
             `Saved as "Money Manager Backup.json" in ${user?.email}'s Drive. Last backup: ${lastBackup ? dayjs(lastBackup).format('D MMM YYYY, h:mm A') : 'never'}`}
@@ -192,16 +200,18 @@ export default function DataScreen() {
       </Card>
 
       <Card style={{ gap: 4 }}>
-        <SectionTitle title="Full backup (JSON)" />
-        <T v="small">Everything — accounts, categories, transactions, budgets, bills, rules, settings. Keep it in Drive to move phones.</T>
+        <SectionTitle title="Records backup (JSON)" />
+        <T v="small">Backs up financial records and settings. {files} Share receipts separately before restoring or moving phones.</T>
+        <Row icon="paperclip" title="View and share receipts" onPress={shareReceipts} />
         <Row icon="cloud-upload-outline" title="Create backup" onPress={() => run(() => shareBackup(db))} />
         <Row
           icon="backup-restore"
           title="Restore from backup"
           subtitle="Replaces current data"
           onPress={() =>
-            Alert.alert('Restore backup?', 'Current data will be replaced by the backup file.', [
+            Alert.alert('Restore backup?', restoreWarning, [
               { text: 'Cancel', style: 'cancel' },
+              { text: 'View receipts', onPress: shareReceipts },
               {
                 text: 'Choose file',
                 onPress: () =>

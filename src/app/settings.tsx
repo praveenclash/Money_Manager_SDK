@@ -142,7 +142,7 @@ export default function Settings() {
       <Card style={{ gap: 0 }}>
         <SectionTitle title="Security & privacy" />
         <SwitchRow icon="fingerprint" title="App lock" subtitle="Fingerprint / face / PIN on open" value={s.appLock} onChange={toggleLock} />
-        <SwitchRow icon="eye-off-outline" title="Hide amounts" subtitle="Mask balances on screen" value={s.hideAmounts} onChange={(v) => s.set(db, 'hideAmounts', v)} />
+        <SwitchRow icon="eye-off-outline" title="Hide amounts" subtitle="Masks displayed amounts. Edit fields, exports and phone notifications may still show values." value={s.hideAmounts} onChange={(v) => s.set(db, 'hideAmounts', v)} />
       </Card>
 
       <Card style={{ gap: 0 }}>
@@ -177,20 +177,23 @@ export default function Settings() {
         title="Delete all transactions"
         icon="delete-forever"
         variant="danger"
-        onPress={() =>
-          Alert.alert('Delete everything?', 'Transactions, budgets, bills, SMS history and rules are removed. Accounts & categories stay. Bank SMS on the phone are read again on the next sync. Take a backup first!', [
-            { text: 'Cancel', style: 'cancel' },
-            {
-              text: 'Delete',
-              style: 'destructive',
-              onPress: async () => {
+        onPress={async () => {
+          const counts = await db.getFirstAsync<{tx:number; loans:number; files:number; linked:number; bills:number}>(
+            'SELECT (SELECT COUNT(*) FROM transactions) tx, (SELECT COUNT(*) FROM lendings) loans, (SELECT COUNT(*) FROM attachments) files, (SELECT COUNT(*) FROM pocket WHERE account_id IS NOT NULL) linked, (SELECT COUNT(*) FROM recurring) bills');
+          if (!counts) return;
+          Alert.alert('Delete transactions and reminders?',
+            `${counts.tx} transactions, ${counts.loans} money reminders (including unpaid ones), ${counts.bills} bills and loans, ${counts.linked} linked Pocket entries and ${counts.files} receipt files will be removed. Budgets, SMS history, alerts and rules will also go. Accounts, categories, goals and separate Pocket savings stay. SMS may import again. Back up first and share receipts separately.`, [
+              { text: 'Cancel', style: 'cancel' },
+              { text: 'Back up', onPress: () => router.push('/data') },
+              { text: 'Delete listed data', style: 'destructive', onPress: async () => {
                 await wipeAll(db);
+                await cancelAllNotifications();
+                if (s.dailyReminder) await setReminder(true);
                 await s.set(db, 'smsLastScan', 0);
-                toast('All data cleared');
-              },
-            },
-          ])
-        }
+                toast('Transactions and reminders cleared');
+              } },
+            ]);
+        }}
       />
       <Button
         title="Reset app"
@@ -199,9 +202,10 @@ export default function Settings() {
         onPress={() =>
           Alert.alert(
             'Reset the app?',
-            'Everything on this phone is deleted: transactions, accounts, categories, budgets, bills, goals, money reminders, SMS history and settings. You are signed out and the app starts fresh, like a new install.\n\nBank SMS on the phone now (last 60 days) are read again on the next sync.\n\nThis cannot be undone. Take a backup first!',
+            `All local data is deleted, including Pocket savings, ${stats.files} receipt files (share separately before resetting), transactions, accounts, categories, budgets, bills, goals, money reminders, SMS history and settings. You are signed out and the app starts fresh, like a new install.\n\nBank SMS on the phone now (last 60 days) are read again on the next sync.\n\nThis cannot be undone. Take a backup first!`,
             [
               { text: 'Cancel', style: 'cancel' },
+              { text: 'View receipts', onPress: () => router.push('/receipts') },
               {
                 text: 'Reset',
                 style: 'destructive',

@@ -72,7 +72,9 @@
     "test:senders": "node --no-warnings --import ./scripts/register-ts.mjs scripts/test-senders.ts",
     "test:app": "node --no-warnings --import ./scripts/register-ts.mjs scripts/test-app.ts",
     "test:big": "node --no-warnings --import ./scripts/register-ts.mjs scripts/test-big.ts",
-    "test": "npm run test:parser && npm run test:senders && npm run test:app"
+    "test:workflows": "node --no-warnings --import ./scripts/register-ts.mjs scripts/test-workflows.mjs",
+    "test:screens": "node --no-warnings --import ./scripts/register-ts.mjs scripts/test-screens.mjs",
+    "test": "npm run test:parser && npm run test:senders && npm run test:app && npm run test:workflows && npm run test:screens"
   },
   "private": true
 }

@@ -66,8 +66,14 @@ import {
   findBillTwins,
   findTransferTwins,
   smsEntriesToTransfer,
+  listPocket,
+  savePocket,
+  deletePocket,
+  pocketSummary,
   listRecurring,
   billRemindAt,
+  deleteRecurring,
+  listBillPayments,
   addAttachment,
   listAttachments,
   listAllAttachments,
@@ -79,8 +85,8 @@ import { isExactPayee, rankPayees } from '../src/lib/payees.ts';
 import { isOwnBackup, smsScanAfterRestore } from '../src/lib/driveSync.ts';
 import { backupDue, describePlan, lastSlot, nextSlot, type BackupPlan } from '../src/lib/backupSchedule.ts';
 import { importTransactionRows, importTransactionsCsvText, parseCsv, toCsv, transactionTable } from '../src/lib/csv.ts';
-import { advanceDate, emiNextDate, markRecurringPaid, processDueRecurring, saveBill, skipRecurring } from '../src/lib/recurring.ts';
-import { emiFor, emisDueBy, loanInfo, outstandingAfter, rateForEmi, tenureText } from '../src/lib/emi.ts';
+import { advanceDate, emiNextDate, markRecurringPaid, processDueRecurring, saveBill, skipRecurring, syncBillReminder } from '../src/lib/recurring.ts';
+import { effectiveRate, emiDueDate, emiFor, emisDueBy, emiSchedule, loanInfo, loanStatus, outstandingAfter, rateForEmi, tenureText } from '../src/lib/emi.ts';
 import { compactMoney, formatMoney, roundMoney } from '../src/lib/format.ts';
 import { sheetCsvUrl, sheetLinkKind, syncSheet, sheetSyncDue } from '../src/lib/sheets.ts';
 import { useSettings } from '../src/store/settings.ts';
@@ -88,12 +94,13 @@ import { isSaverOn, saverActive, setPhoneSaver } from '../src/store/battery.ts';
 import { ACCENTS, buildTheme, luminance, mix, type AccentKey, type BarStyle, type BodyStyle, type FooterStyle } from '../src/theme/index.ts';
 import { evalAmount } from '../src/lib/calc.ts';
 import { guessCategory } from '../src/lib/categorize.ts';
-import { captureNotification, checkBudgetAlerts, notifySmsImport, smsImportMessage, syncNotificationList } from '../src/lib/notify.ts';
+import { captureNotification, checkBudgetAlerts, notifySmsImport, OVERDUE_REPEAT_DAYS, overdueRemindTimes, smsImportMessage, syncNotificationList } from '../src/lib/notify.ts';
+import { refreshOverdueReminders } from '../src/lib/recurring.ts';
 import { personIn } from '../src/lib/lendMatch.ts';
 import type { Recurring } from '../src/db/types.ts';
 import { acceptAllPending, acceptPendingSms, applyBankRepayments, linkPendingSms, markUpcomingPaid, processSmsBatch, scanSince, type ImportResult, type SmsDraft } from '../src/lib/smsImport.ts';
 // @ts-expect-error plain JS shim
-import { sent, setPermission } from './shims/expo-notifications.mjs';
+import { scheduled, sent, setPermission } from './shims/expo-notifications.mjs';
 
 type DB = Parameters<typeof migrateDb>[0];
 let failed = 0;
@@ -129,7 +136,7 @@ async function main() {
   {
     const db = await freshDb();
     const subTotal = Object.values(DEFAULT_SUBCATEGORIES).reduce((n, l) => n + l.length, 0);
-    eq('fresh db is v11', (await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 11);
+    eq('fresh db is v15', (await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 15);
     ok('notifications.deleted_at exists', (await db.getAllAsync<{ name: string }>('PRAGMA table_info(notifications)')).some((c) => c.name === 'deleted_at'));
     ok('notifications table exists', !!(await db.getFirstAsync("SELECT 1 FROM sqlite_master WHERE name='notifications'")));
     eq('accounts get SMS-balance columns', (await db.getAllAsync<{ name: string }>('PRAGMA table_info(accounts)')).filter((c) => ['sms_balance_hash', 'balance_from_sms'].includes(c.name)).length, 2);
@@ -144,7 +151,9 @@ async function main() {
     await seedDefaults(old);
     await old.execAsync('PRAGMA user_version = 1');
     await migrateDb(old);
-    eq('v1 → v11 upgrade', (await old.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 11);
+    eq('v1 → v15 upgrade', (await old.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 15);
+    ok('upgrade adds transactions.recurring_id', (await old.getAllAsync<{ name: string }>('PRAGMA table_info(transactions)')).some((c) => c.name === 'recurring_id'));
+    ok('upgrade adds the pocket savings table', (await old.getAllAsync<{ name: string }>('PRAGMA table_info(pocket)')).some((c) => c.name === 'person'));
     const rcols = (await old.getAllAsync<{ name: string }>('PRAGMA table_info(recurring)')).map((c) => c.name);
     ok('upgrade adds the EMI columns', ['kind', 'loan_amount', 'interest_rate', 'tenure_months', 'paid_count', 'first_due', 'remind_minute'].every((n) => rcols.includes(n)));
     ok('upgrade adds recurring.due_day', (await old.getAllAsync<{ name: string }>('PRAGMA table_info(recurring)')).some((c) => c.name === 'due_day'));
@@ -296,8 +305,8 @@ async function main() {
     const g = await saveGoal(db, { name: 'Phone', target: 30000, saved: 1000 });
     await addToGoal(db, g, 4000);
     eq('add money', (await listGoals(db))[0].saved, 5000);
-    await addToGoal(db, g, -999999);
-    eq('take out never below 0', (await listGoals(db))[0].saved, 0);
+    await assertRejects('overdraw rejected', () => addToGoal(db, g, -999999));
+    eq('rejected withdrawal preserves savings', (await listGoals(db))[0].saved, 5000);
     await saveGoal(db, { ...(await listGoals(db))[0], archived: 1 });
     eq('archived hidden by default', (await listGoals(db)).length, 0);
     eq('archived listed with flag', (await listGoals(db, true)).length, 1);
@@ -891,7 +900,7 @@ async function main() {
     const t1 = await saveTxn(db, { type: 'expense', amount: 250, account_id: acc, category_id: food, merchant: 'Zomato', date: dayjs('2026-12-20').valueOf() });
     const t2 = await saveTxn(db, { type: 'income', amount: 900, account_id: acc, date: dayjs('2026-12-22').valueOf() });
     const att = (id: string, txn: string, kind: 'image' | 'pdf' | 'csv' | 'file', name: string) =>
-      addAttachment(db, { id, txn_id: txn, name, mime: null, kind, size: 1000, path: `${id}.x` });
+      addAttachment(db, { id, txn_id: txn, name, mime: null, kind, size: 1000, path: `${id}.x`, created_at: Number(id.slice(1)) });
     await att('a1', t1, 'image', 'bill.jpg');
     await att('a2', t1, 'pdf', 'invoice.pdf');
     await att('a3', t2, 'csv', 'salary.csv');
@@ -1224,6 +1233,64 @@ async function main() {
     eq('accept the debit SMS → its auto-debit alert closes', (await listSms(db, ['upcoming'])).length, 0);
   }
 
+  section('pocket savings: its own pot, never in the balance');
+  {
+    const db = await freshDb();
+    const bank = await saveAccount(db, { name: 'IOB', type: 'bank', opening_balance: 10000 });
+    await saveTxn(db, { type: 'expense', amount: 200, account_id: bank, date: dayjs('2026-12-20').valueOf() });
+    const balBefore = (await listAccounts(db)).reduce((s, a) => s + a.balance, 0);
+    const p = { from: dayjs('2026-12-01').valueOf(), to: dayjs('2027-01-01').valueOf() };
+    const repBefore = await summary(db, p.from, p.to);
+    const a1 = await savePocket(db, { kind: 'in', amount: 2000, person: 'Amma', note: 'Pongal', date: dayjs('2026-12-10').valueOf() });
+    await savePocket(db, { kind: 'in', amount: 500, person: ' amma ', date: dayjs('2026-12-15').valueOf() });
+    await savePocket(db, { kind: 'in', amount: 1000, person: 'Appa', date: dayjs('2026-12-18').valueOf() });
+    await savePocket(db, { kind: 'out', amount: 300, person: 'Books', date: dayjs('2026-12-22').valueOf() });
+    const s = await pocketSummary(db);
+    eq('pocket: got 3500, took out 300, 3200 left', [s.got, s.tookOut, s.total], [3500, 300, 3200]);
+    eq('…who gave: Amma 2500 (2 times, any spelling), Appa 1000', s.byPerson.map((x) => [x.person.toLowerCase(), x.amount, x.count]), [['amma', 2500, 2], ['appa', 1000, 1]]);
+    eq('…timeline newest first', (await listPocket(db)).map((e) => `${e.kind}:${e.amount}`), ['out:300', 'in:1000', 'in:500', 'in:2000']);
+    eq('…balances, net worth and reports are not touched', [(await listAccounts(db)).reduce((q, a) => q + a.balance, 0), await summary(db, p.from, p.to)], [balBefore, repBefore]);
+    await savePocket(db, { id: a1, kind: 'in', amount: 2500, person: 'Amma', note: 'Pongal', date: dayjs('2026-12-10').valueOf() });
+    eq('…edit an entry', (await pocketSummary(db)).total, 3700);
+    await deletePocket(db, a1);
+    eq('…delete an entry', [(await pocketSummary(db)).total, (await listPocket(db)).length], [1200, 3]);
+    const bk = JSON.parse(JSON.stringify(await exportAll(db)));
+    ok('…in the backup', Array.isArray(bk.data.pocket) && bk.data.pocket.length === 3);
+    const db2 = await freshDb();
+    await importAll(db2, bk);
+    eq('…restored on a new phone', (await pocketSummary(db2)).total, 1200);
+    await resetAll(db2);
+    eq('…Reset app clears it', (await listPocket(db2)).length, 0);
+
+    // the "Add to my main balance" toggle
+    const db3 = await freshDb();
+    const cash = await saveAccount(db3, { name: 'Wallet', type: 'cash', opening_balance: 0 });
+    const iob = await saveAccount(db3, { name: 'IOB', type: 'bank', opening_balance: 1000 });
+    const bal = async (id: string) => (await listAccounts(db3)).find((a) => a.id === id)!.balance;
+    const when = dayjs('2026-12-20T10:00').valueOf();
+    const kept = await savePocket(db3, { kind: 'in', amount: 1000, person: 'Amma', date: when });
+    const merged = await savePocket(db3, { kind: 'in', amount: 2000, person: 'Appa', note: 'Diwali', date: when + 1000, account_id: iob });
+    let s3 = await pocketSummary(db3);
+    eq('toggle ON: Appa ₹2000 goes into IOB (3000), kept aside stays 1000', [await bal(iob), s3.total, s3.inBalance], [3000, 1000, 2000]);
+    const tx = await getTxn(db3, `pocket-${merged}`);
+    eq('…an income in Activity / reports (Gift Received, from Appa)', [tx?.type, tx?.amount, tx?.merchant, (await summary(db3, p.from, p.to)).income], ['income', 2000, 'Appa', 2000]);
+    eq('…who gave counts both', s3.byPerson.map((x) => [x.person, x.amount]), [['Appa', 2000], ['Amma', 1000]]);
+    await savePocket(db3, { id: merged, kind: 'in', amount: 2000, person: 'Appa', date: when + 1000, account_id: null });
+    s3 = await pocketSummary(db3);
+    eq('…toggled OFF later: out of IOB (1000) and the income gone, kept aside 3000', [await bal(iob), await getTxn(db3, `pocket-${merged}`), s3.total], [1000, null, 3000]);
+    await savePocket(db3, { id: kept, kind: 'in', amount: 1000, person: 'Amma', date: when, account_id: cash });
+    eq('…toggled ON for the other one, into Wallet', [await bal(cash), (await pocketSummary(db3)).total], [1000, 2000]);
+    await deleteTxn(db3, `pocket-${kept}`);
+    eq('…deleted in Activity: the pocket entry goes too', [(await listPocket(db3)).map((e) => e.id), await bal(cash)], [[merged], 0]);
+    const out = await savePocket(db3, { kind: 'out', amount: 500, person: 'Books', date: when + 2000, account_id: iob });
+    eq('…"Took out" with the toggle ON is an expense from IOB', [(await getTxn(db3, `pocket-${out}`))?.type, await bal(iob)], ['expense', 500]);
+    await deletePocket(db3, out);
+    eq('…delete the entry: its expense goes, IOB back to 1000', [await getTxn(db3, `pocket-${out}`), await bal(iob)], [null, 1000]);
+    const m2 = await savePocket(db3, { kind: 'in', amount: 300, person: 'Uncle', date: when + 3000, account_id: cash });
+    await deleteAccountWith(db3, cash, { kind: 'move', to: iob });
+    eq('…its account deleted (moved to IOB): entry + income follow', [(await listPocket(db3)).find((e) => e.id === m2)?.account_id, await bal(iob)], [iob, 1300]);
+  }
+
   section('loan EMI: maths');
   {
     eq('₹1,00,000 at 10% for 12 months → EMI 8,791.59', emiFor(100000, 10, 12), 8791.59);
@@ -1283,6 +1350,236 @@ async function main() {
     await processSmsBatch(db4, [{ id: 'nf2', address: 'AD-HDFCBK-S', body: `Sent Rs.199.00 From HDFC Bank A/C *4321 To NETFLIX On ${dayjs(d4).format('DD/MM/YY')} Ref 435678901298`, date: d4 + 3600e3 }]);
     await saveBill(db4, { title: 'Netflix', amount: 199, type: 'expense', frequency: 'monthly', next_date: d4, auto_add: 1 });
     eq('auto-add bill whose bank SMS is in Activity: not added twice', [await processDueRecurring(db4), (await listTxns(db4)).length], [0, 1]);
+  }
+
+  section('loan EMI: schedule, bought on, down payment');
+  {
+    eq('EMI dates keep the day: 31 Jan → 28 Feb → 31 Mar', [1, 2].map((i) => dayjs(emiDueDate(dayjs('2026-01-31T09:00').valueOf(), i)).format('YYYY-MM-DD HH:mm')), ['2026-02-28 09:00', '2026-03-31 09:00']);
+    const rows = emiSchedule({ emi: 8791.59, months: 12, firstDue: dayjs('2026-01-05T09:00').valueOf(), principal: 100000, yearlyRate: 10 });
+    const sum = (k: 'principal' | 'interest') => Math.round(rows.reduce((n, x) => n + (x[k] ?? 0), 0) * 100) / 100;
+    eq('schedule: 12 rows, principal adds up to the loan, ends at 0', [rows.length, sum('principal'), rows[11].balance], [12, 100000, 0]);
+    ok(`…interest adds up to the total interest (${sum('interest')} ≈ 5499.08)`, Math.abs(sum('interest') - 5499.08) < 1);
+    eq('…first EMI: interest ₹833.33 + principal ₹7,958.26', [rows[0].interest, rows[0].principal], [833.33, 7958.26]);
+    ok('…principal left after 6 EMIs matches (± ₹1)', Math.abs((rows[5].balance ?? 0) - outstandingAfter(100000, 10, 8791.59, 6)) < 1);
+    eq('…EMI dates month by month', rows.slice(0, 3).map((x) => dayjs(x.due).format('YYYY-MM-DD')), ['2026-01-05', '2026-02-05', '2026-03-05']);
+    eq('no loan amount: dates and EMIs only', emiSchedule({ emi: 1500, months: 2, firstDue: dayjs('2026-01-05').valueOf() }).map((x) => [x.n, x.emi, x.interest, x.balance]), [[1, 1500, null, null], [2, 1500, null, null]]);
+    const li = loanInfo({ emi: 3180, months: 36, paid: 0, principal: 100000, yearlyRate: 9, down: 25000 });
+    eq('bike: price = loan + down payment; total cost = down + all EMIs', [li.price, li.down, li.totalCost, li.totalPay], [125000, 25000, 114480, 139480]);
+    eq('no down payment: total cost = all EMIs', [loanInfo({ emi: 3180, months: 36, paid: 0 }).totalPay, loanInfo({ emi: 3180, months: 36, paid: 0 }).price], [114480, null]);
+  }
+
+  section('loan EMI card = schedule (no mismatch)');
+  {
+    const first = dayjs('2026-01-05T09:00').valueOf();
+    // card numbers (loanInfo) against the month-by-month schedule, after every EMI
+    const check = (name: string, l: { emi: number; months: number; principal: number; rate: number | null }) => {
+      const rows = emiSchedule({ emi: l.emi, months: l.months, firstDue: first, principal: l.principal, yearlyRate: l.rate });
+      const sum = (k: 'principal' | 'interest', upto = rows.length) => rows.slice(0, upto).reduce((n, x) => n + (x[k] ?? 0), 0);
+      const bad: string[] = [];
+      const all = loanInfo({ emi: l.emi, months: l.months, paid: 0, principal: l.principal, yearlyRate: l.rate });
+      if (Math.abs(sum('principal') - l.principal) > 0.05) bad.push(`principal sum ${sum('principal')}`);
+      if (Math.abs(sum('interest') - all.totalInterest) > 0.05) bad.push(`interest ${sum('interest')} vs card ${all.totalInterest}`);
+      const last = rows[rows.length - 1];
+      if (Math.abs((last.principal ?? 0) + (last.interest ?? 0) - l.emi) > 0.05) bad.push(`last EMI P+I ${(last.principal ?? 0) + (last.interest ?? 0)}`);
+      if (rows.some((x) => (x.interest ?? 0) < 0 || (x.principal ?? 0) < 0)) bad.push('negative part');
+      for (let paid = 1; paid <= l.months; paid++) {
+        const li = loanInfo({ emi: l.emi, months: l.months, paid, principal: l.principal, yearlyRate: l.rate });
+        const left = paid >= l.months ? 0 : rows[paid - 1].balance;
+        if (li.outstanding !== left) bad.push(`left after ${paid}: card ${li.outstanding} schedule ${left}`);
+        if (Math.abs((li.interestPaid ?? 0) - sum('interest', paid)) > 0.05) bad.push(`interest paid after ${paid}`);
+        if (bad.length > 3) break;
+      }
+      eq(name, bad, []);
+    };
+    check('rate + worked-out EMI', { emi: emiFor(100000, 9, 36), months: 36, principal: 100000, rate: 9 });
+    check('bank EMI above the rate (insurance in it)', { emi: 3500, months: 36, principal: 100000, rate: 9 });
+    check('bank EMI below the rate', { emi: 3200, months: 36, principal: 100000, rate: 12 });
+    check('no rate (worked out from the EMI)', { emi: 3500, months: 36, principal: 100000, rate: null });
+    check('0% no-cost EMI', { emi: 1000, months: 36, principal: 36000, rate: 0 });
+    check('home loan 20 years', { emi: emiFor(3000000, 8.5, 240), months: 240, principal: 3000000, rate: 8.5 });
+    eq('stated rate kept when it gives the EMI; else the EMI\'s own rate', [effectiveRate(100000, emiFor(100000, 9, 36), 36, 9), Math.round(effectiveRate(100000, 3500, 36, 9) * 100) / 100], [9, 15.68]);
+    const li = loanInfo({ emi: 3500, months: 36, paid: 0, principal: 100000, yearlyRate: 9 });
+    eq('card shows the EMI\'s rate and says it differs', [li.rate, li.rateDiffers, loanInfo({ emi: emiFor(100000, 9, 36), months: 36, paid: 0, principal: 100000, yearlyRate: 9 }).rateDiffers], [15.68, true, false]);
+    // random loans: the card and the schedule always agree
+    let seed = 7;
+    const rnd = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+    let bad = 0;
+    for (let i = 0; i < 300; i++) {
+      const principal = Math.round(10000 + rnd() * 990000);
+      const months = 3 + Math.floor(rnd() * 117);
+      const rate = Math.round(rnd() * 3000) / 100;
+      const emi = Math.round(emiFor(principal, rate, months) * (1 + (rnd() < 0.5 ? 0 : rnd() * 0.2)) * 100) / 100;
+      const rows = emiSchedule({ emi, months, firstDue: first, principal, yearlyRate: rate });
+      const paid = Math.floor(rnd() * months);
+      const card = loanInfo({ emi, months, paid, principal, yearlyRate: rate });
+      const total = rows.reduce((n, x) => n + (x.interest ?? 0), 0);
+      const ok1 = Math.abs(total - card.totalInterest) <= 0.05 && card.outstanding === (paid ? rows[paid - 1].balance : principal) && rows[months - 1].balance === 0;
+      if (!ok1) bad++;
+    }
+    eq('300 random loans: card total interest / principal left = schedule', bad, 0);
+  }
+
+  section('loan EMI card status');
+  {
+    const first = dayjs('2026-01-05T09:00').valueOf();
+    const loan = (paid: number, active = 1) => ({ tenure_months: 12, paid_count: paid, first_due: first, next_date: emiDueDate(first, paid), active });
+    const st = (paid: number, now: string, active = 1) => {
+      const x = loanStatus(loan(paid, active), dayjs(now).valueOf());
+      return [x.state, x.overdue, x.nextN, x.next ? dayjs(x.next).format('YYYY-MM-DD') : null];
+    };
+    eq('on time: active, next EMI 4 on 5 Apr', st(3, '2026-03-20'), ['active', 0, 4, '2026-04-05']);
+    eq('due date passed, not marked paid: overdue 1', st(3, '2026-04-06'), ['overdue', 1, 4, '2026-04-05']);
+    eq('two months missed: overdue 2', st(3, '2026-05-06'), ['overdue', 2, 4, '2026-04-05']);
+    eq('all paid: closed', st(12, '2027-06-01'), ['closed', 0, null, null]);
+    eq('turned off: paused, no overdue', st(3, '2026-05-06', 0), ['paused', 0, 4, '2026-04-05']);
+    eq('ends on the last EMI date', dayjs(loanStatus(loan(0), first).end!).format('YYYY-MM-DD'), '2026-12-05');
+  }
+
+  section('bill / EMI payments are linked to their entries');
+  {
+    const db = await freshDb();
+    const acc = await saveAccount(db, { name: 'IOB', type: 'bank' });
+    const first = dayjs('2026-01-05T09:00').valueOf();
+    const id = await saveBill(db, {
+      kind: 'emi', title: 'Bike loan', amount: 3180, type: 'expense', account_id: acc, frequency: 'monthly', first_due: first, tenure_months: 3, paid_count: 1,
+      next_date: emiNextDate(first, 1), loan_amount: 9000, interest_rate: 9, bought_on: dayjs('2025-12-10T09:00').valueOf(), down_payment: 2000,
+    });
+    const bill = async () => (await listRecurring(db)).find((x) => x.id === id)!;
+    eq('bought on + down payment saved', [dayjs((await bill()).bought_on!).format('YYYY-MM-DD'), (await bill()).down_payment], ['2025-12-10', 2000]);
+    await markRecurringPaid(db, await bill(), dayjs('2026-02-05T10:00').valueOf());
+    let pays = await listBillPayments(db, id);
+    eq('Mark paid → its entry is linked to the EMI (account shown)', [pays.length, pays[0].account_name, (await getTxn(db, pays[0].id))?.recurring_id], [1, 'IOB', id]);
+    const t1 = (await getTxn(db, pays[0].id))!;
+    await saveTxn(db, { ...t1, note: 'Feb EMI', recurring_id: undefined });
+    eq('editing that entry keeps the link', (await getTxn(db, t1.id))?.recurring_id, id);
+    await markRecurringPaid(db, await bill(), dayjs('2026-03-05T10:00').valueOf());
+    eq('last EMI → closed', [(await bill()).paid_count, (await bill()).active], [3, 0]);
+    pays = await listBillPayments(db, id);
+    eq('deleting an EMI entry returns its EMI', await deleteTxn(db, pays[1].id), id);
+    const b = await bill();
+    eq('…that EMI is due again: 2 of 3 paid, next 5 Mar, loan open again', [b.paid_count, dayjs(b.next_date).format('YYYY-MM-DD'), b.active], [2, '2026-03-05', 1]);
+    await syncBillReminder(db, id);
+    await syncBillReminder(db, null);
+    const plain = await saveTxn(db, { type: 'expense', amount: 50, date: Date.now() });
+    eq('deleting a plain entry returns null', await deleteTxn(db, plain), null);
+    await deleteRecurring(db, id);
+    eq('deleting the EMI keeps its entries in Activity, unlinked', [(await getTxn(db, pays[0].id))?.recurring_id ?? null, (await listTxns(db)).length], [null, 1]);
+
+    // auto-add EMI: linked; an auto-added EMI you delete stays unpaid
+    const db2 = await freshDb();
+    const f2 = dayjs().subtract(2, 'month').subtract(1, 'day').startOf('day').hour(9).valueOf();
+    const id2 = await saveBill(db2, { kind: 'emi', title: 'Mobile EMI', amount: 1500, type: 'expense', frequency: 'monthly', first_due: f2, tenure_months: 6, paid_count: 0, next_date: f2, auto_add: 1, bought_on: dayjs(f2).subtract(1, 'month').valueOf(), down_payment: 3000 });
+    await processDueRecurring(db2);
+    const bill2 = async () => (await listRecurring(db2)).find((x) => x.id === id2)!;
+    const p2 = await listBillPayments(db2, id2);
+    eq('auto-added EMIs are linked', [p2.length, (await bill2()).paid_count], [3, 3]);
+    await deleteTxn(db2, p2[2].id);
+    await processDueRecurring(db2);
+    eq('a deleted auto-added EMI stays unpaid (the next run does not count it again)', [(await bill2()).paid_count, (await listBillPayments(db2, id2)).length, (await bill2()).next_date], [2, 2, p2[2].date]);
+    await markRecurringPaid(db2, await bill2(), Date.now());
+    eq('…Mark paid counts it', [(await bill2()).paid_count, (await listBillPayments(db2, id2)).length], [3, 3]);
+
+    // backup → restore keeps the links and the EMI details
+    const db2b = await freshDb();
+    await importAll(db2b, JSON.parse(JSON.stringify(await exportAll(db2))));
+    const rb = (await listRecurring(db2b)).find((x) => x.id === id2)!;
+    eq('backup → restore keeps payment links, bought on, down payment', [(await listBillPayments(db2b, id2)).length, rb.bought_on, rb.down_payment], [3, (await bill2()).bought_on, 3000]);
+
+    // v13 → v14: payments made before get linked (auto-added rows + Mark paid entries)
+    await db2.runAsync('UPDATE transactions SET recurring_id = NULL');
+    await db2.execAsync('PRAGMA user_version = 13');
+    await migrateDb(db2);
+    eq('v13 → v14 links the EMI entries made before', (await listBillPayments(db2, id2)).length, 3);
+
+    // bank SMS: "Use that entry" links it; a linked entry is not offered again
+    const db3 = await freshDb();
+    useSettings.setState({ smsEnabled: true, smsAutoImport: true, smsSenderMode: 'all', smsSenders: [], smsBlocked: [], smsAutoCreateAccounts: true, smsNotify: false });
+    const due = dayjs('2026-12-24T09:00').valueOf();
+    await processSmsBatch(db3, [{ id: 'nf', address: 'AD-HDFCBK-S', body: 'Sent Rs.199.00 From HDFC Bank A/C *4321 To NETFLIX On 24/12/26 Ref 435678901299', date: due + 3600e3 }]);
+    const bid = await saveBill(db3, { title: 'Netflix', amount: 199, type: 'expense', frequency: 'monthly', next_date: due });
+    const nb = (await listRecurring(db3)).find((x) => x.id === bid)!;
+    const tw = await findBillTwins(db3, nb, dayjs('2026-12-26').valueOf());
+    await markRecurringPaid(db3, nb, dayjs('2026-12-26').valueOf(), { fromTxnId: tw[0].id });
+    eq('"Use that entry" links the bank SMS entry to the bill', (await getTxn(db3, tw[0].id))?.recurring_id, bid);
+    eq('…a linked entry is not offered again', (await findBillTwins(db3, nb, dayjs('2026-12-26').valueOf())).length, 0);
+    eq('deleting that payment: Netflix is due again on 24 Dec', [await deleteTxn(db3, tw[0].id), dayjs((await listRecurring(db3)).find((x) => x.id === bid)!.next_date).format('YYYY-MM-DD')], [bid, '2026-12-24']);
+    const rent = await saveBill(db3, { title: 'Rent', amount: 8000, type: 'expense', frequency: 'monthly', next_date: dayjs('2027-01-01T09:00').valueOf() });
+    const oldRent = await saveTxn(db3, { type: 'expense', amount: 8000, date: dayjs('2026-06-01T09:00').valueOf(), recurring_id: rent });
+    eq('deleting an old rent payment does not move the bill', [await deleteTxn(db3, oldRent), dayjs((await listRecurring(db3)).find((x) => x.id === rent)!.next_date).format('YYYY-MM-DD')], [null, '2027-01-01']);
+
+    // EMI NACH debit SMS on the due date: marked paid and linked
+    const db4 = await freshDb();
+    const f4 = dayjs('2025-12-10T09:00').valueOf();
+    const id4 = await saveBill(db4, { kind: 'emi', title: 'Bike loan', amount: 5000, type: 'expense', frequency: 'monthly', first_due: f4, tenure_months: 24, paid_count: 12, next_date: emiNextDate(f4, 12) });
+    await processSmsBatch(db4, [{ id: 'n4', address: 'JM-ICICIT-S', body: 'ICICI Bank Acc XX710 debited Rs. 5,000.00 on 10-Dec-26 InfoNACH*EDELWEISS FINANCE LOAN EMI.Avl Bal Rs. 45,000.00.', date: dayjs('2026-12-10T08:00').valueOf() }]);
+    const p4 = await listBillPayments(db4, id4);
+    eq('EMI debit SMS: marked paid and its entry linked', [(await listRecurring(db4)).find((x) => x.id === id4)!.paid_count, p4.length, !!p4[0]?.sms_hash], [13, 1, true]);
+    await deleteTxn(db4, p4[0].id);
+    eq('…deleting it: EMI 13 due again', (await listRecurring(db4)).find((x) => x.id === id4)!.paid_count, 12);
+  }
+
+  section('EMI overdue: a reminder every day until it is marked paid');
+  {
+    const fmtT = (ms: number) => dayjs(ms).format('YYYY-MM-DD HH:mm');
+    const due = dayjs('2026-12-05T09:00').valueOf();
+    eq('repeats start the day after the due date, at the reminder time, 7 days', overdueRemindTimes(due, 600, dayjs('2026-12-01T12:00').valueOf()).map(fmtT), [
+      '2026-12-06 10:00', '2026-12-07 10:00', '2026-12-08 10:00', '2026-12-09 10:00', '2026-12-10 10:00', '2026-12-11 10:00', '2026-12-12 10:00',
+    ]);
+    eq('already late: from today at the reminder time…', fmtT(overdueRemindTimes(due, 600, dayjs('2026-12-20T08:00').valueOf())[0]), '2026-12-20 10:00');
+    eq('…or tomorrow when today\'s time has passed', fmtT(overdueRemindTimes(due, 600, dayjs('2026-12-20T11:00').valueOf())[0]), '2026-12-21 10:00');
+
+    setPermission({ granted: true, canAskAgain: true });
+    const db = await freshDb();
+    const ids = (x: { notification_id: string | null }) => (x.notification_id ?? '').split(',').filter(Boolean);
+    const req = (id: string) => scheduled.get(id) as { content: { title: string; body: string }; trigger: { date: Date } };
+    const bill = async (id: string) => (await listRecurring(db)).find((x) => x.id === id)!;
+
+    // not due yet: the due reminder + 7 repeats after the due date
+    const f1 = dayjs().add(10, 'day').startOf('day').hour(9).valueOf();
+    const soon = await saveBill(db, { kind: 'emi', title: 'Laptop loan', amount: 5000, type: 'expense', frequency: 'monthly', first_due: f1, tenure_months: 12, paid_count: 0, next_date: f1, remind_days_before: 1, remind_minute: 600 });
+    const s1 = ids(await bill(soon));
+    eq('EMI not due yet: 1 due reminder + 7 overdue repeats scheduled', [s1.length, req(s1[0]).content.title, req(s1[1]).content.title], [8, 'EMI due: Laptop loan', 'EMI overdue: Laptop loan']);
+    eq('…repeats start the day after the due date at 10:00', fmtT(+req(s1[1]).trigger.date), dayjs(f1).add(1, 'day').format('YYYY-MM-DD') + ' 10:00');
+
+    // overdue: daily repeats from now
+    const f2 = dayjs().subtract(3, 'month').startOf('day').hour(9).valueOf();
+    const late = await saveBill(db, { kind: 'emi', title: 'Bike loan', amount: 3500, type: 'expense', frequency: 'monthly', first_due: f2, tenure_months: 24, paid_count: 1, next_date: emiNextDate(f2, 1), remind_minute: 600 });
+    const s2 = ids(await bill(late));
+    const times = s2.map((id) => +req(id).trigger.date);
+    eq('overdue EMI: 7 daily "overdue" reminders, all in the future, a day apart', [s2.length, times.every((x) => x > Date.now()), times.slice(1).every((x, i) => Math.round((x - times[i]) / 864e5) === 1)], [7, true, true]);
+    ok(`…says it is overdue and which EMI ("${req(s2[0]).content.body}")`, /was due on .* EMI 2 of 24\. Paid already\?/.test(req(s2[0]).content.body));
+
+    // mark paid: every repeat cancelled, the next EMI gets its own
+    await markRecurringPaid(db, await bill(late), Date.now());
+    const after = await bill(late);
+    eq('Mark paid cancels all 7 overdue repeats', s2.filter((id) => scheduled.has(id)).length, 0);
+    ok('…and sets the reminders of the next EMI', ids(after).length > 0 && ids(after).every((id) => scheduled.has(id)));
+
+    // app open after the repeats have all fired, still not paid → the next 7
+    const lateNow = await bill(late);
+    const still = lateNow.next_date < Date.now();
+    if (still) {
+      for (const id of ids(lateNow)) scheduled.delete(id);
+      eq('app open: repeats all fired, still overdue → next 7 set', [await refreshOverdueReminders(db), ids(await bill(late)).length], [1, 7]);
+      eq('…open again: nothing to do while some are waiting', await refreshOverdueReminders(db), 0);
+    } else ok('(next EMI not overdue: no refresh needed)', true);
+
+    // bills that do not repeat
+    const past = dayjs().subtract(3, 'day').startOf('day').hour(9).valueOf();
+    const auto = await saveBill(db, { title: 'Netflix', amount: 199, type: 'expense', frequency: 'monthly', next_date: past, auto_add: 1 });
+    const salary = await saveBill(db, { title: 'Salary', amount: 50000, type: 'income', frequency: 'monthly', next_date: past });
+    const milk = await saveBill(db, { title: 'Milk', amount: 300, type: 'expense', frequency: 'weekly', next_date: past });
+    eq('no overdue repeats for auto-add, income or weekly bills', [ids(await bill(auto)).length, ids(await bill(salary)).length, ids(await bill(milk)).length], [0, 0, 0]);
+    const rent = await saveBill(db, { title: 'Rent', amount: 8000, type: 'expense', frequency: 'monthly', next_date: past });
+    eq('a monthly bill you mark paid (rent) repeats too', [ids(await bill(rent)).length, req(ids(await bill(rent))[0]).content.title], [7, 'Bill overdue: Rent']);
+    const paused = await saveBill(db, { title: 'Gym', amount: 900, type: 'expense', frequency: 'monthly', next_date: past, active: 0 });
+    eq('paused bill: no reminders', (await bill(paused)).notification_id, null);
+
+    // notifications off: nothing, and app open does not loop
+    setPermission({ granted: false, canAskAgain: false });
+    const off = await saveBill(db, { title: 'EB', amount: 700, type: 'expense', frequency: 'monthly', next_date: past });
+    eq('notifications off: no reminder, app open sets none', [(await bill(off)).notification_id, await refreshOverdueReminders(db)], [null, 0]);
+    setPermission({ granted: true, canAskAgain: true });
   }
 
   section('auto-debit alerts: paid, and closed by the debit SMS');

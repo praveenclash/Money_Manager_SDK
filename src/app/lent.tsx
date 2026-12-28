@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { useLocalSearchParams } from 'expo-router';
 import { Alert, Pressable, View } from 'react-native';
 import { useSQLiteContext } from 'expo-sqlite';
 import dayjs from 'dayjs';
@@ -119,6 +120,14 @@ export default function Lent() {
     setCalc(false);
     setDraft({ id: l.id, person: l.person, amount: String(l.amount), account_id: l.account_id, note: l.note ?? '', lent_on: l.lent_on, remind: l.remind_at != null, remind_at: l.remind_at ?? defaultRemind() });
   };
+
+  const { entry } = useLocalSearchParams<{ entry?: string }>();
+  const [opened, setOpened] = useState<string>();
+  const selected = entry && entry !== opened ? data.items.find(row => row.id === entry) : null;
+  if (selected) {
+    setOpened(selected.id);
+    edit(selected);
+  }
 
   /** `fromTxn` = the expense a bank SMS already added for this money: it becomes the reminder (its date and account). */
   const save = async (checked = false, fromTxn?: Transaction) => {
@@ -498,8 +507,8 @@ type TimelineProps = {
 /** What happened to one money reminder: given, each money back (bank SMS or by hand), what is still due. */
 function Timeline({ l, rows, accName, fmt, t, onNotThis }: TimelineProps) {
   const mine = rows.filter((r) => r.lending_id === l.id);
-  // lent out = money left an account (account_id); money back = into an account (to_account_id)
-  const out = mine.find((r) => r.account_id && !r.to_account_id);
+  // Account references can be detached. The original leg has a stable ID.
+  const out = mine.find((r) => r.id === 'lend-' + l.id);
   const backs = mine.filter((r) => r !== out);
   const noAccount = Math.round((l.returned - backs.reduce((s, r) => s + r.amount, 0)) * 100) / 100;
   const when = (ms: number) => dayjs(ms).format('D MMM YYYY, h:mm A');

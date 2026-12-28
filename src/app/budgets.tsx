@@ -7,7 +7,7 @@ import { useSettings } from '@/store/settings';
 import { useDbQuery, useNow } from '@/hooks/useDbQuery';
 import { categoryTotals, deleteBudget, listBudgets, listCategories, saveBudget } from '@/db/repo';
 import type { BudgetView } from '@/db/types';
-import { monthPeriod, shiftPeriod } from '@/lib/format';
+import { spendingDaysLeft, monthPeriod, shiftPeriod } from '@/lib/format';
 import { Button, Card, EmptyState, IconCircle, Input, ProgressBar, Screen, SectionTitle, Sheet, T, toast } from '@/components/ui';
 import { CategoryGrid, MonthSwitcher, useMoney } from '@/components/finance';
 
@@ -33,7 +33,7 @@ export default function Budgets() {
   const overall = data?.budgets.find((b) => b.category_id == null);
   const catBudgets = data?.budgets.filter((b) => b.category_id != null) ?? [];
   const isCurrent = now >= period.from && now < period.to;
-  const daysLeft = Math.max(1, dayjs(period.to).diff(dayjs(now), 'day'));
+  const daysLeft = spendingDaysLeft(period.to, now);
   const totalCat = catBudgets.reduce((s, b) => s + b.amount, 0);
 
   const suggestion = editing?.categoryId ? data?.prevCats.find((c) => c.category_id === editing.categoryId)?.total : data?.prevCats.reduce((s, c) => s + c.total, 0);
@@ -68,7 +68,7 @@ export default function Budgets() {
             <T v="label" color={left < 0 ? t.danger : t.income}>
               {left < 0 ? `${fmt(-left)} over` : `${fmt(left)} left`}
             </T>
-            {isCurrent && left > 0 ? <T v="tiny">{fmt(left / daysLeft)}/day</T> : null}
+            {isCurrent && left > 0 ? <T v="tiny">{fmt(left / daysLeft)}/day including today</T> : null}
           </View>
         </View>
         <ProgressBar value={ratio} height={9} />

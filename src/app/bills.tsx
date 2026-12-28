@@ -1,20 +1,19 @@
 import React, { useState } from 'react';
-import { Alert, View } from 'react-native';
+import { Alert, Linking, Platform, View } from 'react-native';
+import { router } from 'expo-router';
 import { useSQLiteContext } from 'expo-sqlite';
 import dayjs from 'dayjs';
 import { useTheme } from '@/theme';
 import { useDbQuery, useNow } from '@/hooks/useDbQuery';
-import { billRemindAt, deleteRecurring, findBillTwins, listAccounts, listCategories, listRecurring } from '@/db/repo';
+import { billRemindAt, deleteRecurring, findBillTwins, listAccounts, listBillPayments, listCategories, listRecurring, type BillPayment } from '@/db/repo';
 import type { Frequency, Recurring } from '@/db/types';
-import { emiNextDate, FREQUENCIES, markRecurringPaid, saveBill, skipRecurring } from '@/lib/recurring';
-import { emiFor, emisDueBy, loanInfo, rateForEmi, tenureText } from '@/lib/emi';
+import { installmentAmount, emiNextDate, FREQUENCIES, markRecurringPaid, saveBill, skipRecurring } from '@/lib/recurring';
+import { installmentNumber, finalAdjustment, MAX_EMI_MONTHS, emiFor, emisDueBy, loanInfo, rateForEmi } from '@/lib/emi';
 import { evalAmount } from '@/lib/calc';
 import { cancelNotification } from '@/lib/notify';
-import { Button, Card, Chip, ChipRow, EmptyState, IconCircle, Input, ProgressBar, Screen, SectionTitle, Segmented, Sheet, SwitchRow, T, toast } from '@/components/ui';
+import { Button, Card, Chip, ChipRow, EmptyState, IconCircle, Input, Screen, SectionTitle, Segmented, Sheet, SwitchRow, T, toast } from '@/components/ui';
 import { CategoryGrid, DateTimeField, useMoney } from '@/components/finance';
-
-/** A bill as listed (with its category's icon and colour). */
-type BillView = Recurring & { category_icon: string | null; category_color: string | null };
+import { EmiCard, EmiSchedule, loansSummary } from '@/components/Loan';
 
 type Draft = {
   id?: string;
@@ -39,6 +38,9 @@ type Draft = {
   months: string;
   first_due: number;
   paid_count: string;
+  /** the day it was bought / the loan was taken */
+  bought_on: number;
+  down_payment: string;
 };
 
 const num = (s: string) => {
@@ -53,7 +55,8 @@ const remindText = (daysBefore: number, minute: number) => `${daysBefore === 0 ?
 
 /** The EMI the form will save: typed, else worked out from loan amount, rate and tenure. */
 function draftEmi(d: Draft) {
-  const months = int(d.years) * 12 + int(d.months);
+  const raw = int(d.years) * 12 + int(d.months);
+  const months = Number.isSafeInteger(raw) && raw <= MAX_EMI_MONTHS ? raw : 0;
   const typed = num(d.amount);
   const calc = emiFor(num(d.loan_amount), Number(d.interest_rate) || 0, months);
   return { months, typed, calc, emi: typed || calc };
@@ -65,6 +68,9 @@ export default function Bills() {
   const now = useNow();
   const { fmt } = useMoney();
   const [draft, setDraft] = useState<Draft | null>(null);
+  // EMI whose month-by-month schedule is open
+  const [scheduleId, setScheduleId] = useState<string | null>(null);
+  const { data: payments } = useDbQuery((db) => (scheduleId ? listBillPayments(db, scheduleId) : Promise.resolve([])), [scheduleId], [] as BillPayment[]);
   const { data } = useDbQuery(
     async (db) => {
       const [bills, cats, accs] = await Promise.all([listRecurring(db), listCategories(db), listAccounts(db)]);
@@ -77,9 +83,10 @@ export default function Bills() {
   const all = data?.bills ?? [];
   const emis = all.filter((b) => b.kind === 'emi');
   const bills = all.filter((b) => b.kind !== 'emi');
-  const perMonth = (b: Recurring) => b.amount * ({ daily: 30, weekly: 4.33, monthly: 1, yearly: 1 / 12 } as const)[b.frequency];
+  const perMonth = (b: Recurring) => installmentAmount(b) * ({ daily: 30, weekly: 4.33, monthly: 1, yearly: 1 / 12 } as const)[b.frequency];
   const monthlyTotal = all.filter((b) => b.active && b.type === 'expense').reduce((s, b) => s + perMonth(b), 0);
   const emiTotal = emis.filter((b) => b.active).reduce((s, b) => s + perMonth(b), 0);
+  const loans = loansSummary(emis);
 
   const open = (b?: Recurring, kind: 'bill' | 'emi' = 'bill') => {
     const k = b?.kind ?? kind;
@@ -101,6 +108,9 @@ export default function Bills() {
             months: tenure ? String(tenure % 12) : '',
             first_due: first,
             paid_count: String(b.paid_count ?? 0),
+            // not saved yet (EMI added before): about a month before the first EMI
+            bought_on: b.bought_on ?? dayjs(first).subtract(1, 'month').valueOf(),
+            down_payment: b.down_payment ? String(b.down_payment) : '',
           }
         : {
             kind: k,
@@ -122,8 +132,29 @@ export default function Bills() {
             months: '',
             first_due: first,
             paid_count: '',
+            bought_on: dayjs().startOf('day').hour(9).valueOf(),
+            down_payment: '',
           },
     );
+  };
+
+  const showSaved = async (id: string, closed: boolean) => {
+    const saved = (await listRecurring(db)).find(b => b.id === id);
+    if (!saved) return;
+    const label = saved.kind === 'emi' ? 'EMI' : 'Bill';
+    if (closed) return toast('Loan saved · all EMIs paid');
+    if (!saved.active) return toast(`${label} saved · paused`);
+    if (!saved.notification_id) {
+      if (billRemindAt(saved.next_date, saved.remind_days_before, saved.remind_minute) <= Date.now()) {
+        return toast(`${label} saved. The reminder time has passed. Choose a future time for an alert.`, 'info');
+      }
+      if (Platform.OS === 'web') return toast(`${label} saved without a phone alert.`, 'info');
+      return Alert.alert(`${label} saved without an alert`, 'Check notification permissions, then save again.', [
+        { text: 'Close', style: 'cancel' },
+        { text: 'Open settings', onPress: () => Linking.openSettings().catch(() => toast('Open your phone settings', 'info')) },
+      ]);
+    }
+    toast(`${label} saved · reminder ${lowerFirst(remindText(saved.remind_days_before, saved.remind_minute ?? 540))}`);
   };
 
   const save = async () => {
@@ -131,13 +162,20 @@ export default function Bills() {
     if (!draft.title.trim()) return toast(draft.kind === 'emi' ? 'Name the loan (e.g. Bike loan)' : 'Title needed', 'error');
     if (draft.kind === 'emi') {
       const { months, emi } = draftEmi(draft);
-      if (!months) return toast('Enter the tenure (years / months)', 'error');
+      if (!months) return toast('Enter a tenure of 1 to 1,200 months', 'error');
       if (!emi) return toast('Enter the EMI, or the loan amount and interest rate', 'error');
+      if (dayjs(draft.bought_on).startOf('day').valueOf() > draft.first_due) return toast('Bought on should be before the first EMI date', 'error');
+      if (num(draft.loan_amount) && emi * months + finalAdjustment(num(draft.loan_amount), emi, months) + 0.001 < num(draft.loan_amount)) return toast(`${months} EMIs of ${fmt(emi)} do not cover the loan amount: check the EMI or tenure`, 'error');
       const paid = Math.min(months, int(draft.paid_count));
       const principal = num(draft.loan_amount) || null;
       const rate = draft.interest_rate.trim() ? Number(draft.interest_rate) || 0 : principal ? rateForEmi(principal, emi, months) : null;
       const done = paid >= months;
-      await saveBill(db, {
+      const old = all.find(b => b.id === draft.id);
+      const history = old ? await listBillPayments(db, old.id) : [];
+      if (old && history.length && (old.first_due !== draft.first_due || old.paid_count !== paid || old.tenure_months !== months)) {
+        return toast('This loan has linked payments. Use its schedule to change payments.', 'error');
+      }
+      const id = await saveBill(db, {
         id: draft.id,
         kind: 'emi',
         title: draft.title,
@@ -146,12 +184,14 @@ export default function Bills() {
         category_id: draft.category_id,
         account_id: draft.account_id,
         frequency: 'monthly',
-        next_date: emiNextDate(draft.first_due, paid),
+        next_date: old && history.length ? old.next_date : emiNextDate(draft.first_due, paid),
         first_due: draft.first_due,
         tenure_months: months,
         paid_count: paid,
         loan_amount: principal,
         interest_rate: rate,
+        bought_on: draft.bought_on,
+        down_payment: num(draft.down_payment) || null,
         remind_days_before: draft.remind_days_before,
         remind_minute: draft.remind_minute,
         auto_add: draft.auto_add ? 1 : 0,
@@ -159,11 +199,11 @@ export default function Bills() {
         notification_id: draft.notification_id,
       });
       setDraft(null);
-      return toast(done ? 'Loan saved · all EMIs paid 🎉' : `EMI saved · reminder ${lowerFirst(remindText(draft.remind_days_before, draft.remind_minute))}`);
+      return showSaved(id, done);
     }
     const amount = num(draft.amount);
     if (!amount) return toast('Title and amount needed', 'error');
-    await saveBill(db, {
+    const id = await saveBill(db, {
       id: draft.id,
       kind: 'bill',
       title: draft.title,
@@ -180,13 +220,13 @@ export default function Bills() {
       notification_id: draft.notification_id,
     });
     setDraft(null);
-    toast('Bill saved · reminder scheduled');
+    await showSaved(id, false);
   };
 
   /** Mark paid; when its bank SMS entry is already in Activity, use that instead of adding the money twice. */
   const pay = async (b: Recurring, checked = false, fromTxnId?: string) => {
     if (!checked) {
-      const twin = (await findBillTwins(db, b))[0];
+      const twin = (await findBillTwins(db, { ...b, amount: installmentAmount(b) }))[0];
       if (twin) {
         Alert.alert(
           'Already added from SMS?',
@@ -200,10 +240,25 @@ export default function Bills() {
         return;
       }
     }
-    const r = await markRecurringPaid(db, b, undefined, { fromTxnId });
-    if (r.closed) return toast(`${b.title}: last EMI paid · loan closed 🎉`);
-    const next = dayjs(b.next_date).add(1, b.frequency === 'daily' ? 'day' : b.frequency === 'weekly' ? 'week' : b.frequency === 'yearly' ? 'year' : 'month');
-    toast(`${b.title} paid${b.kind === 'emi' ? ` · EMI ${r.paid} of ${b.tenure_months}` : ''} · next ${next.format('D MMM')}`);
+    try {
+      const r = await markRecurringPaid(db, b, undefined, { fromTxnId });
+      if (!r.changed) return toast('This bill has already changed. Check its schedule.', 'info');
+      if (r.closed) return toast(`${b.title}: last EMI paid · loan closed 🎉`);
+      toast(`${b.title} paid · next ${dayjs(r.next).format('D MMM')}`);
+    } catch (error) {
+      toast((error as Error).message, 'error');
+    }
+  };
+
+  /** EMI card reminder line. After the due date a reminder comes every day at that time until it is marked paid. */
+  const emiReminderLine = (b: Recurring) => {
+    const at = billRemindAt(b.next_date, b.remind_days_before, b.remind_minute);
+    const when = lowerFirst(remindText(b.remind_days_before, b.remind_minute ?? 540));
+    const daily = timeText(b.remind_minute ?? 540);
+    if (at > now) return `${when} · next ${dayjs(at).format('ddd, D MMM · h:mm A')}`;
+    return b.next_date < now
+      ? `EMI ${installmentNumber(b)} overdue · every day at ${daily} until it is marked paid`
+      : `${when} · not paid by the due date: every day at ${daily} from ${dayjs(b.next_date).add(1, 'day').format('D MMM')}`;
   };
 
   const dueLine = (b: Recurring) => {
@@ -235,54 +290,16 @@ export default function Bills() {
     </View>
   );
 
-  const renderEmi = (b: BillView) => {
-    const info = loanInfo({ emi: b.amount, months: b.tenure_months ?? 0, paid: b.paid_count ?? 0, principal: b.loan_amount, yearlyRate: b.interest_rate });
-    const end = b.first_due ? emiNextDate(b.first_due, Math.max(0, info.months - 1)) : null;
-    return (
-      <Card key={b.id} style={{ gap: 10, opacity: b.active || info.done ? 1 : 0.55 }} onPress={() => open(b)}>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
-          <IconCircle icon={b.category_icon ?? 'bank'} color={b.category_color ?? t.primary} />
-          <View style={{ flex: 1 }}>
-            <T v="label">{b.title}</T>
-            {info.done ? <T v="small" color={t.income}>All {info.months} EMIs paid · loan closed 🎉</T> : dueLine(b)}
-          </View>
-          <View style={{ alignItems: 'flex-end' }}>
-            <T v="h2">{fmt(b.amount)}</T>
-            <T v="tiny">per month</T>
-          </View>
-        </View>
-        <View style={{ gap: 4 }}>
-          <ProgressBar value={info.progress} color={info.done ? t.income : t.primary} />
-          <T v="small">
-            {info.paid} of {info.months} EMIs paid · {info.left} month{info.left === 1 ? '' : 's'} left{end ? ` · ends ${dayjs(end).format('MMM YYYY')}` : ''}
-          </T>
-        </View>
-        <View style={{ flexDirection: 'row', flexWrap: 'wrap' }}>
-          {stat('Tenure', `${tenureText(info.months)}${info.months >= 12 ? ` (${info.months} months)` : ''}`)}
-          {b.interest_rate != null ? stat('Interest rate', `${b.interest_rate}% a year`) : stat('Total cost', fmt(info.totalCost))}
-          {b.loan_amount ? stat('Loan amount', fmt(b.loan_amount)) : null}
-          {b.interest_rate != null ? stat('Total cost', fmt(info.totalCost)) : null}
-          {b.loan_amount ? stat('Total interest', fmt(info.totalInterest), t.expense) : null}
-          {stat('Paid so far', fmt(info.paidSoFar), t.income)}
-          {stat('Still to pay', fmt(info.remaining))}
-          {info.outstanding != null && !info.done ? stat('Principal left', fmt(info.outstanding)) : null}
-        </View>
-        {b.active ? (
-          <T v="tiny">
-            🔔 Reminder {lowerFirst(remindText(b.remind_days_before, b.remind_minute ?? 540))} · next {dayjs(billRemindAt(b.next_date, b.remind_days_before, b.remind_minute)).format('ddd, D MMM · h:mm A')}
-          </T>
-        ) : null}
-        {payButtons(b)}
-      </Card>
-    );
-  };
-
   const d = draft;
   const preview = d?.kind === 'emi' ? draftEmi(d) : null;
-  const previewInfo = preview && preview.emi && preview.months ? loanInfo({ emi: preview.emi, months: preview.months, paid: Math.min(preview.months, int(d!.paid_count)), principal: num(d!.loan_amount) || null, yearlyRate: d!.interest_rate.trim() ? Number(d!.interest_rate) || 0 : null }) : null;
+  const previewInfo = preview && preview.emi && preview.months ? loanInfo({ emi: preview.emi, months: preview.months, paid: Math.min(preview.months, int(d!.paid_count)), principal: num(d!.loan_amount) || null, yearlyRate: d!.interest_rate.trim() ? Number(d!.interest_rate) || 0 : null, down: num(d!.down_payment) }) : null;
   const dueByNow = d?.kind === 'emi' ? emisDueBy(d.first_due, now) : 0;
   // the next reminder, from the due date + reminder day / time (bills: next due; EMI: next unpaid EMI)
-  const draftDue = d ? (d.kind === 'emi' ? emiNextDate(d.first_due, Math.min(preview?.months ?? 0, int(d.paid_count))) : d.next_date) : 0;
+  const original = d?.id ? all.find(b => b.id === d.id) : null;
+  const unchanged = original && d && original.first_due === d.first_due && original.paid_count === int(d.paid_count);
+  const draftDue = d?.kind === 'emi' && !unchanged
+    ? emiNextDate(d.first_due, Math.min(preview?.months ?? 0, int(d.paid_count)))
+    : d?.next_date ?? 0;
   const remindAt = d ? billRemindAt(draftDue, d.remind_days_before, d.remind_minute) : 0;
 
   return (
@@ -299,8 +316,27 @@ export default function Bills() {
         <EmptyState icon="calendar-clock" title="No bills yet" subtitle="Rent, EB, Netflix, loan EMIs… get a reminder before each due date. UPI AutoPay SMS can create these for you." />
       ) : null}
 
-      {emis.length ? <SectionTitle title="Loans & EMIs" /> : null}
-      {emis.map(renderEmi)}
+      {emis.length ? (
+        <View style={{ gap: 2 }}>
+          <SectionTitle title="Loans & EMIs" />
+          {loans.count ? (
+            <T v="small">
+              {loans.count} open loan{loans.count > 1 ? 's' : ''} · {fmt(loans.perMonth)} a month · {fmt(loans.left)} still to pay
+            </T>
+          ) : null}
+        </View>
+      ) : null}
+      {emis.map((b) => (
+        <EmiCard
+          key={b.id}
+          bill={b}
+          now={now}
+          reminder={b.active ? emiReminderLine(b) : null}
+          onEdit={() => open(b)}
+          onPay={() => pay(b)}
+          onSchedule={() => setScheduleId(b.id)}
+        />
+      ))}
 
       {bills.length && emis.length ? <SectionTitle title="Bills & subscriptions" /> : null}
       {bills.map((b) => (
@@ -330,6 +366,15 @@ export default function Bills() {
             {d.kind === 'emi' ? (
               <>
                 <Input label="Loan name" value={d.title} onChangeText={(v) => setDraft({ ...d, title: v })} placeholder="Bike loan, Home loan, Mobile EMI" />
+                <DateTimeField label="Bought on (loan taken)" value={d.bought_on} onChange={(v) => setDraft({ ...d, bought_on: v })} showTime={false} />
+                <Input
+                  label="Down payment (optional)"
+                  icon="cash-multiple"
+                  value={d.down_payment}
+                  onChangeText={(v) => setDraft({ ...d, down_payment: v })}
+                  keyboardType="decimal-pad"
+                  placeholder="Paid up front, e.g. 25000"
+                />
                 <Input label="Loan amount (optional)" icon="cash" value={d.loan_amount} onChangeText={(v) => setDraft({ ...d, loan_amount: v })} keyboardType="decimal-pad" placeholder="e.g. 100000" />
                 <Input label="Interest rate % a year (optional)" icon="percent" value={d.interest_rate} onChangeText={(v) => setDraft({ ...d, interest_rate: v })} keyboardType="decimal-pad" placeholder="e.g. 10.5" />
                 <T v="small">Tenure</T>
@@ -341,6 +386,7 @@ export default function Bills() {
                     <Input label="Months" value={d.months} onChangeText={(v) => setDraft({ ...d, months: v })} keyboardType="number-pad" placeholder="0" />
                   </View>
                 </View>
+                {!preview?.months && (d.years || d.months) ? <T v="small" color={t.danger}>Enter a total tenure of 1 to 1,200 months.</T> : null}
                 <Input
                   label="EMI per month"
                   icon="calendar-month"
@@ -353,6 +399,11 @@ export default function Bills() {
                   <ChipRow>
                     <Chip label={`Use ${fmt(preview.calc)} (from loan, rate, tenure)`} icon="calculator-variant-outline" onPress={() => setDraft({ ...d, amount: String(preview.calc) })} />
                   </ChipRow>
+                ) : null}
+                {previewInfo?.rateDiffers ? (
+                  <T v="tiny">
+                    Your EMI {fmt(previewInfo.emi)} works out to {previewInfo.rate}% a year (the bank&apos;s EMI can have insurance or fees in it). Interest and the schedule follow the EMI you pay.
+                  </T>
                 ) : null}
                 <DateTimeField label="First EMI date" value={d.first_due} onChange={(v) => setDraft({ ...d, first_due: v })} showTime={false} />
                 <Input label="EMIs already paid" icon="check-all" value={d.paid_count} onChangeText={(v) => setDraft({ ...d, paid_count: v })} keyboardType="number-pad" placeholder="0" />
@@ -371,7 +422,9 @@ export default function Bills() {
                       {fmt(previewInfo.emi)} × {previewInfo.months} months
                     </T>
                     <View style={{ flexDirection: 'row', flexWrap: 'wrap' }}>
-                      {stat('Total cost', fmt(previewInfo.totalCost))}
+                      {previewInfo.price != null ? stat('Price (loan + down payment)', fmt(previewInfo.price)) : null}
+                      {previewInfo.down ? stat('All EMIs', fmt(previewInfo.totalCost)) : null}
+                      {stat(previewInfo.down ? 'Total cost (down + EMIs)' : 'Total cost', fmt(previewInfo.totalPay))}
                       {num(d.loan_amount) ? stat('Total interest', fmt(previewInfo.totalInterest), t.expense) : null}
                       {stat('Months done', `${previewInfo.paid}`)}
                       {stat('Months left', `${previewInfo.left}`)}
@@ -435,7 +488,7 @@ export default function Bills() {
             </ChipRow>
             <SwitchRow icon="robot-outline" title="Add transaction automatically on due date" subtitle="Turn off if bank SMS already records it" value={d.auto_add} onChange={(v) => setDraft({ ...d, auto_add: v })} />
             <SwitchRow icon="power" title="Active" value={d.active} onChange={(v) => setDraft({ ...d, active: v })} />
-            <Button title="Save" variant="gradient" onPress={save} />
+            <Button title="Save" variant="gradient" onPress={() => save().catch(e => toast(e.message, 'error'))} />
             {d.id ? (
               <Button
                 title="Delete"
@@ -459,6 +512,26 @@ export default function Bills() {
           </>
         ) : null}
       </Sheet>
+
+      {(() => {
+        const sb = all.find((b) => b.id === scheduleId);
+        return (
+          <Sheet visible={!!sb} onClose={() => setScheduleId(null)} title={sb ? `${sb.title} · schedule` : undefined}>
+            {sb ? (
+              <EmiSchedule
+                bill={sb}
+                payments={payments}
+                now={now}
+                onPay={() => pay(sb)}
+                onOpen={(id) => {
+                  setScheduleId(null);
+                  router.push({ pathname: '/transaction/[id]', params: { id } });
+                }}
+              />
+            ) : null}
+          </Sheet>
+        );
+      })()}
     </Screen>
   );
 }

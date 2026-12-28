@@ -6,8 +6,8 @@ import dayjs from 'dayjs';
 import { useTheme } from '@/theme';
 import { useSettings } from '@/store/settings';
 import { useDbQuery, useNow } from '@/hooks/useDbQuery';
-import { biggestExpenses, categoryTotals, dailyTotals, monthlyTotals, paymentModeTotals, summary, topMerchants, weekdayTotals } from '@/db/repo';
-import { change, monthPeriod, paymentModeLabel, pct, periodSlug, shiftPeriod, PAYMENT_MODES } from '@/lib/format';
+import { biggestExpenses, categoryTotals, dailyTotals, paymentModeTotals, summary, topMerchants, weekdayTotals } from '@/db/repo';
+import { trendPeriods, change, monthPeriod, paymentModeLabel, pct, periodSlug, shiftPeriod, PAYMENT_MODES } from '@/lib/format';
 import { exportMonthlyReportCsv, exportTransactionsCsv } from '@/lib/csv';
 import { Button, Card, Chip, ChipRow, GradientHeader, HeaderIconButton, Icon, Screen, SectionTitle, Segmented, T, toast } from '@/components/ui';
 import { DeltaPill, StatTile, TxnRow, useMoney } from '@/components/finance';
@@ -31,7 +31,7 @@ export default function Reports() {
   const { data } = useDbQuery(
     async (db) => {
       const prev = shiftPeriod(period, -1, startDay);
-      const trendFrom = dayjs(period.from).subtract(trendMonths - 1, 'month').startOf('month');
+      const periods = trendPeriods(period, trendMonths, startDay);
       const [sum, prevSum, cats, prevCats, incomeCats, days, months, modes, merchants, weekdays, biggest] = await Promise.all([
         summary(db, period.from, period.to),
         summary(db, prev.from, prev.to),
@@ -39,21 +39,16 @@ export default function Reports() {
         categoryTotals(db, prev.from, prev.to, 'expense'),
         categoryTotals(db, period.from, period.to, 'income'),
         dailyTotals(db, period.from, period.to),
-        monthlyTotals(db, trendFrom.valueOf(), period.to),
+        Promise.all(periods.map(p => summary(db, p.from, p.to))),
         paymentModeTotals(db, period.from, period.to),
         topMerchants(db, period.from, period.to, 6),
         weekdayTotals(db, period.from, period.to),
         biggestExpenses(db, period.from, period.to, 5),
       ]);
-      const monthMap = new Map(months.map((m) => [m.month, m]));
-      const trend = Array.from({ length: trendMonths }, (_, i) => {
-        const m = trendFrom.add(i, 'month');
-        const r = monthMap.get(m.format('YYYY-MM'));
-        return { label: m.format(trendMonths > 6 ? 'MMM' : 'MMM'), income: r?.income ?? 0, expense: r?.expense ?? 0 };
-      });
+      const trend = periods.map((p,i) => ({ label: p.start.format('MMM'), income: months[i].income, expense: months[i].expense }));
       return { sum, prevSum, cats, prevCats, incomeCats, days, trend, modes, merchants, weekdays, biggest, prev };
     },
-    [period.from, trendMonths],
+    [period.from, period.to, period.kind, startDay, trendMonths],
     null,
   );
 
@@ -143,7 +138,7 @@ export default function Reports() {
           </View>
           <TrendChart points={data?.trend ?? []} />
           <T v="tiny" style={{ textAlign: 'center' }}>
-            Long-press the chart to see values
+            {startDay === 1 ? 'Calendar months' : `Cycles starting on day ${startDay}`} through {dayjs(period.to - 1).format('D MMM YYYY')} · hold to see values
           </T>
         </Card>
 

@@ -42,6 +42,24 @@ export type Account = {
   sort: number;
 };
 
+/** Pocket savings: money kept aside, never part of an account balance. */
+export type PocketEntry = {
+  id: string;
+  /** in = got money (from `person`), out = took some out */
+  kind: 'in' | 'out';
+  amount: number;
+  /** who gave it (in) / what it was for (out) */
+  person: string | null;
+  note: string | null;
+  date: number;
+  created_at: number;
+  /** set = added to the main balance on this account (as income / expense); null = kept aside in the pocket only */
+  account_id?: string | null;
+};
+
+/** A pocket entry with the name of the account it was added to. */
+export type PocketView = PocketEntry & { account_name: string | null };
+
 export type Goal = {
   id: string;
   name: string;
@@ -85,6 +103,9 @@ export type Transaction = {
   tags: string | null;
   /** Set on the transfer rows of a money reminder (money lent out / got back). */
   lending_id?: string | null;
+  /** Set on the payment of a bill / EMI (Mark paid, auto-add, or its bank SMS). */
+  recurring_id?: string | null;
+  recurring_due?: number | null;
   created_at: number;
   updated_at: number;
 };
@@ -166,10 +187,16 @@ export type Recurring = {
   tenure_months?: number | null;
   /** EMI: EMIs paid so far (marked paid, auto-added, or already paid when it was added). */
   paid_count?: number;
+  /** Derived from linked payments, including later EMIs after an older payment is removed. */
+  paidDueDates?: number[];
   /** EMI: date of the first EMI. */
   first_due?: number | null;
   /** Reminder time of day, minutes after midnight (540 = 9:00 AM). */
   remind_minute?: number | null;
+  /** EMI: the day it was bought / the loan was taken. */
+  bought_on?: number | null;
+  /** EMI: paid up front (price = loan amount + down payment). */
+  down_payment?: number | null;
 };
 
 export type SmsMessage = {

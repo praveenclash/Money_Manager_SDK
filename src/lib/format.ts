@@ -139,3 +139,14 @@ export function hashString(s: string): string {
   }
   return (h >>> 0).toString(16).padStart(8, '0') + s.length.toString(16);
 }
+
+/** Inclusive of today, exclusive of the next cycle. */
+export const spendingDaysLeft = (to: number, now: number) => Math.max(1, dayjs(to).diff(dayjs(now).startOf('day'), 'day'));
+
+export function trendPeriods(period: Period, size: number, startDay: number) {
+  const last = monthPeriod(dayjs(period.to - 1), startDay);
+  return Array.from({ length: size }, (_, i) => {
+    const p = shiftPeriod(last, i + 1 - size, startDay);
+    return { ...p, to: Math.min(p.to, period.to) };
+  });
+}

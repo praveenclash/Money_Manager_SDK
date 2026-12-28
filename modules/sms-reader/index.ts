@@ -17,7 +17,7 @@ declare class SmsReaderNative extends NativeModule<SmsReaderEvents> {
   isAvailable(): boolean;
   hasReadPermission(): boolean;
   hasReceivePermission(): boolean;
-  readInbox(options: { sinceMs: number; limit: number }): Promise<RawSms[]>;
+  readInbox(options: { sinceMs: number; limit: number; untilMs?: number; beforeId?: string }): Promise<RawSms[]>;
   configureBackground?(options: BackgroundOptions): void;
   clearNotifications?(): void;
 }
@@ -43,8 +43,8 @@ export const SmsReader = {
   available: !!native,
   hasReadPermission: () => native?.hasReadPermission() ?? false,
   hasReceivePermission: () => native?.hasReceivePermission() ?? false,
-  readInbox: (sinceMs: number, limit = 2000): Promise<RawSms[]> =>
-    native ? native.readInbox({ sinceMs, limit }) : Promise.resolve([]),
+  readInbox: (sinceMs: number, limit = 2000, untilMs?: number, beforeId = '0'): Promise<RawSms[]> =>
+    native ? native.readInbox({ sinceMs, limit, ...(untilMs != null ? { untilMs, beforeId } : {}) }) : Promise.resolve([]),
   /** Saves the settings for notifications about bank SMS that arrive while the app is closed. */
   configureBackground(options: BackgroundOptions) {
     try {

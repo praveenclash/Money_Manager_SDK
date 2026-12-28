@@ -6,6 +6,7 @@ import { addDueReminders, addNotification, billNotifId, billRemindAt, getLending
 import type { NotifKind, Recurring } from '@/db/types';
 import type { ImportResult } from './smsImport';
 import { formatMoney, monthPeriod } from './format';
+import { installmentNumber } from './emi';
 import { getSettings } from '@/store/settings';
 
 const CHANNEL = 'money';
@@ -55,12 +56,24 @@ export async function scheduleDailyReminder(hour: number): Promise<string | null
   });
 }
 
+/** Cancels a scheduled reminder. A bill keeps several ids joined by "," (due reminder + overdue repeats). */
 export async function cancelNotification(id: string | null | undefined) {
   if (!id) return;
+  for (const one of id.split(',').filter(Boolean)) {
+    try {
+      await Notifications.cancelScheduledNotificationAsync(one);
+    } catch {
+      // already gone
+    }
+  }
+}
+
+/** Ids of the reminders still waiting to fire (null when the phone cannot tell). */
+export async function scheduledReminderIds(): Promise<Set<string> | null> {
   try {
-    await Notifications.cancelScheduledNotificationAsync(id);
+    return new Set((await Notifications.getAllScheduledNotificationsAsync()).map((n) => n.identifier));
   } catch {
-    // already gone
+    return null;
   }
 }
 
@@ -76,24 +89,69 @@ export async function cancelAllNotifications() {
 /** Opened when the user taps a bill reminder. */
 export const BILL_NOTIFY_URL = '/bills';
 
-/** Reminder at 9 AM, `remind_days_before` days before the bill's next date. */
+/** Overdue repeats set at a time; when they have all fired and it is still not paid, app open sets the next ones. */
+export const OVERDUE_REPEAT_DAYS = 7;
+
+/**
+ * When the "still not paid" repeats fire: once a day at the reminder time, from the day after the due date (or the
+ * next such time from now, when that has passed), `days` of them.
+ */
+export function overdueRemindTimes(nextDate: number, minute: number | null | undefined, now: number, days = OVERDUE_REPEAT_DAYS): number[] {
+  const m = minute ?? 540;
+  let d = dayjs(nextDate).add(1, 'day').startOf('day').add(m, 'minute');
+  const today = dayjs(now).startOf('day').add(m, 'minute');
+  if (d.isBefore(today)) d = today;
+  if (!d.isAfter(dayjs(now))) d = d.add(1, 'day');
+  return Array.from({ length: days }, (_, i) => d.add(i, 'day').valueOf());
+}
+
+/** Bills that get "overdue" repeats: monthly / yearly payments you mark paid yourself (EMIs, rent, EB…). */
+const repeatsWhenOverdue = (r: Partial<Pick<Recurring, 'type' | 'frequency' | 'auto_add'>>) =>
+  (r.type ?? 'expense') === 'expense' && !r.auto_add && (r.frequency ?? 'monthly') !== 'daily' && r.frequency !== 'weekly';
+
+/**
+ * A bill / EMI reminder: once `remind_days_before` days before the due date at the reminder time, then, while it is
+ * not marked paid, once a day after the due date ("EMI overdue"). Returns the scheduled ids joined by ",", or null.
+ * Marking it paid / editing / deleting reschedules and cancels them all.
+ */
 export async function scheduleBillReminder(
-  r: Pick<Recurring, 'title' | 'amount' | 'next_date' | 'remind_days_before'> & Partial<Pick<Recurring, 'kind' | 'paid_count' | 'tenure_months' | 'remind_minute'>> & { id?: string },
+  r: Pick<Recurring, 'title' | 'amount' | 'next_date' | 'remind_days_before'> &
+    Partial<Pick<Recurring, 'kind' | 'paid_count' | 'first_due' | 'tenure_months' | 'remind_minute' | 'type' | 'frequency' | 'auto_add'>> & { id?: string },
+  now = Date.now(),
 ): Promise<string | null> {
   const at = dayjs(billRemindAt(r.next_date, r.remind_days_before, r.remind_minute));
-  if (at.isBefore(dayjs())) return null;
+  const late = repeatsWhenOverdue(r) ? overdueRemindTimes(r.next_date, r.remind_minute, now) : [];
+  if (!at.isAfter(dayjs(now)) && !late.length) return null;
   if (!(await ensureNotificationPermission())) return null;
   const currency = getSettings().currency;
+  const money = formatMoney(r.amount, currency);
   const when = r.remind_days_before === 0 ? 'today' : `on ${dayjs(r.next_date).format('D MMM')}`;
-  const emi = r.kind === 'emi' && r.tenure_months ? ` EMI ${(r.paid_count ?? 0) + 1} of ${r.tenure_months}.` : '';
-  return Notifications.scheduleNotificationAsync({
-    content: {
-      title: `${emi ? 'EMI' : 'Bill'} due: ${r.title}`,
-      body: `${formatMoney(r.amount, currency)} is due ${when}.${emi}`,
-      data: { url: BILL_NOTIFY_URL, kind: 'bill', nid: r.id ? billNotifId(r.id, r.next_date) : undefined } satisfies NotifData,
-    },
-    trigger: { type: Notifications.SchedulableTriggerInputTypes.DATE, date: at.toDate(), channelId: CHANNEL },
-  });
+  const emi = r.kind === 'emi' && r.tenure_months ? ` EMI ${installmentNumber(r)} of ${r.tenure_months}.` : '';
+  const what = emi ? 'EMI' : 'Bill';
+  const ids: string[] = [];
+  if (at.isAfter(dayjs(now)))
+    ids.push(
+      await Notifications.scheduleNotificationAsync({
+        content: {
+          title: `${what} due: ${r.title}`,
+          body: `${money} is due ${when}.${emi}`,
+          data: { url: BILL_NOTIFY_URL, kind: 'bill', nid: r.id ? billNotifId(r.id, r.next_date) : undefined } satisfies NotifData,
+        },
+        trigger: { type: Notifications.SchedulableTriggerInputTypes.DATE, date: at.toDate(), channelId: CHANNEL },
+      }),
+    );
+  for (const t of late)
+    ids.push(
+      await Notifications.scheduleNotificationAsync({
+        content: {
+          title: `${what} overdue: ${r.title}`,
+          body: `${money} was due on ${dayjs(r.next_date).format('D MMM')}.${emi} Paid already? Tap to mark it paid.`,
+          data: { url: BILL_NOTIFY_URL, kind: 'bill', nid: r.id ? `${billNotifId(r.id, r.next_date)}:late:${dayjs(t).format('YYYYMMDD')}` : undefined } satisfies NotifData,
+        },
+        trigger: { type: Notifications.SchedulableTriggerInputTypes.DATE, date: new Date(t), channelId: CHANNEL },
+      }),
+    );
+  return ids.length ? ids.join(',') : null;
 }
 
 /** Opened when the user taps a money reminder. */

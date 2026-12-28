@@ -8,7 +8,6 @@ import {
   categoryTotals,
   exportAll,
   findCategoryByName,
-  importAll,
   isTombstoned,
   txnExists,
   listAccounts,
@@ -20,6 +19,8 @@ import {
   type TxnFilter,
 } from '@/db/repo';
 import type { PaymentMode, TxnSource, TxnType } from '@/db/types';
+import { write } from '@/db/write';
+import { restoreBackup } from './restore';
 import { bumpData } from '@/store/dataVersion';
 import { hashString, paymentModeLabel, type Period } from './format';
 
@@ -105,7 +106,7 @@ const stamp = () => dayjs().format('YYYY-MM-DD_HHmm');
 /* Exports                                                              */
 /* ------------------------------------------------------------------ */
 
-export const CSV_HEADER = ['Date', 'Time', 'Type', 'Amount', 'Category', 'Account', 'To Account', 'Merchant', 'Note', 'Payment Mode', 'Source'];
+export const CSV_HEADER = ['Date', 'Time', 'Type', 'Amount', 'Category', 'Account', 'To Account', 'Merchant', 'Note', 'Payment Mode', 'Source', 'Entry ID', 'Linked movement'];
 
 /** Transactions as a table (header row first): the same columns as the CSV export. */
 export async function transactionTable(db: SQLiteDatabase, filter: TxnFilter = {}): Promise<(string | number)[][]> {
@@ -124,27 +125,16 @@ export async function transactionTable(db: SQLiteDatabase, filter: TxnFilter = {
       t.note ?? '',
       paymentModeLabel(t.payment_mode),
       t.source,
+      t.id,
+      t.lending_id ? (t.id === 'lend-' + t.lending_id ? 'Lent' : 'Repaid') : '',
     ]),
   ];
 }
 
 export async function exportTransactionsCsv(db: SQLiteDatabase, filter: TxnFilter = {}, label = 'all') {
-  const rows = await listTxns(db, filter);
-  const body = rows.map((t) => [
-    dayjs(t.date).format('YYYY-MM-DD'),
-    dayjs(t.date).format('HH:mm'),
-    t.type,
-    t.amount,
-    t.category_name ?? '',
-    t.account_name ?? '',
-    t.to_account_name ?? '',
-    t.merchant ?? '',
-    t.note ?? '',
-    paymentModeLabel(t.payment_mode),
-    t.source,
-  ]);
-  await shareText(`transactions_${label}_${stamp()}.csv`, toCsv([CSV_HEADER, ...body]), 'text/csv');
-  return rows.length;
+  const table = await transactionTable(db, filter);
+  await shareText(`transactions_${label}_${stamp()}.csv`, toCsv(table), 'text/csv');
+  return table.length - 1;
 }
 
 /** Month-by-month income / expense / savings for the last N months. */
@@ -182,8 +172,8 @@ export async function exportCompareCsv(db: SQLiteDatabase, a: Period, b: Period)
 export async function shareCsvTemplate() {
   const sample = [
     CSV_HEADER,
-    [dayjs().format('YYYY-MM-DD'), '13:30', 'expense', '250', 'Food & Dining', 'Cash', '', 'Hotel Saravana', 'Lunch', 'Cash', 'manual'],
-    [dayjs().format('YYYY-MM-DD'), '10:00', 'income', '45000', 'Salary', 'IOB ••0327', '', 'Company', 'Dec salary', 'Net banking', 'manual'],
+    [dayjs().format('YYYY-MM-DD'), '13:30', 'expense', '250', 'Food & Dining', 'Cash', '', 'Hotel Saravana', 'Lunch', 'Cash', 'manual', '', ''],
+    [dayjs().format('YYYY-MM-DD'), '10:00', 'income', '45000', 'Salary', 'IOB ••0327', '', 'Company', 'Dec salary', 'Net banking', 'manual', '', ''],
   ];
   await shareText('money_manager_template.csv', toCsv(sample), 'text/csv');
 }
@@ -226,6 +216,8 @@ export async function importTransactionRows(
   const head = rows[0].map((h) => h.trim().toLowerCase());
   const col = (...names: string[]) => head.findIndex((h) => names.some((n) => h === n || h.includes(n)));
   const iDate = col('date');
+  const iId = head.indexOf('entry id');
+  const iMovement = head.indexOf('linked movement');
   const iTime = col('time');
   const iType = col('type');
   const iAmount = head.findIndex((h) => h === 'amount' || h === 'amt');
@@ -241,6 +233,7 @@ export async function importTransactionRows(
 
   const accounts = await listAccounts(db, true);
   const accByName = new Map(accounts.map((a) => [a.name.toLowerCase(), a.id]));
+  const ambiguous = new Set(accounts.filter(a => accByName.get(a.name.toLowerCase()) !== a.id).map(a => a.name.toLowerCase()));
   const accountId = async (name: string) => {
     const k = name.trim().toLowerCase();
     if (!k) return null;
@@ -267,13 +260,13 @@ export async function importTransactionRows(
   // app entries already matched to a row of this file (each one matches one row only)
   const claimed = new Set<string>();
 
-  await db.withTransactionAsync(async () => {
+  await write(db, async () => {
     for (let r = 1; r < rows.length; r++) {
       const row = rows[r];
       try {
         const dateStr = `${row[iDate] ?? ''}${iTime >= 0 && row[iTime] ? ` ${row[iTime]}` : ''}`.trim();
-        const d = dayjs(dateStr, DATE_FORMATS, true).isValid() ? dayjs(dateStr, DATE_FORMATS, true) : dayjs(row[iDate]?.trim(), DATE_FORMATS);
-        if (!d.isValid()) throw new Error(`bad date "${row[iDate]}"`);
+        const d = dayjs(dateStr, DATE_FORMATS, true);
+        if (!d.isValid()) throw new Error(`bad date or time "${dateStr}"`);
 
         let type: TxnType;
         let amount: number;
@@ -294,26 +287,41 @@ export async function importTransactionRows(
           res.skipped++;
           continue;
         }
+        const originalId = row[iId]?.trim();
+        const from = row[iAcc]?.trim().toLowerCase() ?? '';
+        const to = row[iToAcc]?.trim().toLowerCase() ?? '';
+        if (originalId && opts.matchExisting && await txnExists(db, originalId)) {
+          claimed.add(originalId);
+          res.existing++;
+          continue;
+        }
+        if (ambiguous.has(from) || ambiguous.has(to)) throw new Error('Several accounts have that name');
+        // Exported lending legs are balance movements. JSON backup carries the reminder itself.
+        const linked = originalId && ((row[iMovement] === 'Lent' && from && !to) || (row[iMovement] === 'Repaid' && !from && to));
+        if (type === 'transfer' && !linked && (!from || !to || from === to)) throw new Error('A transfer needs two different accounts');
         let id: string | undefined;
         if (opts.idPrefix) {
-          const key = hashString(row.map((c) => (c ?? '').trim()).join('\u0001'));
+          const key = originalId && opts.matchExisting ? 'entry-' + hashString(originalId) : hashString(row.map((c) => (c ?? '').trim()).join('\u0001'));
           // two identical rows in one file (two teas, same minute) are two spends: number the repeats
           const n = seen.get(key) ?? 0;
           seen.set(key, n + 1);
           id = `${opts.idPrefix}${key}${n ? `-${n}` : ''}`;
           if ((await txnExists(db, id)) || (await isTombstoned(db, id))) {
+            claimed.add(id);
             res.existing++;
             continue;
           }
         }
-        if (opts.matchExisting) {
+        if (opts.matchExisting && !originalId) {
           // same type + amount + minute (+ merchant) already in the app, not from this file → it is that entry
           const minute = d.startOf('minute').valueOf();
           const merchant = iMerchant >= 0 ? (row[iMerchant] ?? '').slice(0, 60).trim().toLowerCase() : '';
           const twin = await db.getFirstAsync<{ id: string }>(
             `SELECT id FROM transactions WHERE type = ? AND ABS(amount - ?) < 0.005 AND date >= ? AND date < ?
-               AND (? = '' OR lower(COALESCE(merchant,'')) = ?) AND id NOT LIKE ? AND id NOT IN (SELECT value FROM json_each(?)) LIMIT 1`,
-            [type, amount, minute, minute + 60000, merchant, merchant, `${opts.idPrefix ?? ''}%`, JSON.stringify([...claimed])],
+               AND (? = '' OR lower(COALESCE(merchant,'')) = ?)
+               AND (? = '' OR account_id = ?) AND (? = '' OR to_account_id = ?)
+               AND id NOT IN (SELECT value FROM json_each(?)) LIMIT 1`,
+            [type, amount, minute, minute + 60000, merchant, merchant, from, accByName.get(from) ?? null, to, accByName.get(to) ?? null, JSON.stringify([...claimed])],
           );
           if (twin) {
             claimed.add(twin.id);
@@ -321,7 +329,7 @@ export async function importTransactionRows(
             continue;
           }
         }
-        await saveTxn(
+        const saved = await saveTxn(
           db,
           {
             id,
@@ -338,6 +346,7 @@ export async function importTransactionRows(
           },
           { silent: true },
         );
+        claimed.add(saved);
         res.added++;
       } catch (e) {
         res.skipped++;
@@ -367,6 +376,6 @@ export async function shareBackup(db: SQLiteDatabase) {
 export async function pickAndRestoreBackup(db: SQLiteDatabase) {
   const text = await pickText(['application/json', 'text/plain', '*/*']);
   if (text == null) return false;
-  await importAll(db, JSON.parse(text));
+  await restoreBackup(db, JSON.parse(text));
   return true;
 }

@@ -25,7 +25,7 @@ export function TxnRow({ t, onPress, onLongPress }: { t: TxnView; onPress?: () =
   const th = useTheme();
   const { fmt } = useMoney();
   // Money reminder rows: money lent out of an account, or got back into one.
-  const lend = t.lending_id ? (t.account_id ? 'out' : 'back') : null;
+  const lend = t.lending_id ? (t.id === 'lend-' + t.lending_id ? 'out' : 'back') : null;
   const color = lend ? (lend === 'back' ? th.income : th.transfer) : t.type === 'income' ? th.income : t.type === 'transfer' ? th.transfer : th.expense;
   const icon = lend ? (lend === 'back' ? 'hand-coin' : 'account-arrow-right') : t.type === 'transfer' ? 'bank-transfer' : (t.category_icon ?? 'help-circle-outline');
   const iconColor = lend ? color : t.type === 'transfer' ? th.transfer : (t.category_color ?? '#94A3B8');

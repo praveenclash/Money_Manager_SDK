@@ -2,11 +2,13 @@ import { PermissionsAndroid, Platform } from 'react-native';
 import { create } from 'zustand';
 import type { SQLiteDatabase } from 'expo-sqlite';
 import { SmsReader, type RawSms } from '@modules/sms-reader';
-import { bankFromSms, classifySms, isPhoneNumberSender, isPromoSender, senderCode, type ParsedTxn } from './smsParser';
+import { write } from '@/db/write';
+import { bankFromSms, findRef, classifySms, isPhoneNumberSender, isPromoSender, senderCode, type ParsedTxn } from './smsParser';
 import { findSenderRule, isBlockedSender, senderKey } from './senders';
 import { guessCategory } from './categorize';
 import { hashString } from './format';
 import {
+  accountTailMatches,
   findAccountByTail,
   insertSms,
   listCategories,
@@ -31,7 +33,7 @@ import {
 } from '@/db/repo';
 import { personIn, pickLending } from './lendMatch';
 import { syncLendReminder } from './notify';
-import { markRecurringPaid } from './recurring';
+import { billNameMatches, installmentAmount, markRecurringPaid } from './recurring';
 import type { SmsMessage, Transaction } from '@/db/types';
 import { getSettings, type Settings, type SmsSenderRule } from '@/store/settings';
 import { bumpData } from '@/store/dataVersion';
@@ -51,6 +53,7 @@ export type SmsDraft = TxnInput & {
   lendingId?: string;
   /** Spent in another currency: amount is in it, the user changes it to rupees. */
   currency?: string;
+  needsAccount?: boolean;
 };
 
 export type UpcomingInfo = {
@@ -63,6 +66,7 @@ export type UpcomingInfo = {
 
 export type ImportResult = {
   scanned: number;
+  errors?: number;
   added: number;
   pending: number;
   upcoming: number;
@@ -134,10 +138,11 @@ const isCreditCardSms = (t: ParsedTxn, body: string) => {
 };
 
 async function resolveAccount(db: SQLiteDatabase, t: ParsedTxn, autoCreate: boolean, fallbackId: string | null = null, body = ''): Promise<string | null> {
-  if (!t.accountTail) return fallbackId;
-  const found = await findAccountByTail(db, t.accountTail);
-  if (found) return found.id;
-  if (fallbackId) return fallbackId;
+  if (!t.accountTail) return fallbackId && await db.getFirstAsync('SELECT 1 FROM accounts WHERE id=? AND archived=0', [fallbackId]) ? fallbackId : null;
+  const matches = await accountTailMatches(db, t.accountTail);
+  if (matches.length === 1) return matches[0].id;
+  if (matches.length > 1) return matches.find(a => a.id === fallbackId)?.id ?? null;
+  if (fallbackId && await db.getFirstAsync('SELECT 1 FROM accounts WHERE id=? AND archived=0', [fallbackId])) return fallbackId;
   if (!autoCreate) return null;
   const isCard = isCreditCardSms(t, body);
   return saveAccount(db, {
@@ -149,6 +154,12 @@ async function resolveAccount(db: SQLiteDatabase, t: ParsedTxn, autoCreate: bool
     color: isCard ? '#7C3AED' : '#2563EB',
     icon: isCard ? 'credit-card-outline' : 'bank',
   });
+}
+
+function merchantConflict(entry: Transaction | undefined, merchant: string | null | undefined, body: string) {
+  return !!(entry?.merchant && merchant && !personIn(entry.merchant, merchant) &&
+    !personIn(merchant, entry.merchant) && !entry.lending_id &&
+    !(entry.recurring_id && billNameMatches(entry.merchant, body)));
 }
 
 /**
@@ -167,7 +178,19 @@ export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: 
   for (const sms of sorted) {
     res.scanned++;
     try {
-      const id = smsHash(sms.address, sms.body);
+      const base = smsHash(sms.address, sms.body);
+      // Legacy IDs and near-simultaneous live/inbox copies represent one event.
+      let id = base;
+      if (sms.date && !findRef(sms.body)) {
+        const recent = await db.getFirstAsync<{id:string}>(
+          "SELECT id FROM sms_messages WHERE (id=? OR id GLOB ?) AND ABS(date - ?) <= 120000 LIMIT 1",
+          [base, base + ':*', sms.date]);
+        if (recent) id = recent.id;
+        else if (await smsExists(db, base)) {
+          const old = await db.getFirstAsync('SELECT 1 FROM sms_messages WHERE id=?', [base]);
+          if (old) id = base + ':' + sms.date;
+        }
+      }
       if (await smsExists(db, id)) {
         res.duplicates++;
         continue;
@@ -196,11 +219,12 @@ export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: 
       const type = t.kind === 'debit' ? 'expense' : 'income';
       const accountId = await resolveAccount(db, t, settings.smsAutoCreateAccounts, rule?.accountId ?? null, sms.body);
       // a spend in USD / EUR…: the rupee amount is not in the SMS, so the user fills it in Review
-      const autoAdd = !t.currency && (opts.autoImport ?? (rule?.mode === 'auto' ? true : rule?.mode === 'review' ? false : autoImport));
+      const needsAccount = !!t.accountTail && !accountId && (await accountTailMatches(db, t.accountTail)).length > 1;
+      const autoAdd = !needsAccount && !t.currency && (opts.autoImport ?? (rule?.mode === 'auto' ? true : rule?.mode === 'review' ? false : autoImport));
       const when = sms.date || t.bodyDate || Date.now();
       // A balance belongs to the account the SMS names (its last digits). An SMS with no / unknown digits
       // that went to a sender's default account must not set that account's balance.
-      if (accountId && t.balance != null && t.accountTail && (await findAccountByTail(db, t.accountTail))?.id === accountId) {
+      if (autoAdd && accountId && t.balance != null && t.accountTail && (await findAccountByTail(db, t.accountTail))?.id === accountId) {
         await updateAccountSmsBalance(db, accountId, t.balance, when, id);
       }
 
@@ -218,6 +242,7 @@ export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: 
         bank: t.bank,
         accountTail: t.accountTail,
         balance: t.balance,
+        ...(needsAccount ? { needsAccount } : {}),
         ...(t.currency ? { currency: t.currency } : {}),
       };
       // Card bill paid from a bank account: the money moves bank → card (the card's own spends are the expenses),
@@ -233,26 +258,26 @@ export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: 
 
       // Already added by hand? Link the SMS to that entry instead of adding it twice.
       const matches = await findSmsMatches(db, { type: kind, amount: t.amount, date: when, account_id: accountId });
-      if (matches.length === 1) {
+      if (autoAdd && matches.length === 1 && !merchantConflict(matches[0], t.merchant, sms.body)) {
         const m = matches[0];
         await linkSmsToTxn(db, m.id, id, { account_id: accountId, merchant: t.merchant, category_id: draft.category_id, payment_mode: t.mode });
         await insertSms(db, { id, sms_id: sms.id, address: sms.address, body: sms.body, date: when, status: 'imported', parsed: JSON.stringify({ ...draft, matched: true }), txn_id: m.id });
         if (type === 'expense') {
           await resolveUpcoming(db, { amount: t.amount, date: when, accountTail: t.accountTail }, m.id);
           // a bill's own "Mark paid" / auto-added entry is not a second payment of it
-          if (m.source !== 'recurring') await payBillFromSms(db, { amount: t.amount, date: when, text: `${t.merchant ?? ''} ${sms.body}` }, m.id);
+          if (m.type === 'expense' && !m.recurring_id && m.source !== 'recurring') await payBillFromSms(db, { amount: t.amount, date: when, text: `${t.merchant ?? ''} ${sms.body}` }, m.id);
         }
         res.matched++;
         res.matchedTxns.push({ id: m.id, amount: t.amount, type, merchant: m.merchant ?? t.merchant });
         continue;
       }
-      if (matches.length > 1) {
+      if (matches.length && !t.currency && !needsAccount) {
         // can't tell which one: ask in Review
         draft.dupOf = matches.map((x) => x.id);
       }
       // A money reminder typed by hand on another account (e.g. Cash) for this UPI payment / money back: the SMS
       // names the person, so it is that entry. It moves to the bank account instead of the money counting twice.
-      if (!matches.length && kind !== 'transfer') {
+      if (autoAdd && !matches.length && kind !== 'transfer') {
         const lendRow = await findLendRowForSms(db, { type, amount: t.amount, date: when, text: `${t.merchant ?? ''} ${sms.body}` });
         if (lendRow) {
           await linkLendRowToSms(db, lendRow, id, accountId);
@@ -313,6 +338,7 @@ export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: 
         res.pending++;
       }
     } catch (e) {
+      res.errors = (res.errors ?? 0) + 1;
       console.warn('SMS import failed', e);
     }
   }
@@ -350,16 +376,29 @@ export async function acceptPendingSms(
   override: Partial<SmsDraft> = {},
   opts: { addNew?: boolean } = {},
 ): Promise<{ id: string; linked: boolean; repaid?: AutoRepayment }> {
-  const { matched: _m, dupOf: _d, currency: _c, ...draft } = { ...(JSON.parse(msg.parsed ?? '{}') as SmsDraft), ...override };
+  const pending = await readPending(db, msg.id);
+  const original = JSON.parse(pending.parsed!) as SmsDraft;
+  if (original.currency && !(override.amount && override.amount > 0)) throw new Error('Edit this SMS and enter the amount in rupees.');
+  const { matched: _m, dupOf: _d, currency: _c, needsAccount: _a, ...draft } = { ...original, ...override };
+  if (_a && !draft.account_id) throw new Error('Choose the bank account in Edit.');
+  await validateDraft(db, draft);
+  if (_d?.length && !opts.addNew) throw new Error('Choose an entry or select Add as new.');
   const text = `${draft.merchant ?? ''} ${msg.body}`;
   // the same follow-ups as an SMS added on its own: its auto-debit alert, the bill / EMI it pays
   const paidOut = async (txnId: string, bySelf = true) => {
-    if (draft.type !== 'expense') return;
+    if (draft.type !== 'expense') return; // Only debits can settle an upcoming charge.
     await resolveUpcoming(db, { amount: draft.amount, date: draft.date, accountTail: draft.accountTail }, txnId);
     if (bySelf) await payBillFromSms(db, { amount: draft.amount, date: draft.date, text }, txnId);
   };
   if (!opts.addNew) {
     const matches = await findSmsMatches(db, { type: draft.type, amount: draft.amount, date: draft.date, account_id: draft.account_id });
+    if (matches.length > 1 || merchantConflict(matches[0], draft.merchant, pending.body)) {
+      // A matching manual entry may have appeared after this SMS first entered Review.
+      const updated = { ...original, dupOf: matches.map(t => t.id) };
+      await db.runAsync("UPDATE sms_messages SET parsed=? WHERE id=? AND status='pending'", [JSON.stringify(updated), msg.id]);
+      bumpData();
+      throw new Error('Possible duplicate. Choose an entry or select Add as new.');
+    }
     if (matches.length === 1) {
       const id = await linkPendingSms(db, msg, matches[0].id);
       await paidOut(id, matches[0].source !== 'recurring');
@@ -375,7 +414,7 @@ export async function acceptPendingSms(
     }
   }
   // a friend paying back a money reminder: counted there, as a new credit SMS would be
-  if (draft.type === 'income' && draft.account_id) {
+  if (!opts.addNew && draft.type === 'income' && draft.account_id) {
     const lend = pickLending(await openLendings(db), { amount: draft.amount, date: draft.date, text: `${draft.merchant ?? ''} ${msg.body}` });
     if (lend) {
       const { left, txnId } = await receiveLendingTxn(db, lend.id, draft.amount, draft.account_id, draft.date, { smsHash: msg.id, source: 'sms' });
@@ -386,8 +425,16 @@ export async function acceptPendingSms(
       }
     }
   }
-  const txnId = await saveTxn(db, { ...draft, source: 'sms', sms_hash: msg.id });
-  await setSmsStatus(db, msg.id, 'imported', txnId);
+  const txnId = await write(db, async () => {
+    await readPending(db, msg.id);
+    await validateDraft(db, draft);
+    const reviewed = { ...draft, id: undefined, source: 'sms' as const, sms_hash: msg.id };
+    const id = await saveTxn(db, reviewed, { silent: true });
+    await db.runAsync("UPDATE sms_messages SET status='imported', parsed=?, txn_id=? WHERE id=?", [JSON.stringify(reviewed), id, msg.id]);
+    await applyReviewedBalance(db, draft, msg.id);
+    return id;
+  });
+  bumpData();
   await paidOut(txnId);
   // the other side of a move between your own accounts already added: one transfer
   if (draft.type === 'expense' || draft.type === 'income') {
@@ -397,15 +444,47 @@ export async function acceptPendingSms(
   return { id: txnId, linked: false };
 }
 
+export async function readPending(db: SQLiteDatabase, id: string) {
+  const m = await db.getFirstAsync<SmsMessage>("SELECT * FROM sms_messages WHERE id=? AND status='pending'", [id]);
+  if (!m?.parsed) throw new Error('This SMS is no longer pending.');
+  return m;
+}
+
+async function validateDraft(db: SQLiteDatabase, draft: SmsDraft) {
+  for (const account of [draft.account_id, draft.to_account_id]) {
+    if (account && !await db.getFirstAsync('SELECT 1 FROM accounts WHERE id=? AND archived=0', [account])) {
+      throw new Error('Account unavailable. Tap Edit and choose an account.');
+    }
+  }
+  if (draft.category_id && !await db.getFirstAsync('SELECT 1 FROM categories WHERE id=? AND type=?', [draft.category_id, draft.type])) {
+    throw new Error('Category unavailable. Tap Edit and choose a category.');
+  }
+}
+
+async function applyReviewedBalance(db: SQLiteDatabase, draft: SmsDraft, id: string) {
+  if (draft.account_id && draft.balance != null && draft.accountTail &&
+      (await findAccountByTail(db, draft.accountTail))?.id === draft.account_id) {
+    await updateAccountSmsBalance(db, draft.account_id, draft.balance, draft.date, id);
+  }
+}
+
 /** Review → "Same as this entry": link the SMS to an existing transaction. */
 export async function linkPendingSms(db: SQLiteDatabase, msg: SmsMessage, txnId: string): Promise<string> {
-  const d = JSON.parse(msg.parsed ?? '{}') as SmsDraft;
-  const ok = await linkSmsToTxn(db, txnId, msg.id, { account_id: d.account_id, merchant: d.merchant, category_id: d.category_id, payment_mode: d.payment_mode });
-  if (!ok) throw new Error('That entry is already linked to another SMS');
-  const { dupOf: _d, ...rest } = d;
-  await db.runAsync('UPDATE sms_messages SET parsed = ? WHERE id = ?', [JSON.stringify({ ...rest, matched: true }), msg.id]);
-  await setSmsStatus(db, msg.id, 'imported', txnId);
-  return txnId;
+  return write(db, async () => {
+    const pending = await readPending(db, msg.id);
+    const d = JSON.parse(pending.parsed!) as SmsDraft;
+    if (d.currency || d.needsAccount) throw new Error('Edit this SMS first.');
+    await validateDraft(db, d);
+    const candidates = await findSmsMatches(db, d);
+    if (!candidates.some(t => t.id === txnId)) throw new Error('That entry changed. Review it again.');
+    const ok = await linkSmsToTxn(db, txnId, msg.id, d);
+    if (!ok) throw new Error('That entry is already linked to another SMS');
+    const { dupOf: _d, ...rest } = d;
+    await db.runAsync('UPDATE sms_messages SET parsed = ? WHERE id = ?', [JSON.stringify({ ...rest, matched: true }), msg.id]);
+    await applyReviewedBalance(db, d, msg.id);
+    await setSmsStatus(db, msg.id, 'imported', txnId);
+    return txnId;
+  });
 }
 
 /** "Add all" in Review. SMS that may duplicate an entry are left for the user to choose. */
@@ -418,7 +497,7 @@ export async function acceptAllPending(db: SQLiteDatabase, list: SmsMessage[]) {
     try {
       const d = JSON.parse(m.parsed ?? '{}') as SmsDraft;
       // possible duplicates, and USD / EUR spends that need the rupee amount, are left for the user
-      if (d.dupOf?.length || d.currency) {
+      if (d.dupOf?.length || d.currency || d.needsAccount) {
         skipped++;
         continue;
       }
@@ -427,6 +506,7 @@ export async function acceptAllPending(db: SQLiteDatabase, list: SmsMessage[]) {
       else if (r.repaid) repaid++;
       else added++;
     } catch (e) {
+      skipped++;
       console.warn(e);
     }
   }
@@ -486,11 +566,11 @@ export async function mergeSelfTransfer(db: SQLiteDatabase, txnId: string): Prom
     'SELECT t.*, s.body FROM transactions t LEFT JOIN sms_messages s ON s.id = t.sms_hash WHERE t.id = ?',
     [txnId],
   );
-  if (!me || !me.account_id || !me.sms_hash || me.lending_id || (me.type !== 'expense' && me.type !== 'income')) return null;
+  if (!me || me.recurring_id || !me.account_id || !me.sms_hash || me.lending_id || (me.type !== 'expense' && me.type !== 'income')) return null;
   const other = me.type === 'expense' ? 'income' : 'expense';
   const cands = await db.getAllAsync<Transaction & { body: string | null }>(
     `SELECT t.*, s.body FROM transactions t LEFT JOIN sms_messages s ON s.id = t.sms_hash
-     WHERE t.type = ? AND t.sms_hash IS NOT NULL AND t.lending_id IS NULL AND t.account_id IS NOT NULL AND t.account_id != ?
+     WHERE t.type = ? AND t.sms_hash IS NOT NULL AND t.recurring_id IS NULL AND t.lending_id IS NULL AND t.account_id IS NOT NULL AND t.account_id != ?
        AND ABS(t.amount - ?) < 0.005 AND ABS(t.date - ?) <= 3600000 ORDER BY ABS(t.date - ?) LIMIT 3`,
     [other, me.account_id, me.amount, me.date, me.date],
   );
@@ -505,7 +585,7 @@ export async function mergeSelfTransfer(db: SQLiteDatabase, txnId: string): Prom
 
 /** Words that say a debit is a repeating payment (EMI / loan / mandate). */
 const REPEAT_PAY_RE = /\b(?:emi|loan|nach|e?ach|ecs|auto\s*-?pay|mandate|standing instruction|si)\b|infonach/i;
-const GENERIC_TITLE = new Set(['loan', 'emi', 'bill', 'bills', 'monthly', 'payment', 'the', 'for', 'and', 'my', 'new', 'home', 'card']);
+
 
 /**
  * A bank debit that pays a bill / EMI on its due date (same amount, within 5 days, and the SMS says EMI / loan /
@@ -513,20 +593,17 @@ const GENERIC_TITLE = new Set(['loan', 'emi', 'bill', 'bills', 'monthly', 'payme
  * month's reminder is set without tapping "Mark paid". Returns the bill's title, if any.
  */
 export async function payBillFromSms(db: SQLiteDatabase, d: { amount: number; date: number; text: string }, txnId: string): Promise<string | null> {
-  const bills = await listRecurring(db);
-  const text = d.text.toLowerCase();
-  for (const b of bills) {
-    if (!b.active || b.type !== 'expense' || Math.abs(b.amount - d.amount) > 0.005) continue;
-    if (d.date < b.next_date - 5 * DAY || d.date > b.next_date + 5 * DAY) continue;
-    const named = b.title
-      .toLowerCase()
-      .split(/[^a-z0-9]+/)
-      .some((w) => w.length >= 3 && !GENERIC_TITLE.has(w) && text.includes(w));
-    if (!named && !REPEAT_PAY_RE.test(d.text)) continue;
-    await markRecurringPaid(db, b, d.date, { fromTxnId: txnId });
-    return b.title;
-  }
-  return null;
+  const entry = await db.getFirstAsync<Transaction>('SELECT * FROM transactions WHERE id=?', [txnId]);
+  if (!entry || entry.type !== 'expense' || entry.recurring_id || entry.lending_id) return null;
+  const bills = (await listRecurring(db)).filter(b =>
+    b.active && b.type === 'expense' && (!b.account_id || b.account_id === entry.account_id) &&
+    Math.abs(installmentAmount(b) - d.amount) < 0.005 &&
+    (b.frequency === 'daily' ? new Date(d.date).toDateString() === new Date(b.next_date).toDateString() : Math.abs(d.date - b.next_date) <= 5 * DAY));
+  const named = bills.filter(b => billNameMatches(b.title, d.text));
+  const choices = named.length ? named : REPEAT_PAY_RE.test(d.text) ? bills.filter(b => b.kind === 'emi') : [];
+  if (choices.length !== 1) return null;
+  const result = await markRecurringPaid(db, choices[0], d.date, { fromTxnId: txnId });
+  return result.changed ? choices[0].title : null;
 }
 
 /**
@@ -579,6 +656,24 @@ export async function requestSmsPermission(): Promise<boolean> {
 
 let scanning = false;
 
+/** Keyset paging includes messages sharing a timestamp. Never checkpoint an incomplete read. */
+export async function readWindow(from: number, to: number, read: typeof SmsReader.readInbox, size = 1000) {
+  const rows: RawSms[] = [];
+  let until = to;
+  let before = '0';
+  for (;;) {
+    const page = await read(from, size, until, before);
+    rows.push(...page.filter(m => m.date >= from && m.date < to));
+    if (page.length < size) return rows;
+    const last = page[page.length - 1];
+    if (last.date > until || (last.date === until && Number(last.id) >= Number(before))) {
+      throw new Error('Inbox reader needs an updated app build. Sync was not marked complete.');
+    }
+    until = last.date;
+    before = last.id;
+  }
+}
+
 /**
  * From when an inbox scan reads: the history window on the first scan (or a full re-scan), else since
  * the last scan with 1 h overlap (an SMS that came during the last scan is never skipped).
@@ -599,16 +694,11 @@ export async function scanInbox(db: SQLiteDatabase, opts: { full?: boolean; days
   scanning = true;
   try {
     const startedAt = Date.now();
-    if (opts.from != null) {
-      // Custom date range: read only that window; the incremental sync point is left alone.
-      const to = opts.to ?? startedAt;
-      const from = opts.from;
-      const raws = (await SmsReader.readInbox(from, 10000)).filter((m) => m.date >= from && m.date < to);
-      return await processSmsBatch(db, raws);
-    }
-    const raws = await SmsReader.readInbox(scanSince(startedAt, s, opts), 5000);
+    const from = opts.from ?? scanSince(startedAt, s, opts);
+    const raws = await readWindow(from, opts.to ?? startedAt + 1, SmsReader.readInbox);
     const res = await processSmsBatch(db, raws);
-    await s.set(db, 'smsLastScan', startedAt);
+    if (opts.from == null && !res.errors) await s.set(db, 'smsLastScan', startedAt);
+    if (res.errors) throw new Error('Some messages failed. Retry sync.');
     return res;
   } finally {
     scanning = false;

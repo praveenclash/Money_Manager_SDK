@@ -5,6 +5,7 @@ import { useSQLiteContext } from 'expo-sqlite';
 import dayjs from 'dayjs';
 import { useTheme } from '@/theme';
 import { useDbQuery } from '@/hooks/useDbQuery';
+import { syncAffectedReminders } from '@/lib/recurring';
 import { deleteAccountWith, followsSmsBalance, listAccounts, saveAccount, saveOrder, setAccountArchived, setBalanceFromSms, usageCounts, type DeleteMode } from '@/db/repo';
 import type { AccountType, AccountWithBalance } from '@/db/types';
 import { Button, Card, Chip, ChipRow, EmptyState, HeroCard, Icon, Input, Screen, Sheet, SwitchRow, T, tapFeedback, toast } from '@/components/ui';
@@ -111,9 +112,16 @@ export default function Accounts() {
         text: 'Delete',
         style: 'destructive',
         onPress: async () => {
-          await deleteAccountWith(db, removing.id, n && mode === 'move' ? { kind: 'move', to: target!.id } : mode === 'deleteTxns' ? { kind: 'deleteTxns' } : { kind: 'detach' });
-          setRemoving(null);
-          toast('Account deleted');
+          try {
+            const affected = await deleteAccountWith(db, removing.id, n && mode === 'move' ? { kind: 'move', to: target!.id } : mode === 'deleteTxns' ? { kind: 'deleteTxns' } : { kind: 'detach' });
+            setRemoving(null);
+            await syncAffectedReminders(db, affected).then(
+              () => toast('Account deleted'),
+              () => toast('Account deleted. Check reminder settings.', 'error'),
+            );
+          } catch (e) {
+            toast((e as Error).message, 'error');
+          }
         },
       },
     ]);

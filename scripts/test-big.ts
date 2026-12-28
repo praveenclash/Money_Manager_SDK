@@ -28,7 +28,7 @@ import {
 import { processSmsBatch } from '../src/lib/smsImport.ts';
 import { classifySms } from '../src/lib/smsParser.ts';
 import { personIn } from '../src/lib/lendMatch.ts';
-import { emiNextDate, markRecurringPaid, saveBill, skipRecurring } from '../src/lib/recurring.ts';
+import { markRecurringPaid, saveBill, skipRecurring } from '../src/lib/recurring.ts';
 import { transactionTable, importTransactionsCsvText } from '../src/lib/csv.ts';
 import { useSettings } from '../src/store/settings.ts';
 

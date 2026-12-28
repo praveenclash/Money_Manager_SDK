@@ -18,7 +18,7 @@ import type * as GoogleSigninModule from '@react-native-google-signin/google-sig
 export const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 
 export const WEB_CLIENT_ID = process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID ?? '';
-const IOS_CLIENT_ID = process.env.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID ?? '';
+const IOS_CLIENT_ID = process.env.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID?.trim() ?? '';
 
 export type GoogleUser = { id: string; name: string | null; givenName: string | null; email: string; photo: string | null };
 
@@ -45,13 +45,17 @@ function google(): Lib | null {
 /** Why sign-in cannot run here, or null when it can. */
 export function googleUnavailableReason(): string | null {
   if (!google()) return 'Google sign-in works in the installed app build (not in Expo Go).';
+  if (Platform.OS === 'ios' && !/^[\w-]+\.apps\.googleusercontent\.com$/.test(IOS_CLIENT_ID)) {
+    return 'Google sign-in is unavailable in this iOS build. You can continue without signing in.';
+  }
   if (!WEB_CLIENT_ID) return 'Google client ID is not set yet (EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID in .env).';
   return null;
 }
 
 function ensureConfigured(): Lib {
   const g = google();
-  if (!g) throw new Error(googleUnavailableReason() ?? 'Google sign-in unavailable');
+  const reason = googleUnavailableReason();
+  if (!g || reason) throw new Error(reason ?? 'Google sign-in unavailable');
   if (!configured) {
     g.GoogleSignin.configure({
       webClientId: WEB_CLIENT_ID || undefined,

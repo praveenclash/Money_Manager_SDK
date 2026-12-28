@@ -85,6 +85,8 @@ export default function SmsScreen() {
     setBusy(true);
     try {
       report(await scanInbox(db, { full: true }));
+    } catch (error) {
+      toast((error as Error).message, 'error');
     } finally {
       setBusy(false);
     }
@@ -94,6 +96,8 @@ export default function SmsScreen() {
     setBusy(true);
     try {
       report(await scanInbox(db, { full: true, days }));
+    } catch (error) {
+      toast((error as Error).message, 'error');
     } finally {
       setBusy(false);
     }
@@ -105,6 +109,8 @@ export default function SmsScreen() {
     setBusy(true);
     try {
       report(await scanInbox(db, { from, to }));
+    } catch (error) {
+      toast((error as Error).message, 'error');
     } finally {
       setBusy(false);
     }
@@ -229,7 +235,7 @@ export default function SmsScreen() {
                 n.added || !n.repaid ? `${n.added} added` : '',
                 n.repaid ? `${n.repaid} money back on Money reminders` : '',
                 n.linked ? `${n.linked} matched your entries` : '',
-                n.skipped ? `${n.skipped} possible duplicates left for you` : '',
+                n.skipped ? `${n.skipped} left for review` : '',
               ]
                 .filter(Boolean)
                 .join(' · '),
@@ -321,12 +327,13 @@ export default function SmsScreen() {
             <T v="small">{[catName(d.category_id), d.bank, d.accountTail ? `••${d.accountTail}` : null, dayjs(m.date).format('D MMM, h:mm A')].filter(Boolean).join(' · ')}</T>
           </View>
           <T v="h2" color={color}>
-            {d.currency && tab === 'pending' ? `${d.currency} ${d.amount}` : fmt(d.type === 'income' ? d.amount : -d.amount, { sign: d.type === 'income' })}
+            {d.currency && tab === 'pending' ? `${d.currency} ${s.hideAmounts ? '••' : d.amount}` : fmt(d.type === 'income' ? d.amount : -d.amount, { sign: d.type === 'income' })}
           </T>
         </View>
         <T v="tiny" numberOfLines={3}>
-          {m.address}: {m.body || '(restored from backup · SMS text is not kept in backups)'}
+          {m.address}: {s.hideAmounts ? 'SMS text hidden' : m.body || '(restored from backup · SMS text is not kept in backups)'}
         </T>
+        {tab === 'pending' && d.needsAccount ? <T v="small">Several accounts match. Tap Edit and choose the right account.</T> : null}
         {tab === 'pending' && d.currency ? (
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, padding: 10, borderRadius: 12, backgroundColor: withAlpha(t.warning, 0.12) }}>
             <Icon name="currency-usd" size={16} color={t.warning} />
@@ -373,15 +380,19 @@ export default function SmsScreen() {
         ) : null}
         {tab === 'pending' ? (
           <View style={{ flexDirection: 'row', gap: 8 }}>
-            {d.currency ? null : (
+            {d.currency || d.needsAccount ? null : (
               <Button
-                title={dups.length ? 'Add as new' : 'Add'}
+                title={d.dupOf?.length ? 'Add as new' : 'Add'}
                 icon="check"
                 small
                 style={{ flex: 1 }}
                 onPress={async () => {
-                  const r = await acceptPendingSms(db, m, {}, { addNew: dups.length > 0 });
-                  toast(r.repaid ? moneyBackText(r.repaid) : r.linked ? 'Matched the entry you added' : 'Added');
+                  try {
+                    const r = await acceptPendingSms(db, m, {}, { addNew: !!d.dupOf?.length });
+                    toast(r.repaid ? moneyBackText(r.repaid) : r.linked ? 'Matched the entry you added' : 'Added');
+                  } catch (e) {
+                    toast((e as Error).message, 'error');
+                  }
                 }}
               />
             )}
@@ -391,14 +402,7 @@ export default function SmsScreen() {
               small
               variant="secondary"
               style={{ flex: 1 }}
-              onPress={async () => {
-                const r = await acceptPendingSms(db, m, {}, { addNew: dups.length > 0 });
-                // money back is edited on its money reminder, not as a transaction
-                if (r.repaid) {
-                  toast(moneyBackText(r.repaid));
-                  router.push('/lent');
-                } else router.push({ pathname: '/transaction/[id]', params: { id: r.id } });
-              }}
+              onPress={() => router.push({ pathname: '/transaction/new', params: { sms: m.id } })}
             />
             <Button title="Ignore" icon="close" small variant="danger" style={{ flex: 1 }} onPress={() => setSmsStatus(db, m.id, 'ignored')} />
           </View>
@@ -422,7 +426,7 @@ export default function SmsScreen() {
           <T v="h2">{fmt(u.amount)}</T>
         </View>
         <T v="tiny" numberOfLines={3}>
-          {m.body || '(restored from backup · SMS text is not kept in backups)'}
+          {s.hideAmounts ? 'SMS text hidden' : m.body || '(restored from backup · SMS text is not kept in backups)'}
         </T>
         <Button
           title="Paid · add to Activity"

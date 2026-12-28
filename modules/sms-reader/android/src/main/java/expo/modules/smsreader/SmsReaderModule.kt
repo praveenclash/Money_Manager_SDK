@@ -19,6 +19,8 @@ import expo.modules.kotlin.records.Record
 class ReadInboxOptions : Record {
   /** Only messages received after this time (epoch ms). */
   @Field val sinceMs: Double = 0.0
+  @Field val untilMs: Double = Double.MAX_VALUE
+  @Field val beforeId: String = "0"
 
   /** Hard cap on rows returned. */
   @Field val limit: Int = 2000
@@ -92,9 +94,9 @@ class SmsReaderModule : Module() {
       context.contentResolver.query(
         Telephony.Sms.Inbox.CONTENT_URI,
         projection,
-        "${Telephony.Sms.DATE} > ?",
-        arrayOf(options.sinceMs.toLong().toString()),
-        "${Telephony.Sms.DATE} DESC",
+        "${Telephony.Sms.DATE} >= ? AND (${Telephony.Sms.DATE} < ? OR (${Telephony.Sms.DATE} = ? AND ${Telephony.Sms._ID} < ?))",
+        arrayOf(options.sinceMs.toLong().toString(), options.untilMs.toLong().toString(), options.untilMs.toLong().toString(), options.beforeId),
+        "${Telephony.Sms.DATE} DESC, ${Telephony.Sms._ID} DESC",
       )?.use { c ->
         val iId = c.getColumnIndexOrThrow(Telephony.Sms._ID)
         val iAddress = c.getColumnIndexOrThrow(Telephony.Sms.ADDRESS)

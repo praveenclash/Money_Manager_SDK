@@ -40,3 +40,7 @@ yarn-error.*
 /ios
 /android
 /android
+
+# EAS keystore passwords (eas credentials download): never commit
+credentials.json
+credentials/

@@ -196,7 +196,7 @@ function findBalance(body: string): number | undefined {
   return m ? num(m[1]) : undefined;
 }
 
-function findRef(body: string): string | undefined {
+export function findRef(body: string): string | undefined {
   const neft = body.match(/(?:NEFT|IMPS|RTGS)[-\/][A-Z]{4}[-\/]?([A-Z0-9]{8,})/i);
   if (neft) return neft[1];
   const m = body.match(/(?:ref(?:erence)?|utr|rrn|txn\s*id|upi\s*ref)\.?\s*(?:no\.?|num(?:ber)?|id)?\s*[:\-.]?\s*([A-Z0-9]{6,})/i);
@@ -307,6 +307,7 @@ export function findBodyDate(body: string): number | undefined {
 /* ------------------------------------------------------------------ */
 
 const IGNORE_RULES: [RegExp, string][] = [
+  [/\b(?:not|never)\s+(?:been\s+)?(?:debited|credited|deducted|charged|paid)\b|\b(?:refund|reversal)\b.{0,80}\b(?:pending|being processed|initiated|will be|in progress)\b/i, 'failed'],
   [/\b(otp|one[\s-]?time[\s-]?password|verification code)\b.*\b(is|for)\b|\bis your otp\b/i, 'otp'],
   [/\b(failed|declined|unsuccessful|could not be processed|has been rejected)\b/i, 'failed'],
   // "…not processed as bill already paid", unless the same SMS says the money was debited
@@ -386,7 +387,7 @@ export function classifySms(address: string, body: string, opts: { trusted?: boo
   if (d === Infinity && c === Infinity) return { status: 'ignore', reason: 'no-txn-verb' };
   // Earliest verb wins: "Rs 500 debited from A/c X and credited to VPA" is a debit (a tie is a credit:
   // "Cashback … sent to your A/c").
-  const kind: 'debit' | 'credit' = d < c ? 'debit' : 'credit';
+  const kind: 'debit' | 'credit' = d < c && !/\b(?:reversed|refunded|credited back)\b/i.test(text) ? 'debit' : 'credit';
 
   let amount = findTxnAmount(text);
   let currency: string | undefined;

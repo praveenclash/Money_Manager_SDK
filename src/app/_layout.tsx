@@ -31,7 +31,7 @@ import {
   syncNotificationList,
 } from '@/lib/notify';
 import { addNotification, markNotificationRead } from '@/db/repo';
-import { processDueRecurring } from '@/lib/recurring';
+import { processDueRecurring, refreshOverdueReminders } from '@/lib/recurring';
 import { sweepAttachments } from '@/lib/attachments';
 import { processSmsBatch, scanInbox, senderKey, useSmsPermission } from '@/lib/smsImport';
 import { formatMoney } from '@/lib/format';
@@ -53,12 +53,14 @@ async function onCharger() {
 }
 
 /** New phone / reinstall found the old phone's Drive backup: ask before anything overwrites it. */
-function askDriveRestore(db: SQLiteDatabase, file: DriveFile) {
+async function askDriveRestore(db: SQLiteDatabase, file: DriveFile) {
+  const receipts = await db.getFirstAsync<{ n: number }>('SELECT COUNT(*) n FROM attachments a JOIN transactions t ON t.id=a.txn_id');
   Alert.alert(
     'Backup found in Google Drive',
-    `Your Google Drive has a Money Manager backup from ${dayjs(file.modifiedTime).format('D MMM YYYY, h:mm A')} (another phone or an earlier install).\n\nRestore it on this phone? What is on this phone now is replaced.\n\nThe daily auto backup will not overwrite it until you choose.`,
+    `Your Google Drive has a Money Manager backup from ${dayjs(file.modifiedTime).format('D MMM YYYY, h:mm A')} (another phone or an earlier install).\n\nRestore it on this phone? Local records will be replaced. Share your ${receipts?.n ?? 0} local receipt files separately first. Unmatched files will be removed.\n\nThe daily auto backup will not overwrite it until you choose.`,
     [
       { text: 'Not now', style: 'cancel', onPress: () => toast('You can restore it any time: Profile → Backup → Restore', 'info') },
+      { text: 'View receipts', onPress: () => router.push('/receipts') },
       {
         text: 'Restore',
         onPress: async () => {
@@ -175,6 +177,7 @@ function Bootstrap() {
           <Stack.Screen name="settings" options={{ title: 'Profile' }} />
           <Stack.Screen name="appearance" options={{ title: 'Appearance' }} />
           <Stack.Screen name="receipts" options={{ title: 'Bills & receipts' }} />
+          <Stack.Screen name="pocket" options={{ title: 'Pocket savings' }} />
           <Stack.Screen name="sheets" options={{ title: 'Google Sheets' }} />
           <Stack.Screen name="goals" options={{ title: 'Savings goals' }} />
           <Stack.Screen name="lent" options={{ title: 'Money reminders' }} />
@@ -193,6 +196,7 @@ function Bootstrap() {
 function AppServices() {
   const db = useSQLiteContext();
   const smsEnabled = useSettings((s) => s.smsEnabled);
+  const hide = useSettings(s => s.hideAmounts);
   const live = useSettings((s) => s.smsLiveListen);
   const currency = useSettings((s) => s.currency);
   const granted = useSmsPermission((s) => s.granted);
@@ -237,7 +241,7 @@ function AppServices() {
             body: `From ${dayjs(file.modifiedTime).format('D MMM YYYY, h:mm A')}. Auto backup is paused until you restore it or replace it.`,
             url: '/data',
           });
-          askDriveRestore(db, file);
+          await askDriveRestore(db, file);
         }
         return;
       }
@@ -290,6 +294,8 @@ function AppServices() {
   const sync = useCallback(async () => {
     try {
       const bills = await processDueRecurring(db);
+      // EMIs / bills past their date and not marked paid: keep the daily reminders going
+      await refreshOverdueReminders(db).catch(() => 0);
       if (bills) {
         bumpData();
         await addNotification(db, { kind: 'bill', title: `${bills} bill${bills > 1 ? 's' : ''} added automatically`, body: 'Bills set to auto-add were recorded.', url: '/transactions' });
@@ -342,14 +348,14 @@ function AppServices() {
         return;
       }
       const first = r.addedTxns[0];
-      if (first) toast(`${first.type === 'income' ? 'Credited' : 'Spent'} ${formatMoney(first.amount, currency)}${first.merchant ? ` · ${first.merchant}` : ''}`);
+      if (first) toast(`${first.type === 'income' ? 'Credited' : 'Spent'} ${formatMoney(first.amount, currency, { hide })}${first.merchant ? ` · ${first.merchant}` : ''}`);
       else if (r.matched) toast('Bank SMS matched the entry you added', 'info');
-      else if (r.repaidTxns[0]) toast(`Got ${formatMoney(r.repaidTxns[0].amount, currency)} back from ${r.repaidTxns[0].person}`);
+      else if (r.repaidTxns[0]) toast(`Got ${formatMoney(r.repaidTxns[0].amount, currency, { hide })} back from ${r.repaidTxns[0].person}`);
       else if (r.pending) toast('New bank SMS waiting for review', 'info');
       else if (r.upcoming) toast('Upcoming auto-debit detected', 'info');
       if (r.added) await checkBudgetAlerts(db);
     });
-  }, [db, smsEnabled, live, granted, currency, saver, foreground]);
+  }, [db, smsEnabled, live, granted, currency, hide, saver, foreground]);
 
   // Notifications for bank SMS that arrive while the app is closed (APK only: native receiver).
   const notify = useSettings((s) => s.smsNotify);

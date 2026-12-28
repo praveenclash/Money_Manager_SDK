@@ -1,11 +1,13 @@
 import type { SQLiteDatabase } from 'expo-sqlite';
 import { randomUUID } from 'expo-crypto';
 
-const DB_VERSION = 11;
+import { emiDueDate } from '../lib/emi';
+
+const DB_VERSION = 15;
 
 /** v2: savings goals, account order, and ids of sheet rows the user deleted (so a refresh does not bring them back). */
 const SCHEMA_V2 = `
-ALTER TABLE accounts ADD COLUMN sort INTEGER NOT NULL DEFAULT 0;
+
 CREATE TABLE IF NOT EXISTS goals (
   id TEXT PRIMARY KEY NOT NULL,
   name TEXT NOT NULL,
@@ -26,7 +28,7 @@ CREATE TABLE IF NOT EXISTS sync_tombstones (
 
 /** v3: sub-categories (e.g. EMI & Loans → Bike EMI, Mobile EMI). */
 const SCHEMA_V3 = `
-ALTER TABLE categories ADD COLUMN parent_id TEXT;
+
 CREATE INDEX IF NOT EXISTS idx_cat_parent ON categories(parent_id);
 `;
 
@@ -478,17 +480,78 @@ async function migrateV11(db: SQLiteDatabase) {
   await db.execAsync('CREATE INDEX IF NOT EXISTS idx_sms_txn ON sms_messages(txn_id)');
 }
 
+/**
+ * v12: Pocket savings: money kept aside (pocket money from family, cash put away). Its own table, so it is never
+ * part of an account balance, net worth, reports or budgets. kind 'in' = got (person = who gave it), 'out' = took out.
+ */
+async function migrateV12(db: SQLiteDatabase) {
+  await db.execAsync(`CREATE TABLE IF NOT EXISTS pocket (
+    id TEXT PRIMARY KEY NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'in',
+    amount REAL NOT NULL,
+    person TEXT,
+    note TEXT,
+    date INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_pocket_date ON pocket(date);`);
+}
+
+/**
+ * v13: a pocket entry can be added to the main balance: account_id set = it is also an income (or, taken out, an
+ * expense) on that account (transaction id "pocket-<id>"); null = kept aside in pocket savings only.
+ */
+async function migrateV13(db: SQLiteDatabase) {
+  const cols = (await db.getAllAsync<{ name: string }>('PRAGMA table_info(pocket)')).map((c) => c.name);
+  if (!cols.includes('account_id')) await db.execAsync('ALTER TABLE pocket ADD COLUMN account_id TEXT');
+}
+
+/**
+ * v14: a bill / EMI payment knows its bill (transactions.recurring_id): the EMI schedule shows when and from which
+ * account each EMI was paid, and deleting that entry makes the EMI due again. An EMI also keeps the day it was bought
+ * (bought_on) and the down payment (price = loan + down payment).
+ */
+async function migrateV14(db: SQLiteDatabase) {
+  const tcols = (await db.getAllAsync<{ name: string }>('PRAGMA table_info(transactions)')).map((c) => c.name);
+  if (!tcols.includes('recurring_id')) await db.execAsync('ALTER TABLE transactions ADD COLUMN recurring_id TEXT');
+  await db.execAsync('CREATE INDEX IF NOT EXISTS idx_txn_recurring ON transactions(recurring_id)');
+  const rcols = (await db.getAllAsync<{ name: string }>('PRAGMA table_info(recurring)')).map((c) => c.name);
+  if (!rcols.includes('bought_on')) await db.execAsync('ALTER TABLE recurring ADD COLUMN bought_on INTEGER');
+  if (!rcols.includes('down_payment')) await db.execAsync('ALTER TABLE recurring ADD COLUMN down_payment REAL');
+  // payments made before: auto-added rows (rec-<bill id>-<date>) first, then "Mark paid" entries (named after the bill)
+  const bills = await db.getAllAsync<{ id: string; title: string; type: string }>('SELECT id, title, type FROM recurring');
+  for (const b of bills)
+    await db.runAsync("UPDATE transactions SET recurring_id = ? WHERE recurring_id IS NULL AND source = 'recurring' AND id LIKE ?", [b.id, `rec-${b.id}-%`]);
+  for (const b of bills)
+    await db.runAsync("UPDATE transactions SET recurring_id = ? WHERE recurring_id IS NULL AND source = 'recurring' AND merchant = ? AND type = ?", [b.id, b.title, b.type]);
+}
+
 export async function migrateDb(db: SQLiteDatabase) {
   const row = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
   const current = row?.user_version ?? 0;
   if (current >= DB_VERSION) return;
 
-  if (current === 0) {
-    await db.execAsync(SCHEMA_V1);
-    await seedDefaults(db);
+  // Changing journal mode is only allowed outside a transaction.
+  if (!current) await db.execAsync('PRAGMA journal_mode = WAL');
+  await db.withTransactionAsync(async () => {
+    await upgrade(db, current);
+    await db.execAsync(`PRAGMA user_version = ${DB_VERSION}`);
+  });
+}
+
+async function upgrade(db: SQLiteDatabase, current: number) {
+  if (!current) {
+    await db.execAsync(SCHEMA_V1.replace('PRAGMA journal_mode = WAL;', ''));
+    if (!(await db.getFirstAsync('SELECT 1 FROM categories LIMIT 1'))) await seedDefaults(db);
   }
-  if (current < 2) await db.execAsync(SCHEMA_V2);
+  const has = async (table: string, column: string) =>
+    (await db.getAllAsync<{ name: string }>(`PRAGMA table_info(${table})`)).some((c) => c.name === column);
+  if (current < 2) {
+    if (!(await has('accounts', 'sort'))) await db.execAsync('ALTER TABLE accounts ADD COLUMN sort INTEGER NOT NULL DEFAULT 0');
+    await db.execAsync(SCHEMA_V2);
+  }
   if (current < 3) {
+    if (!(await has('categories', 'parent_id'))) await db.execAsync('ALTER TABLE categories ADD COLUMN parent_id TEXT');
     await db.execAsync(SCHEMA_V3);
     await seedSubcategories(db);
   }
@@ -503,6 +566,27 @@ export async function migrateDb(db: SQLiteDatabase) {
   if (current < 9) await migrateV9(db);
   if (current < 10) await migrateV10(db);
   if (current < 11) await migrateV11(db);
+  if (current < 12) await migrateV12(db);
+  if (current < 13) await migrateV13(db);
+  if (current < 14) await migrateV14(db);
+  if (!(await has('transactions', 'recurring_due'))) await db.execAsync('ALTER TABLE transactions ADD COLUMN recurring_due INTEGER');
+  await backfillInstallments(db);
+  await db.execAsync('CREATE UNIQUE INDEX IF NOT EXISTS idx_paid_occurrence ON transactions(recurring_id, recurring_due) WHERE recurring_due IS NOT NULL');
+}
 
-  await db.execAsync(`PRAGMA user_version = ${DB_VERSION}`);
+/** Old versions only recorded payment dates. Apply their existing oldest-first schedule once. */
+export async function backfillInstallments(db: SQLiteDatabase) {
+  const loans = await db.getAllAsync<{id:string; first_due:number; paid_count:number}>(
+    "SELECT id, first_due, paid_count FROM recurring WHERE kind='emi' AND first_due IS NOT NULL AND paid_count > 0",
+  );
+  for (const loan of loans) {
+    const rows = await db.getAllAsync<{id:string; recurring_due:number|null}>(
+      'SELECT id, recurring_due FROM transactions WHERE recurring_id=? ORDER BY date, created_at, rowid', [loan.id]);
+    if (rows.some((r) => r.recurring_due != null)) continue;
+    const linked = rows.slice(-loan.paid_count);
+    for (const [i, row] of linked.entries()) {
+      const due = emiDueDate(loan.first_due, loan.paid_count - linked.length + i);
+      await db.runAsync('UPDATE transactions SET recurring_due=? WHERE id=?', [due, row.id]);
+    }
+  }
 }

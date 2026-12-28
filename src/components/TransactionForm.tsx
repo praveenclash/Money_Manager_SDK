@@ -26,13 +26,15 @@ import {
   upsertRule,
   type Payee,
 } from '@/db/repo';
-import type { Attachment, PaymentMode, Transaction, TxnType } from '@/db/types';
+import { acceptPendingSms, readPending, type SmsDraft } from '@/lib/smsImport';
+import type { SmsMessage, Attachment, PaymentMode, Transaction, TxnType } from '@/db/types';
 import { attachmentUri, openFile, pickFiles, pickPhotos, removeAttachment, saveAttachments, takePhoto, type PickedFile } from '@/lib/attachments';
 import { AttachmentButtons, AttachmentTiles, ImageViewer, type AttachmentTile } from './Attachments';
 import { PAYMENT_MODES } from '@/lib/format';
 import { evalAmount } from '@/lib/calc';
 import { checkBudgetAlerts, syncLendReminder } from '@/lib/notify';
 import { applyBankRepayments } from '@/lib/smsImport';
+import { syncBillReminder } from '@/lib/recurring';
 import { Button, Card, Chip, ChipRow, Icon, Input, Screen, Segmented, Sheet, SwitchRow, T, toast } from './ui';
 import { CategoryGrid, DateTimeField, useMoney } from './finance';
 import { CalculatorSheet } from './Calculator';
@@ -42,12 +44,13 @@ import { defaultLendRemind, LendRemindFields } from './LendRemindFields';
 /** Outside the component: reading the clock is only done on Save. */
 const isPast = (ms: number) => ms <= Date.now();
 
-export function TransactionForm({ id, initialType }: { id?: string; initialType?: TxnType }) {
+export function TransactionForm({ id, initialType, pendingId }: { id?: string; initialType?: TxnType; pendingId?: string }) {
   const t = useTheme();
   const db = useSQLiteContext();
   const { currency, fmt } = useMoney();
 
-  const [loaded, setLoaded] = useState(!id);
+  const [loaded, setLoaded] = useState(!id && !pendingId);
+  const [pending, setPending] = useState<SmsMessage | null>(null);
   const [original, setOriginal] = useState<Transaction | null>(null);
   const [type, setType] = useState<TxnType>(initialType ?? 'expense');
   const [amountText, setAmountText] = useState('');
@@ -119,6 +122,32 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
     return n;
   };
 
+  useEffect(() => {
+    if (!pendingId) return;
+    let cancelled = false;
+    readPending(db, pendingId).then(m => {
+      if (cancelled) return;
+      const d = JSON.parse(m.parsed!) as SmsDraft;
+      setPending(m);
+      setType(d.type);
+      setAmountText(d.currency ? '' : String(d.amount));
+      setAccountId(d.account_id ?? null);
+      setToAccountId(d.to_account_id ?? null);
+      setCategoryId(d.category_id ?? null);
+      setDate(d.date);
+      setMerchant(d.merchant ?? '');
+      setMode(d.payment_mode ?? 'other');
+      setNote(d.currency ? `${d.currency} ${d.amount}` : d.note ?? '');
+      setSmsBody(m.body);
+      setLoaded(true);
+    }).catch(error => {
+      if (cancelled) return;
+      toast(error.message, 'error');
+      router.replace('/sms');
+    });
+    return () => { cancelled = true; };
+  }, [db, pendingId]);
+
   // load existing
   useEffect(() => {
     if (!id) return;
@@ -132,7 +161,12 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
       }
       // Money-reminder rows are edited on the Money reminders screen, which keeps the reminder in step.
       if (x.lending_id) {
-        router.replace('/lent');
+        router.replace({ pathname: '/lent', params: { entry: x.lending_id } });
+        return;
+      }
+      // a pocket-savings entry added to the balance is edited on Pocket savings (keeps both in step)
+      if (x.id.startsWith('pocket-')) {
+        router.replace({ pathname: '/pocket', params: { entry: x.id.slice(7) } });
         return;
       }
       setOriginal(x);
@@ -156,7 +190,7 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
 
   // Derived selections: a new transaction defaults to the first account, and a
   // category that does not fit the chosen type (expense ↔ income) is dropped.
-  const accountId = accountSel ?? (id ? null : (data?.accs[0]?.id ?? null));
+  const accountId = accountSel ?? (id || pendingId ? null : (data?.accs[0]?.id ?? null));
   const cats = useMemo(() => (data?.cats ?? []).filter((c) => c.type === (type === 'income' ? 'income' : 'expense')), [data, type]);
   const categoryId = categorySel && cats.some((c) => c.id === categorySel) ? categorySel : null;
   // Main categories in the grid; a picked sub-category lights up its parent and shows as a chip below.
@@ -214,7 +248,7 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
   const categoryChangedForMerchant = !!original && !!merchant.trim() && original.category_id !== categoryId && type === 'expense';
 
   // a new expense, or an expense already in Activity (e.g. the bank SMS of a UPI payment to a friend)
-  const canLend = type === 'expense' && (!id || original?.type === 'expense');
+  const canLend = !pendingId && !original?.recurring_id && type === 'expense' && (!id || original?.type === 'expense');
   const lendMode = lend && canLend;
   // "Just a note": lent before using the app, so no balance changes (new entries only)
   const lendAccount = lendMode && noteOnly && !id ? null : accountId;
@@ -284,11 +318,12 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
     if (lendMode) return saveLend(another);
     if (busy.current) return;
     if (!amount || amount <= 0) return toast('Enter a valid amount', 'error');
+    if (pendingId && (!pending || !data?.accs.some(a => a.id === accountId))) return toast('Choose an account', 'error');
     if (type !== 'transfer' && !categoryId) return toast('Pick a category', 'error');
     if (type === 'transfer' && (!accountId || !toAccountId || accountId === toAccountId)) return toast('Pick two different accounts', 'error');
     // A transfer between your own accounts whose bank SMS already added it as an expense / income: make those
     // entries this transfer, or the money is counted twice.
-    if (!id && !checked && type === 'transfer' && accountId && toAccountId) {
+    if (!id && !pendingId && !checked && type === 'transfer' && accountId && toAccountId) {
       const tw = await findTransferTwins(db, { amount, date, from: accountId, to: toAccountId });
       if (tw.out || tw.in) {
         const parts = [tw.out ? `${fmt(amount)} out of ${accName(accountId) ?? 'the account'}` : null, tw.in ? `${fmt(amount)} into ${accName(toAccountId) ?? 'the account'}` : null].filter(Boolean);
@@ -310,7 +345,7 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
       }
     }
     // A new entry that a bank SMS already added? Ask before adding it twice.
-    if (!id && !checked && type !== 'transfer' && mode !== 'cash') {
+    if (!id && !pendingId && !checked && type !== 'transfer' && mode !== 'cash') {
       const twins = await findSmsTwins(db, { type, amount, date });
       const twin = twins[0];
       if (twin) {
@@ -329,21 +364,24 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
     busy.current = true;
     setSaving(true);
     try {
-      const txnId = await saveTxn(db, {
+      const values = {
         id,
         type,
         amount,
-        category_id: categoryId,
+        category_id: type === 'transfer' ? null : categoryId,
         account_id: accountId,
-        to_account_id: toAccountId,
+        to_account_id: type === 'transfer' ? toAccountId : null,
         date,
         merchant,
         note,
         tags,
-        payment_mode: type === 'transfer' ? 'netbanking' : mode,
+        payment_mode: type === 'transfer' ? 'netbanking' as const : mode,
         source: original?.source ?? 'manual',
         sms_hash: original?.sms_hash ?? null,
-      });
+      };
+      const txnId = pending
+        ? (await acceptPendingSms(db, pending, values, { addNew: true })).id
+        : await saveTxn(db, values);
       try {
         await commitFiles(txnId);
       } catch (e) {
@@ -383,8 +421,9 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
         style: 'destructive',
         onPress: async () => {
           if (!id) return;
-          await deleteTxn(db, id);
-          toast('Deleted');
+          const bill = await deleteTxn(db, id);
+          await syncBillReminder(db, bill);
+          toast(bill ? 'Deleted · due again in Bills' : 'Deleted');
           close();
         },
       },
@@ -603,7 +642,7 @@ export function TransactionForm({ id, initialType }: { id?: string; initialType?
       ) : null}
 
       <Button title={id ? (lendMode ? 'Move to Money reminders' : 'Save changes') : 'Save'} icon="check" variant="gradient" loading={saving} onPress={() => save(false)} />
-      {!id ? <Button title="Save & add another" variant="secondary" onPress={() => save(true)} /> : null}
+      {!id && !pendingId ? <Button title="Save & add another" variant="secondary" onPress={() => save(true)} /> : null}
       {id ? <Button title="Delete" icon="trash-can-outline" variant="danger" onPress={remove} /> : null}
       <Pressable onPress={close} style={{ alignItems: 'center', padding: 8 }}>
         <T v="label" color={t.textMuted}>
