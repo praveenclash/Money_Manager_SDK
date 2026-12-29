@@ -29,6 +29,14 @@ do $$ begin
   end if;
 end $$;
 
+-- Keep frequent check-ins outside the Realtime publication for approval changes.
+create table if not exists device_private.device_presence (
+  device_id uuid primary key references public.app_devices(id) on delete cascade,
+  seen_at timestamptz not null,
+  presence_id uuid
+);
+revoke all on device_private.device_presence from public, anon, authenticated;
+
 -- Ignore client profile edits. Require a verified Google identity and OAuth session.
 create or replace function device_private.google_email() returns text
 language plpgsql stable set search_path = '' as $$
@@ -56,6 +64,7 @@ declare
   address text := device_private.google_email();
   administrator boolean := device_private.is_admin(address);
   device public.app_devices;
+  heartbeat uuid := gen_random_uuid();
 begin
   insert into public.app_devices as d (user_id,email,install_hash,platform,status)
   values (auth.uid(),address,sha256(uuid_send(installation)),left(os_name,24),
@@ -74,7 +83,21 @@ begin
       city_at=case when trim(shared_city)<>'' then now() end
       where id=device.id returning * into device;
   end if;
-  return jsonb_build_object('id',device.id,'status',device.status,'admin',administrator,'city',device.city);
+  insert into device_private.device_presence(device_id,seen_at,presence_id)
+    values (device.id,clock_timestamp(),heartbeat)
+    on conflict(device_id) do update set seen_at=excluded.seen_at,presence_id=excluded.presence_id;
+  return jsonb_build_object('id',device.id,'status',device.status,'admin',administrator,
+    'city',device.city,'presence_id',heartbeat);
+end $$;
+
+-- A delayed background request must never end a newer foreground check-in.
+create or replace function public.leave_device(installation uuid, heartbeat uuid)
+returns void language plpgsql security definer set search_path = '' as $$
+begin
+  update device_private.device_presence p set presence_id=null
+    from public.app_devices d
+    where p.device_id=d.id and d.user_id=auth.uid()
+      and d.install_hash=sha256(uuid_send(installation)) and p.presence_id=heartbeat;
 end $$;
 
 create or replace function device_private.require_admin(installation uuid) returns void
@@ -86,14 +109,20 @@ begin
   ) then raise exception 'Approved administrator required'; end if;
 end $$;
 
-create or replace function public.list_devices(installation uuid)
-returns table (id uuid,email text,platform text,status text,city text,city_at timestamptz,last_seen timestamptz)
+-- PostgreSQL requires recreation to extend the result columns.
+drop function if exists public.list_devices(uuid);
+create function public.list_devices(installation uuid)
+returns table (id uuid,email text,platform text,status text,city text,city_at timestamptz,
+  last_seen timestamptz,first_login_at timestamptz,online boolean)
 language plpgsql security definer set search_path = '' as $$
 begin
   perform device_private.require_admin(installation);
-  return query select d.id,d.email,d.platform,d.status,d.city,d.city_at,d.last_seen
-    from public.app_devices d where not device_private.is_admin(d.email)
-    order by (d.status='pending') desc,d.last_seen desc;
+  return query select d.id,d.email,d.platform,d.status,d.city,d.city_at,
+      greatest(d.last_seen,p.seen_at),d.created_at,
+      p.presence_id is not null and p.seen_at > now()-interval '65 seconds'
+    from public.app_devices d left join device_private.device_presence p on p.device_id=d.id
+    where not device_private.is_admin(d.email)
+    order by (d.status='pending') desc,d.created_at desc,d.id;
 end $$;
 
 create or replace function public.manage_device(installation uuid, target uuid, decision text, expected text)
@@ -106,8 +135,8 @@ begin
   if not found then raise exception 'Device unavailable or status changed'; end if;
 end $$;
 
-revoke all on function public.check_device(uuid,text,text), public.list_devices(uuid),
+revoke all on function public.check_device(uuid,text,text), public.list_devices(uuid), public.leave_device(uuid,uuid),
   public.manage_device(uuid,uuid,text,text) from public,anon,authenticated;
-grant execute on function public.check_device(uuid,text,text), public.list_devices(uuid),
+grant execute on function public.check_device(uuid,text,text), public.list_devices(uuid), public.leave_device(uuid,uuid),
   public.manage_device(uuid,uuid,text,text) to authenticated;
 commit;

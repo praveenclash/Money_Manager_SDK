@@ -86,7 +86,7 @@ export default function Login() {
           {unavailable ? <Text style={{ color: BRAND.textSoft, fontSize: 13, textAlign: 'center' }}>{unavailable}</Text> : null}
           {error ? <Text style={{ color: '#FCA5A5', fontSize: 13, textAlign: 'center' }}>{error}</Text> : null}
           <Text style={{ color: BRAND.textFaint, fontSize: 12, textAlign: 'center', marginTop: 4 }}>
-            Online approval required. Admins see your Google email, device code, platform, last check-in and any city you choose to share. Financial records stay on your phone or in your own backups.
+            Online approval required. Admins see your Google email, device code, platform, first login, online status while the app is open, last check-in and any city you choose to share. Financial records stay on your phone or in your own backups.
           </Text>
         </View>
       </ScrollView>

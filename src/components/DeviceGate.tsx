@@ -107,6 +107,7 @@ export function DeviceGate({ user, children, onBlocked }: {
       if (state === 'background') {
         active = false;
         invalidate();
+        session?.pause();
         setChecking(true);
       } else if (state === 'active' && !active) {
         active = true;

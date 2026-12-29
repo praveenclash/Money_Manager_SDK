@@ -10,9 +10,11 @@
 
 ## Verify with two phones
 
-- Open the app on the second phone as a different Google user. Match the eight-character device code with the one in Admin. Refresh the admin list after new requests. Tap Approve and confirm.
+- Open the app on the second phone as a different Google user. Match the eight-character device code with the one in Admin. The list refreshes every 10 seconds while the tab is open in the foreground. Tap Approve and confirm.
+- First login shows the first verified check-in for that account on that installation, in the admin phone's local time. Existing entries retain their original registration date. Approval, sign-out and later check-ins do not change it.
+- Check that the phone shows Online even on the waiting or locked screen. Send the app to the background or sign out and look for Offline on the next refresh. Reopen the app to check that Online returns. If the phone loses connectivity or the app is killed, presence expires 65 seconds after the last successful check-in. Allow another refresh for the list to update.
 - Share a city from the waiting screen or Profile & settings. Confirm the city name before sending. Declining has no effect on approval. Remove it from the same screen. Only the last shared city and timestamp are shown. The phone uses its geocoder and sends no coordinates to Supabase.
-- Lock the installation while it is open. Check that it switches to App locked. Unlock and retry. Check offline, background return, sign-out and a fresh installation. Realtime is backed by a 25-second foreground check with a 12-second timeout. Last check-in is approximate and updates at most every five minutes.
+- Lock the installation while it is open. Check that it switches to App locked. Unlock and retry. Realtime is backed by a 25-second foreground check with a 12-second timeout. Each successful check updates the last check-in. Online indicates recent app connectivity and does not confirm human activity.
 - Device entries are account and installation pairs. Counts exclude admins and include old installs until removed by the project owner. They cannot prove that an APK is still installed. Lock affects this app only. It does not erase local data, disable other apps or cancel alerts already scheduled by the operating system. A modified or older APK could bypass local checks. Keep protected server resources behind server-side authorization.
 - If both admin devices are locked, the project owner can change status in Table Editor. Do not grant app clients direct write access.
 

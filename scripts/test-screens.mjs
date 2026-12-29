@@ -17,6 +17,9 @@ function render(screen, options = {}) {
   const settings = { currency: 'INR ', monthStartDay: 25, hideAmounts: !!options.hide, lendSkipped: [], ...options.settings };
   const native = {
     isPocketLoan, billRemindAt,
+    useAccess: () => options.access,
+    useFocusEffect: options.onFocus ?? (() => {}),
+    AppState: options.appState,
     Platform: { OS: 'android' }, StyleSheet: { create: x => x }, Alert: { alert: (...args) => alerts.push(args) },
     useSQLiteContext: () => ({}), useTheme: () => ({}), withAlpha: () => '', useSafeAreaInsets: () => ({ top: 0 }),
     useNow: () => now, useSettings: fn => fn ? fn(settings) : settings, usePullRefresh: () => ({}), smsSupported: () => false,
@@ -40,10 +43,11 @@ function render(screen, options = {}) {
       return target[name];
     },
   });
-  const react = options.period || options.tab ? {
+  const react = options.period || options.tab || options.devices ? {
     ...React,
     useState: initial => React.useState(() => {
       const value = typeof initial === 'function' ? initial() : initial;
+      if (options.devices && Array.isArray(value)) return options.devices;
       if (options.tab && value === 'Cards') return options.tab;
       return options.period && value?.kind === 'month' ? options.period : value;
     }),
@@ -68,6 +72,53 @@ function render(screen, options = {}) {
   const html = renderToStaticMarkup(React.createElement(Screen, options.props));
   return { views, alerts, routes, queries, deletes, html, now };
 }
+
+test('Admin separates per-installation activity from approvals and handles older server responses', () => {
+  const access = { device: { admin: true }, session: {} };
+  const row = { id: '12345678', platform: 'android', email: 'user@example.com', status: 'pending',
+    last_seen: '2026-11-20T13:20:00' };
+  const devices = [
+    { ...row, online: true, first_login_at: '2025-04-12T08:00:00' },
+    { ...row, id: '98765432', status: 'approved', online: false, first_login_at: '2026-11-19T07:00:00' },
+  ];
+  const { html } = render('(tabs)/admin', { access, devices });
+  assert.match(html, /2 user installations · 1 online/);
+  assert.match(html, /Online.*PENDING.*First login · 12 Apr 2025, 8:00 AM.*Last check-in · 20 Nov 2026, 1:20 PM/);
+  assert.match(html, /Offline.*APPROVED.*First login · 19 Nov 2026/);
+  const legacy = render('(tabs)/admin', { access, devices: [row] }).html;
+  assert.match(legacy, /Status unavailable.*First login · Unavailable/);
+  assert.doesNotMatch(legacy, /Invalid Date|Offline/);
+  assert.equal(render('(tabs)/admin', { devices }).html, '');
+});
+
+test('Admin refreshes while focused, pauses in background and cancels unfinished requests', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const signals = [];
+  let focus, change, removed = false;
+  const session = { list: async signal => { signals.push(signal); return []; } };
+  const appState = { currentState: 'active', addEventListener: (_, fn) => {
+    change = state => { appState.currentState = state; fn(state); };
+    return { remove: () => { removed = true; } };
+  } };
+  render('(tabs)/admin', { access: { device: { admin: true }, session }, appState, onFocus: fn => { focus = fn; } });
+  const blur = focus();
+  await Promise.resolve();
+  assert.equal(signals.length, 1);
+  t.mock.timers.tick(10000);
+  assert.equal(signals.length, 2);
+  change('background');
+  assert.ok(signals[1].aborted);
+  await Promise.resolve();
+  t.mock.timers.tick(30000);
+  assert.equal(signals.length, 2);
+  change('active');
+  assert.equal(signals.length, 3);
+  blur();
+  assert.ok(removed && signals[2].aborted);
+  await Promise.resolve();
+  t.mock.timers.tick(30000);
+  assert.equal(signals.length, 3);
+});
 
 test('F24 both restore actions show local receipt count and allow sharing before restore', () => {
   const { views, alerts, routes } = render('data', { data: 3 });

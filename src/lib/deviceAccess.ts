@@ -10,6 +10,7 @@ export type Status = 'pending' | 'approved' | 'locked';
 export type Device = { id: string; status: Status; admin: boolean; city: string | null };
 export type Entry = Omit<Device, 'admin'> & {
   email: string; platform: string; last_seen: string; city_at: string | null;
+  first_login_at?: string; online?: boolean;
 };
 
 // A fresh database gets a fresh key name even if iOS retained an old Keychain item.
@@ -37,8 +38,25 @@ export function deviceSession(db: SQLiteDatabase, user: GoogleUser) {
   let expires = 0;
   let watching = '';
   let disposed = false;
+  let heartbeat: string | undefined;
+  let generation = 0;
+  async function leave(id?: string) {
+    if (!id) return;
+    try {
+      await client.rpc('leave_device', { installation, heartbeat: id });
+    } catch {
+      // If the phone is offline or suspended, the server expires the last check-in.
+    }
+  }
+  function pause() {
+    generation++;
+    void leave(heartbeat);
+    heartbeat = undefined;
+  }
   return {
+    pause,
     async check(onStatus: (status: string) => void, sharedCity?: string) {
+      const current = generation;
       if (!installation) installation = await credential(db);
       if (Date.now() >= expires) {
         const token = await googleIdentityToken(user.id);
@@ -48,12 +66,17 @@ export function deviceSession(db: SQLiteDatabase, user: GoogleUser) {
         }
         expires = (data.session.expires_at ?? 0) * 1000 - 60000;
       }
-      if (disposed) throw new Error('Closed');
+      if (disposed || current !== generation) throw new Error('Closed');
       const { data, error } = await client.rpc('check_device', {
         installation, os_name: Platform.OS, shared_city: sharedCity ?? null,
       });
+      if (current !== generation) {
+        void leave(data?.presence_id);
+        throw new Error('Check cancelled');
+      }
       if (error || !data?.id || !['approved', 'pending', 'locked'].includes(data.status) ||
-          typeof data.admin !== 'boolean' || disposed) throw new Error('Approval unavailable');
+          typeof data.admin !== 'boolean') throw new Error('Approval unavailable');
+      heartbeat = data.presence_id;
       if (watching !== data.id) {
         watching = data.id;
         client.channel('approval-' + watching).on('postgres_changes', {
@@ -62,8 +85,8 @@ export function deviceSession(db: SQLiteDatabase, user: GoogleUser) {
       }
       return data as Device;
     },
-    async list(): Promise<Entry[]> {
-      const { data, error } = await client.rpc('list_devices', { installation });
+    async list(signal: AbortSignal): Promise<Entry[]> {
+      const { data, error } = await client.rpc('list_devices', { installation }).abortSignal(signal);
       if (error || !Array.isArray(data)) throw new Error('Cannot load devices');
       return data;
     },
@@ -73,6 +96,7 @@ export function deviceSession(db: SQLiteDatabase, user: GoogleUser) {
     },
     close() {
       disposed = true;
+      pause();
       void client.removeAllChannels();
       client.realtime.disconnect();
     },
