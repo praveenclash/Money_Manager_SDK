@@ -750,7 +750,7 @@ export async function findBillTwins(db: SQLiteDatabase, r: Pick<Recurring, 'amou
   const to = daily ? dayjs(r.next_date).endOf('day').valueOf() : Math.max(r.next_date, now) + 2 * 864e5;
   return db.getAllAsync<Transaction>(
     `SELECT * FROM transactions WHERE sms_hash IS NOT NULL AND type = ? AND lending_id IS NULL AND recurring_id IS NULL AND (? IS NULL OR account_id = ?) AND ABS(amount - ?) < 0.005 AND date BETWEEN ? AND ?
-     ORDER BY ABS(date - ?) LIMIT 3`,
+     ORDER BY ABS(date - ?)`,
     [r.type, r.account_id ?? null, r.account_id ?? null, Math.abs(r.amount), from, to, r.next_date],
   );
 }

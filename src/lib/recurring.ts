@@ -29,8 +29,9 @@ export function advanceDate(ms: number, f: Frequency, dueDay?: number | null) {
 const isEmi = (r: Pick<Recurring, 'kind' | 'tenure_months'>) => r.kind === 'emi' && !!r.tenure_months;
 
 export function billNameMatches(title: string, text: string) {
+  if (title.trim() && title.trim().toLowerCase() === text.trim().toLowerCase()) return true;
   const words = title.toLowerCase().split(/[^a-z0-9]+/);
-  return words.some(w => w.length >= 3 && !['loan','emi','bill','bills','monthly','payment','the','for','and','new','home','card'].includes(w)
+  return words.some(w => w.length >= 3 && !['loan','emi','bill','bills','monthly','payment','the','for','and','new','home','card','bank','autopay','mandate','nach'].includes(w)
     && text.toLowerCase().split(/[^a-z0-9]+/).includes(w));
 }
 
@@ -38,46 +39,58 @@ type Payment = { fromTxnId?: string; auto?: boolean; skip?: boolean };
 
 /** Compare against the latest committed occurrence, then post and advance together. */
 async function post(db: SQLiteDatabase, snapshot: Recurring, paidAt: number, opts: Payment) {
-  return write(db, async () => {
-    const r = await db.getFirstAsync<Recurring>('SELECT * FROM recurring WHERE id=?', [snapshot.id]);
-    if (!r?.active || r.next_date !== snapshot.next_date || r.amount !== snapshot.amount || r.account_id !== snapshot.account_id || (opts.auto && !r.auto_add)) return null;
-    if (isEmi(r) && (opts.skip || (r.paid_count ?? 0) >= r.tenure_months! || installmentAmount(r) !== installmentAmount(snapshot))) return null;
-    const key = `rec-${r.id}-${r.next_date}`;
-    const deleted = await isTombstoned(db, key);
-    if (opts.auto && deleted && isEmi(r)) return null;
-    const existing = await db.getFirstAsync('SELECT 1 FROM transactions WHERE recurring_id=? AND recurring_due=?', [r.id, r.next_date]);
-    const record = !opts.skip && !existing && !(opts.auto && (deleted || await txnExists(db, key)));
-    const amount = installmentAmount(r);
-    if (isEmi(r) && (!Number.isFinite(amount) || amount <= 0)) throw new Error('Check the loan amount, EMI and tenure.');
-    let added = false;
-    if (record) {
-      const from = opts.fromTxnId;
-      if (from) await claimTxnForBill(db, from, { ...r, amount });
-      else {
-        const number = installmentNumber(r);
-        await saveTxn(db, {
-          id: opts.auto ? key : undefined, type: r.type, amount, category_id: r.category_id, account_id: r.account_id,
-          date: paidAt, note: isEmi(r) ? `${r.title} · EMI ${number} of ${r.tenure_months}` : r.title,
-          merchant: r.title, source: 'recurring', recurring_id: r.id, recurring_due: r.next_date,
-        }, { silent: true });
-        added = true;
-      }
-      if (deleted) await db.runAsync('DELETE FROM sync_tombstones WHERE id=?', [key]);
+  return write(db, () => postInTransaction(db, snapshot, paidAt, opts));
+}
+
+/** Caller owns the write transaction and refreshes reminders after commit. */
+export async function postInTransaction(db: SQLiteDatabase, snapshot: Recurring, paidAt: number, opts: Payment) {
+  const r = await db.getFirstAsync<Recurring>('SELECT * FROM recurring WHERE id=?', [snapshot.id]);
+  if (!r?.active || r.next_date !== snapshot.next_date || r.amount !== snapshot.amount || r.account_id !== snapshot.account_id || (opts.auto && !r.auto_add)) return null;
+  if (isEmi(r) && (opts.skip || (r.paid_count ?? 0) >= r.tenure_months! || installmentAmount(r) !== installmentAmount(snapshot))) return null;
+  const key = `rec-${r.id}-${r.next_date}`;
+  const skipKey = (due: number) => `skip-${r.id}-${due}`;
+  if (opts.skip) {
+    // A skipped occurrence is distinct from a deleted payment and survives backup/restore.
+    await db.runAsync('INSERT OR REPLACE INTO sync_tombstones(id,at) VALUES(?,?)', [skipKey(r.next_date), paidAt]);
+  } else if (!isEmi(r)) {
+    await db.runAsync('DELETE FROM sync_tombstones WHERE id=?', [skipKey(r.next_date)]);
+  }
+  const deleted = await isTombstoned(db, key);
+  if (opts.auto && deleted && isEmi(r)) return null;
+  const existing = await db.getFirstAsync('SELECT 1 FROM transactions WHERE recurring_id=? AND recurring_due=?', [r.id, r.next_date]);
+  const record = !opts.skip && !existing && !(opts.auto && (deleted || await txnExists(db, key)));
+  const amount = installmentAmount(r);
+  if (isEmi(r) && (!Number.isFinite(amount) || amount <= 0)) throw new Error('Check the loan amount, EMI and tenure.');
+  let added = false;
+  if (record) {
+    const from = opts.fromTxnId;
+    if (from) await claimTxnForBill(db, from, { ...r, amount });
+    else {
+      const number = installmentNumber(r);
+      await saveTxn(db, {
+        id: opts.auto ? key : undefined, type: r.type, amount, category_id: r.category_id, account_id: r.account_id,
+        date: paidAt, note: isEmi(r) ? `${r.title} · EMI ${number} of ${r.tenure_months}` : r.title,
+        merchant: r.title, source: 'recurring', recurring_id: r.id, recurring_due: r.next_date,
+      }, { silent: true });
+      added = true;
     }
-    const paid = (r.paid_count ?? 0) + Number(isEmi(r) && record);
-    const closed = isEmi(r) && paid >= r.tenure_months!;
-    const advance = (due: number) => isEmi(r) && r.first_due
-      ? emiDueDate(r.first_due, installmentNumber({ ...r, next_date: due }))
-      : advanceDate(due, r.frequency, r.due_day);
-    let next = closed && r.first_due ? emiDueDate(r.first_due, r.tenure_months!) : advance(r.next_date);
-    // A historical payment was removed. Jump over later installments that are still paid.
-    while (isEmi(r) && !closed && await db.getFirstAsync('SELECT 1 FROM transactions WHERE recurring_id=? AND recurring_due=?', [r.id, next])) {
-      next = advance(next);
-    }
-    const bill = { ...r, next_date: next, paid_count: paid, active: closed ? 0 : r.active };
-    await saveRecurring(db, bill, true);
-    return { closed, paid, added, bill };
-  });
+    if (deleted) await db.runAsync('DELETE FROM sync_tombstones WHERE id=?', [key]);
+  }
+  const paid = (r.paid_count ?? 0) + Number(isEmi(r) && record);
+  const closed = isEmi(r) && paid >= r.tenure_months!;
+  const advance = (due: number) => isEmi(r) && r.first_due
+    ? emiDueDate(r.first_due, installmentNumber({ ...r, next_date: due }))
+    : advanceDate(due, r.frequency, r.due_day);
+  let next = closed && r.first_due ? emiDueDate(r.first_due, r.tenure_months!) : advance(r.next_date);
+  // Replaying an earlier payment must preserve later paid EMIs and skipped bills.
+  while (!closed && (isEmi(r)
+    ? await db.getFirstAsync('SELECT 1 FROM transactions WHERE recurring_id=? AND recurring_due=?', [r.id, next])
+    : await isTombstoned(db, skipKey(next)))) {
+    next = advance(next);
+  }
+  const bill = { ...r, next_date: next, paid_count: paid, active: closed ? 0 : r.active };
+  await saveRecurring(db, bill, true);
+  return { closed, paid, added, bill };
 }
 
 export async function markRecurringPaid(db: SQLiteDatabase, r: Recurring, paidAt = Date.now(), opts: Payment = {}) {
@@ -118,7 +131,7 @@ export async function syncAffectedReminders(db: SQLiteDatabase, affected: { bill
 }
 
 /** Saves a bill and (re)schedules its reminder. */
-export async function saveBill(db: SQLiteDatabase, r: Partial<Recurring> & { title: string; amount: number; next_date: number }) {
+export async function saveBill(db: SQLiteDatabase, r: Partial<Recurring> & { title: string; amount: number; next_date: number }, originalDue?: number) {
   if (r.kind === 'emi') {
     r = { ...r, amount: Math.round(r.amount * 100) / 100 };
     const months = r.tenure_months ?? 0;
@@ -135,6 +148,9 @@ export async function saveBill(db: SQLiteDatabase, r: Partial<Recurring> & { tit
   }
   const id = await write(db, async () => {
     const old = r.id ? await db.getFirstAsync<Recurring>('SELECT * FROM recurring WHERE id=?', [r.id]) : null;
+    if (originalDue !== undefined && old?.next_date !== originalDue) {
+      throw new Error('The bill changed while editing. Reopen it to review the latest due date.');
+    }
     if (old?.kind === 'emi' && await db.getFirstAsync('SELECT 1 FROM transactions WHERE recurring_id=? LIMIT 1', [old.id])) {
       if (r.kind !== 'emi' || r.amount !== old.amount || r.first_due !== old.first_due || r.next_date !== old.next_date ||
           r.tenure_months !== old.tenure_months || r.paid_count !== old.paid_count ||
@@ -176,8 +192,8 @@ async function runDue(db: SQLiteDatabase) {
         if (isEmi(r) && (r.paid_count ?? 0) >= r.tenure_months!) break;
         const twins = await findBillTwins(db, { ...r, amount: installmentAmount(r) }, r.next_date);
         const named = twins.filter(t => billNameMatches(r.title, t.merchant ?? ''));
-        // Ambiguous bank rows need explicit confirmation on the bill screen.
-        if (twins.length && named.length !== 1) break;
+        // An unrelated named debit for the same amount must not block the schedule.
+        if (named.length > 1 || (!named.length && twins.some(t => !t.merchant?.trim()))) break;
         const result = await post(db, r, r.next_date, { auto: true, fromTxnId: named[0]?.id });
         if (!result) break;
         changed = true;

@@ -122,7 +122,7 @@ function Details({ ledger: l, sources }: { ledger: CardLedger; sources: { id: st
     await run(save);
   };
   const adjust = (s: Statement, diff: number) => {
-    Alert.alert('Adjust card balance?', `This will ${diff > 0 ? 'increase' : 'decrease'} card debt by ${fmt(Math.abs(diff))} on ${dateText(s.close)}. Check for missing purchases or payments first. This adjustment excludes income and expenses.`, [
+    Alert.alert('Adjust card balance?', `This will ${diff > 0 ? 'increase' : 'decrease'} the debt recorded in Accounts by ${fmt(Math.abs(diff))} on ${dateText(s.close)}. Check for missing purchases or payments first. This adjustment excludes income and expenses.`, [
       { text: 'Cancel' }, { text: 'Adjust balance', onPress: () => run(async () => {
         await saveTxn(db, { type: 'transfer', account_id: diff > 0 ? card.id : null, to_account_id: diff < 0 ? card.id : null,
           amount: Math.abs(diff), date: s.close, merchant: 'Statement adjustment', note: card.name });
@@ -167,12 +167,14 @@ function Details({ ledger: l, sources }: { ledger: CardLedger; sources: { id: st
         const diff = Math.round(((s.reported?.amount ?? s.totalAtClose) - s.totalAtClose) * 100) / 100;
         return <Card key={s.close} style={{ gap: 8 }}>
           <SectionTitle title={dateText(s.close)} action="Edit statement" onAction={() => edit(s)} />
-          <T v="small">New charges {fmt(s.billed)} · Total at close {fmt(s.totalAtClose)}</T>
-          <T v="label" color={s.remaining ? t.text : t.income}>{s.remaining ? fmt(s.remaining) + ' left · due ' + dateText(s.due) : 'Paid'}</T>
+          <T v="small">New charges {fmt(s.billed)} · Recorded at close {fmt(s.totalAtClose)}</T>
+          <T v="label" color={s.remaining ? t.text : t.income}>{s.remaining ? fmt(s.remaining) + ' left · due ' + dateText(s.due)
+            : !s.billed && s.totalAtClose > 0 && s.reported?.amount ? 'Balance from earlier statements' : 'Paid'}</T>
           {s.reported?.minimum != null ? <T v="tiny">Statement minimum {fmt(s.reported.minimum)}</T> : null}
           {s.allocations.map(a => <T key={a.id} v="tiny">{dateText(a.date)} · {fmt(a.amount)} applied</T>)}
           {diff ? <>
             <T color={t.warning}>Statement {fmt(s.reported!.amount)} · Difference {fmt(diff)}</T>
+            {diff > 0 && <T v="tiny">The statement balance is included in dues. Review missing entries before adjusting your account.</T>}
             <Button title="Review balance adjustment" small variant="secondary" onPress={() => adjust(s, diff)} />
           </> : null}
         </Card>;

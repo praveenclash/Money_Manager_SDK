@@ -433,8 +433,12 @@ export default function SmsScreen() {
           icon="check-circle-outline"
           small
           onPress={async () => {
-            const r = await markUpcomingPaid(db, m);
-            toast(r.linked ? 'Matched the bank SMS entry already in Activity' : `${fmt(u.amount)} added to Activity`);
+            try {
+              const r = await markUpcomingPaid(db, m);
+              toast(r.linked ? 'Matched an existing payment in Activity' : `${fmt(u.amount)} added to Activity`);
+            } catch (error) {
+              toast((error as Error).message, 'error');
+            }
           }}
         />
         <View style={{ flexDirection: 'row', gap: 8 }}>

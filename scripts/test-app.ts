@@ -86,7 +86,7 @@ import { isExactPayee, rankPayees } from '../src/lib/payees.ts';
 import { isOwnBackup, smsScanAfterRestore } from '../src/lib/driveSync.ts';
 import { backupDue, describePlan, lastSlot, nextSlot, type BackupPlan } from '../src/lib/backupSchedule.ts';
 import { importTransactionRows, importTransactionsCsvText, parseCsv, toCsv, transactionTable } from '../src/lib/csv.ts';
-import { advanceDate, emiNextDate, markRecurringPaid, processDueRecurring, saveBill, skipRecurring, syncBillReminder } from '../src/lib/recurring.ts';
+import { advanceDate, emiNextDate, markRecurringPaid, processDueRecurring, refreshOverdueReminders, saveBill, skipRecurring, syncBillReminder } from '../src/lib/recurring.ts';
 import { effectiveRate, emiDueDate, emiFor, emisDueBy, emiSchedule, loanInfo, loanStatus, outstandingAfter, rateForEmi, tenureText } from '../src/lib/emi.ts';
 import { compactMoney, formatMoney, roundMoney } from '../src/lib/format.ts';
 import { sheetCsvUrl, sheetLinkKind, syncSheet, sheetSyncDue } from '../src/lib/sheets.ts';
@@ -95,8 +95,7 @@ import { isSaverOn, saverActive, setPhoneSaver } from '../src/store/battery.ts';
 import { ACCENTS, buildTheme, luminance, mix, type AccentKey, type BarStyle, type BodyStyle, type FooterStyle } from '../src/theme/index.ts';
 import { evalAmount } from '../src/lib/calc.ts';
 import { guessCategory } from '../src/lib/categorize.ts';
-import { captureNotification, checkBudgetAlerts, notifySmsImport, OVERDUE_REPEAT_DAYS, overdueRemindTimes, smsImportMessage, syncNotificationList } from '../src/lib/notify.ts';
-import { refreshOverdueReminders } from '../src/lib/recurring.ts';
+import { captureNotification, checkBudgetAlerts, notifySmsImport, overdueRemindTimes, smsImportMessage, syncNotificationList } from '../src/lib/notify.ts';
 import { personIn } from '../src/lib/lendMatch.ts';
 import type { Recurring } from '../src/db/types.ts';
 import { acceptAllPending, acceptPendingSms, applyBankRepayments, linkPendingSms, markUpcomingPaid, processSmsBatch, scanSince, type ImportResult, type SmsDraft } from '../src/lib/smsImport.ts';
@@ -137,7 +136,7 @@ async function main() {
   {
     const db = await freshDb();
     const subTotal = Object.values(DEFAULT_SUBCATEGORIES).reduce((n, l) => n + l.length, 0);
-    eq('fresh db is v16', (await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 16);
+    eq('fresh db is v17', (await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 17);
     ok('notifications.deleted_at exists', (await db.getAllAsync<{ name: string }>('PRAGMA table_info(notifications)')).some((c) => c.name === 'deleted_at'));
     ok('notifications table exists', !!(await db.getFirstAsync("SELECT 1 FROM sqlite_master WHERE name='notifications'")));
     eq('accounts get SMS-balance columns', (await db.getAllAsync<{ name: string }>('PRAGMA table_info(accounts)')).filter((c) => ['sms_balance_hash', 'balance_from_sms'].includes(c.name)).length, 2);
@@ -152,7 +151,7 @@ async function main() {
     await seedDefaults(old);
     await old.execAsync('PRAGMA user_version = 1');
     await migrateDb(old);
-    eq('v1 → v16 upgrade', (await old.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 16);
+    eq('v1 → v17 upgrade', (await old.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 17);
     ok('upgrade adds transactions.recurring_id', (await old.getAllAsync<{ name: string }>('PRAGMA table_info(transactions)')).some((c) => c.name === 'recurring_id'));
     ok('upgrade adds the pocket savings table', (await old.getAllAsync<{ name: string }>('PRAGMA table_info(pocket)')).some((c) => c.name === 'person'));
     const rcols = (await old.getAllAsync<{ name: string }>('PRAGMA table_info(recurring)')).map((c) => c.name);

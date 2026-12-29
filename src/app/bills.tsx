@@ -17,6 +17,7 @@ import { EmiCard, EmiSchedule, loansSummary } from '@/components/Loan';
 
 type Draft = {
   id?: string;
+  originalDue?: number;
   kind: 'bill' | 'emi';
   title: string;
   amount: string;
@@ -101,6 +102,7 @@ export default function Bills() {
       b
         ? {
             ...b,
+            originalDue: b.next_date,
             kind: k,
             amount: String(b.amount),
             auto_add: !!b.auto_add,
@@ -233,7 +235,7 @@ export default function Bills() {
       auto_add: draft.auto_add ? 1 : 0,
       active: draft.active ? 1 : 0,
       notification_id: draft.notification_id,
-    });
+    }, draft.originalDue);
     setDraft(null);
     await showSaved(id, false);
   };
@@ -496,7 +498,7 @@ export default function Bills() {
             </T>
 
             <T v="small">Category</T>
-            <CategoryGrid categories={data.cats.filter((c) => c.type === (d.kind === 'emi' ? 'expense' : d.type))} value={d.category_id} onChange={(id) => setDraft({ ...d, category_id: id })} />
+            <CategoryGrid key={d.type} categories={data.cats.filter((c) => c.type === (d.kind === 'emi' ? 'expense' : d.type))} value={d.category_id} onChange={(id) => setDraft({ ...d, category_id: id })} />
             <T v="small">{d.kind === 'emi' ? 'Paid from' : 'Account'}</T>
             <ChipRow>
               {data.accs.map((a) => (

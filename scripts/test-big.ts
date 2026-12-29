@@ -28,7 +28,7 @@ import {
 import { processSmsBatch } from '../src/lib/smsImport.ts';
 import { classifySms } from '../src/lib/smsParser.ts';
 import { personIn } from '../src/lib/lendMatch.ts';
-import { markRecurringPaid, saveBill, skipRecurring } from '../src/lib/recurring.ts';
+import { markRecurringPaid, saveBill } from '../src/lib/recurring.ts';
 import { transactionTable, importTransactionsCsvText } from '../src/lib/csv.ts';
 import { useSettings } from '../src/store/settings.ts';
 
@@ -334,20 +334,15 @@ for (let i = 0; i < N; i++) {
       hand.splice(hand.indexOf(h), 1);
     }
   } else if (roll < 0.95) {
-    // EMI: the NACH debit SMS on HDFC (marks the EMI paid by itself)
-    let b = (await listRecurring(db)).find((x) => x.kind === 'emi')!;
-    // missed EMIs: the user taps Skip until the next one is ahead (Skip does not count as paid)
-    while (b.active && b.next_date < t - 4 * 864e5) {
-      await skipRecurring(db, b);
-      b = (await listRecurring(db)).find((x) => x.kind === 'emi')!;
-    }
-    // the bank takes it on its due date (only when that date is still ahead / within the last few days)
-    if (b.active && b.next_date >= t - 4 * 864e5) {
+    // EMIs cannot be skipped. Pay an overdue instalment manually, otherwise import the bank debit.
+    const b = (await listRecurring(db)).find((x) => x.kind === 'emi')!;
+    if (b.active) {
       if (b.next_date > t) t = b.next_date + 3600e3;
       bal.HDFC -= 3200;
       expense += 3200;
       emiPaid++;
-      await sms('AD-HDFCBK-S', `Sent Rs.3,200.00 From HDFC Bank A/C *4321 To BAJAJ FINANCE LOAN EMI On ${dayjs(t).format('DD/MM/YY')} Ref ${ref}`, { kind: 'debit', amount: 3200 });
+      if (b.next_date < t - 4 * 864e5) await markRecurringPaid(db, b, t);
+      else await sms('AD-HDFCBK-S', `Sent Rs.3,200.00 From HDFC Bank A/C *4321 To BAJAJ FINANCE LOAN EMI On ${dayjs(t).format('DD/MM/YY')} Ref ${ref}`, { kind: 'debit', amount: 3200 });
     }
   } else {
     // rent bill "Mark paid" (hand, Cash)

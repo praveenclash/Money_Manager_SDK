@@ -20,7 +20,7 @@ import {
   smsExists,
   updateAccountSmsBalance,
   findSmsMatches,
-  findSmsTwins,
+  SMS_MATCH_WINDOW_MS,
   linkSmsToTxn,
   openLendings,
   receiveLendingTxn,
@@ -34,7 +34,7 @@ import {
 } from '@/db/repo';
 import { personIn, pickLending } from './lendMatch';
 import { syncLendReminder } from './notify';
-import { billNameMatches, installmentAmount, markRecurringPaid } from './recurring';
+import { billNameMatches, installmentAmount, markRecurringPaid, postInTransaction, syncBillReminder } from './recurring';
 import type { SmsMessage, Transaction } from '@/db/types';
 import { getSettings, type Settings, type SmsSenderRule } from '@/store/settings';
 import { bumpData } from '@/store/dataVersion';
@@ -563,16 +563,29 @@ export async function cardPaymentTarget(db: SQLiteDatabase, body: string, fromAc
  */
 export async function resolveUpcoming(db: SQLiteDatabase, d: { amount: number; date: number; accountTail?: string }, txnId: string) {
   const list = await db.getAllAsync<SmsMessage>("SELECT * FROM sms_messages WHERE status = 'upcoming' ORDER BY date");
+  if (!list.length) return null;
+  const txn = await db.getFirstAsync<Transaction>('SELECT * FROM transactions WHERE id=?', [txnId]);
+  if (!txn) return null;
+  const matched: SmsMessage[] = [];
   for (const m of list) {
     const u = JSON.parse(m.parsed ?? '{}') as UpcomingInfo;
     const due = u.dueDate ?? m.date;
     if (Math.abs((u.amount ?? 0) - d.amount) > 0.005) continue;
     if (d.date < due - 5 * DAY || d.date > due + 5 * DAY) continue;
     if (u.accountTail && d.accountTail && !u.accountTail.endsWith(d.accountTail) && !d.accountTail.endsWith(u.accountTail)) continue;
-    await setSmsStatus(db, m.id, 'imported', txnId);
-    return m.id;
+    if (u.accountTail) {
+      const accounts = await accountTailMatches(db, u.accountTail);
+      if (accounts.length > 1 || (accounts.length && accounts[0].id !== txn.account_id)) continue;
+      if (!accounts.length && !d.accountTail) continue;
+    }
+    if (u.merchant && txn.merchant && !billNameMatches(u.merchant, txn.merchant)) continue;
+    matched.push(m);
   }
-  return null;
+  if (matched.length !== 1) return null;
+  const updated = await db.runAsync("UPDATE sms_messages SET status='imported',txn_id=? WHERE id=? AND status='upcoming'", [txnId, matched[0].id]);
+  if (!updated.changes) return null;
+  bumpData();
+  return matched[0].id;
 }
 
 /**
@@ -602,56 +615,73 @@ export async function mergeSelfTransfer(db: SQLiteDatabase, txnId: string): Prom
   return id ? { id, removed: inn.id } : null;
 }
 
-/** Words that say a debit is a repeating payment (EMI / loan / mandate). */
-const REPEAT_PAY_RE = /\b(?:emi|loan|nach|e?ach|ecs|auto\s*-?pay|mandate|standing instruction|si)\b|infonach/i;
+// NACH, AutoPay and mandates also cover subscriptions. Only loan-specific language
+// can substitute for a matching payee when there is exactly one eligible EMI.
+const LOAN_PAYMENT = /\b(?:emi|loan\s+(?:repayment|payment|instal{1,2}ment))\b/i;
 
-
-/**
- * A bank debit that pays a bill / EMI on its due date (same amount, within 5 days, and the SMS says EMI / loan /
- * NACH / AutoPay or names the bill): that bill is marked paid with this entry, so the EMI count moves on and the next
- * month's reminder is set without tapping "Mark paid". Returns the bill's title, if any.
- */
-export async function payBillFromSms(db: SQLiteDatabase, d: { amount: number; date: number; text: string }, txnId: string): Promise<string | null> {
-  const entry = await db.getFirstAsync<Transaction>('SELECT * FROM transactions WHERE id=?', [txnId]);
-  if (!entry || entry.type !== 'expense' || entry.recurring_id || entry.lending_id) return null;
+async function paymentCandidates(db: SQLiteDatabase, d: { amount: number; date: number; text: string }, account: string | null) {
   const bills = (await listRecurring(db)).filter(b =>
-    b.active && b.type === 'expense' && (!b.account_id || b.account_id === entry.account_id) &&
+    b.active && b.type === 'expense' && (!b.account_id || b.account_id === account) &&
     Math.abs(installmentAmount(b) - d.amount) < 0.005 &&
     (b.frequency === 'daily' ? new Date(d.date).toDateString() === new Date(b.next_date).toDateString() : Math.abs(d.date - b.next_date) <= 5 * DAY));
   const named = bills.filter(b => billNameMatches(b.title, d.text));
-  const choices = named.length ? named : REPEAT_PAY_RE.test(d.text) ? bills.filter(b => b.kind === 'emi') : [];
+  return named.length ? named : LOAN_PAYMENT.test(d.text) ? bills.filter(b => b.kind === 'emi') : [];
+}
+
+export async function payBillFromSms(db: SQLiteDatabase, d: { amount: number; date: number; text: string }, txnId: string): Promise<string | null> {
+  const entry = await db.getFirstAsync<Transaction>('SELECT * FROM transactions WHERE id=?', [txnId]);
+  if (!entry || entry.type !== 'expense' || entry.recurring_id || entry.lending_id) return null;
+  const choices = await paymentCandidates(db, d, entry.account_id);
   if (choices.length !== 1) return null;
   const result = await markRecurringPaid(db, choices[0], d.date, { fromTxnId: txnId });
   return result.changed ? choices[0].title : null;
 }
 
-/**
- * "Paid" on an auto-debit alert:the bank-SMS entry of that debit if one is there (same amount around the due
- * date), else a new expense (the debit SMS that comes later links to it instead of adding it again).
- */
+/** Reuse an existing debit or scheduled payment, and advance its bill in the same transaction. */
 export async function markUpcomingPaid(db: SQLiteDatabase, msg: SmsMessage, now = Date.now()): Promise<{ id: string; linked: boolean }> {
-  const u = JSON.parse(msg.parsed ?? '{}') as UpcomingInfo;
-  const when = Math.min(now, u.dueDate ?? msg.date);
-  const twin = (await findSmsTwins(db, { type: 'expense', amount: u.amount, date: when }))[0];
-  if (twin) {
-    await setSmsStatus(db, msg.id, 'imported', twin.id);
-    return { id: twin.id, linked: true };
-  }
-  const account = u.accountTail ? await findAccountByTail(db, u.accountTail) : null;
-  const categories = await listCategories(db);
-  const id = await saveTxn(db, {
-    type: 'expense',
-    amount: u.amount,
-    account_id: account?.id ?? null,
-    category_id: await guessCategory(db, categories, 'expense', u.merchant, msg.body),
-    date: when,
-    merchant: u.merchant ?? null,
-    note: 'Auto-debit',
-    payment_mode: 'upi',
-    source: 'manual',
+  const result = await write(db, async () => {
+    const current = await db.getFirstAsync<SmsMessage>('SELECT * FROM sms_messages WHERE id=?', [msg.id]);
+    if (current?.status === 'imported' && current.txn_id) return { id: current.txn_id, linked: true };
+    if (current?.status !== 'upcoming') throw new Error('This alert has changed. Refresh and try again.');
+    const u = JSON.parse(current.parsed ?? '{}') as UpcomingInfo;
+    if (!Number.isFinite(u.amount) || u.amount <= 0) throw new Error('Invalid payment amount.');
+    const due = u.dueDate ?? current.date;
+    const when = Math.min(now, due);
+    const accounts = u.accountTail ? await accountTailMatches(db, u.accountTail) : [];
+    if (accounts.length > 1) throw new Error('Several accounts match. Review this payment in Activity.');
+    const account = accounts[0]?.id ?? null;
+    const twins = await db.getAllAsync<Transaction>(
+      "SELECT * FROM transactions WHERE type='expense' AND lending_id IS NULL " +
+      'AND (account_id IS ? OR (account_id IS NULL AND recurring_id IS NOT NULL)) ' +
+      'AND (sms_hash IS NOT NULL OR recurring_id IS NOT NULL) AND ABS(amount-?)<0.005 ' +
+      'AND ABS(COALESCE(recurring_due,date)-?)<=?',
+      [account, u.amount, due, SMS_MATCH_WINDOW_MS],
+    );
+    const matches = twins.filter(t => (!t.recurring_due || new Date(t.recurring_due).toDateString() === new Date(due).toDateString()) &&
+      (!u.merchant || !t.merchant || billNameMatches(u.merchant, t.merchant)));
+    if (matches.length > 1) throw new Error('Multiple possible payments. Check Activity before marking this paid.');
+    const twin = matches[0];
+    if (twin && account && !twin.account_id) {
+      await db.runAsync('UPDATE transactions SET account_id=?,updated_at=? WHERE id=? AND account_id IS NULL', [account, now, twin.id]);
+    }
+    const id = twin?.id ?? await saveTxn(db, {
+      type: 'expense', amount: u.amount, account_id: account, date: when,
+      category_id: await guessCategory(db, await listCategories(db), 'expense', u.merchant, current.body),
+      merchant: u.merchant ?? null, note: 'Auto-debit', payment_mode: 'upi', source: 'manual',
+    }, { silent: true });
+    const choices = twin?.recurring_id ? [] : await paymentCandidates(db,
+      { amount: u.amount, date: due, text: u.merchant || current.body }, account);
+    if (choices.length > 1) throw new Error('Multiple bills match. Mark the right one paid in Bills.');
+    const bill = choices[0];
+    if (bill && !await postInTransaction(db, bill, when, { fromTxnId: id })) {
+      throw new Error('The bill changed. Review the payment and try again.');
+    }
+    await db.runAsync("UPDATE sms_messages SET status='imported', txn_id=? WHERE id=?", [id, current.id]);
+    return { id, linked: !!twin, billId: bill?.id };
   });
-  await setSmsStatus(db, msg.id, 'imported', id);
-  return { id, linked: false };
+  bumpData();
+  if (result.billId) await syncBillReminder(db, result.billId);
+  return { id: result.id, linked: result.linked };
 }
 
 /* ------------------------------------------------------------------ */

@@ -3,7 +3,8 @@ import { randomUUID } from 'expo-crypto';
 
 import { emiDueDate } from '../lib/emi';
 
-const DB_VERSION = 16;
+// Two v16 builds shipped different card schemas. Re-run the idempotent table and column checks.
+const DB_VERSION = 17;
 
 /** v2: savings goals, account order, and ids of sheet rows the user deleted (so a refresh does not bring them back). */
 const SCHEMA_V2 = `

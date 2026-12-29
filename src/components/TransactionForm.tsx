@@ -507,7 +507,7 @@ export function TransactionForm({ id, initialType, pendingId }: { id?: string; i
       {type !== 'transfer' && !lendMode ? (
         <Card style={{ gap: 10 }}>
           <T v="h2">Category</T>
-          <CategoryGrid categories={mainCats} value={gridValue} onChange={setCategoryId} />
+          <CategoryGrid key={type} categories={mainCats} value={gridValue} onChange={setCategoryId} />
           {gridValue ? (
             <View style={{ gap: 6 }}>
               <T v="small">{subCats.length ? `Which ${parentName ?? 'one'}? (optional)` : `Add a type for ${parentName ?? 'this'} (optional)`}</T>

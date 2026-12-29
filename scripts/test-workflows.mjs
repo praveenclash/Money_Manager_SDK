@@ -34,6 +34,144 @@ const read = async db => (await R.listRecurring(db))[0];
 const pay = async db => B.markRecurringPaid(db, await read(db), now);
 const account = (db, name = 'Bank') => R.saveAccount(db, { name, last4: '0327' });
 
+test('v16 missing card tables upgrades without losing existing cards or payments', async () => {
+  const db = await fresh();
+  const card = await R.saveAccount(db, { name: 'Card', type: 'card' });
+  await R.saveTxn(db, { type: 'expense', amount: 120, account_id: card, date: now });
+  await db.execAsync('DROP TABLE card_events; PRAGMA user_version=16');
+  await migrateDb(db);
+  await migrateDb(db);
+  assert.equal((await loadCards(db))[0].liability, 120);
+});
+
+test('A late first repayment keeps the opening debt in its original statement', async () => {
+  const db = await fresh();
+  const card = await R.saveAccount(db, { name: 'Card', type: 'card', opening_balance: -10000 });
+  await db.runAsync('UPDATE accounts SET created_at=? WHERE id=?', [dayjs('2026-01-01').valueOf(), card]);
+  const bank = await account(db);
+  const at = dayjs('2026-02-15').valueOf();
+  const payment = await R.saveTxn(db, { type: 'transfer', amount: 1000, account_id: bank, to_account_id: card, date: at });
+  const [ledger] = await loadCards(db, at);
+  assert.deepEqual([ledger.overdue, ledger.unbilled, ledger.statements[0]?.remaining], [9000, 0, 9000]);
+  await R.deleteTxn(db, payment);
+  assert.equal((await loadCards(db, at))[0].overdue, 10000);
+});
+
+test('Issuer-only statement stays due, supports reminders and reconciles backfilled charges and payments', async () => {
+  const db = await fresh();
+  const card = await R.saveAccount(db, { name: 'Card', type: 'card', last4: '5566' });
+  const bank = await account(db);
+  const at = dayjs('2026-01-10').valueOf();
+  const close = dayjs('2026-01-07').valueOf();
+  await saveCardSettings(db, card, 7, 27, 10000, true);
+  await S.processSmsBatch(db, [{ id: 'issuer', address: 'AD-ICICIT-S', date: close,
+    body: 'ICICI Bank Credit Card XX5566 statement generated on 07-01-2026. Total amount due Rs. 5000.00 Minimum due Rs. 300.00 Due date 27-01-2026.' }]);
+  const ledger = async () => (await loadCards(db, at))[0];
+  assert.equal((await ledger()).payable, 5000);
+  assert.equal((await R.listTxns(db)).length, 0);
+  await syncCardAlerts(db, at);
+  const alerts = () => [...scheduled.keys()].filter(k => k.startsWith('card:' + card + ':'));
+  assert.ok(alerts().length);
+  await R.saveTxn(db, { type: 'transfer', amount: 1200, account_id: bank, to_account_id: card, date: at });
+  assert.equal((await ledger()).payable, 3800);
+  await R.saveTxn(db, { type: 'expense', amount: 5000, account_id: card, date: close });
+  assert.equal((await ledger()).payable, 3800);
+  await R.saveTxn(db, { type: 'transfer', amount: 3800, account_id: bank, to_account_id: card, date: at });
+  assert.equal((await ledger()).liability, 0);
+  await syncCardAlerts(db, at);
+  assert.equal(alerts().length, 0);
+});
+
+test('A subscription AutoPay cannot pay a bike EMI or stall its own auto-add', async () => {
+  const db = await fresh();
+  const bank = await account(db);
+  const id = await B.saveBill(db, { ...loan, account_id: bank, auto_add: 1 });
+  await S.processSmsBatch(db, [{ ...debit, body: 'Rs.500.00 debited from a/c XX0327 to VPA netflix@okaxis UPI AutoPay Ref 412345670001 -IOB' }]);
+  assert.equal((await read(db)).paid_count, 0);
+  assert.equal(await B.processDueRecurring(db), 1);
+  assert.equal((await read(db)).paid_count, 1);
+  assert.equal((await R.listBillPayments(db, id))[0].source, 'recurring');
+  assert.equal((await R.listTxns(db)).length, 2);
+});
+
+const upcoming = { id: 'notice', sms_id: 'notice', address: 'bank', date: now, body: 'Bike', status: 'upcoming',
+  parsed: JSON.stringify({ amount: 500, accountTail: '0327', merchant: 'Bike', dueDate: now }), txn_id: null };
+
+test('Upcoming double tap and auto-add record one EMI in either order', async () => {
+  for (const autoFirst of [true, false]) {
+    const db = await fresh();
+    const bank = await account(db);
+    await B.saveBill(db, { ...loan, account_id: bank, auto_add: 1 });
+    await R.insertSms(db, upcoming);
+    if (autoFirst) await B.processDueRecurring(db);
+    const results = await Promise.all([S.markUpcomingPaid(db, upcoming), S.markUpcomingPaid(db, upcoming)]);
+    assert.equal(results[0].id, results[1].id);
+    assert.equal(await B.processDueRecurring(db), 0);
+    assert.equal((await read(db)).paid_count, 1);
+    assert.equal((await R.listTxns(db)).length, 1);
+    assert.equal((await R.listSms(db, ['upcoming'])).length, 0);
+  }
+});
+
+test('Upcoming never uses a debit from another account, even for the same merchant', async () => {
+  const db = await fresh();
+  const bank = await account(db);
+  const other = await R.saveAccount(db, { name: 'Other', last4: '8888' });
+  await R.insertSms(db, upcoming);
+  await R.saveTxn(db, { type: 'expense', amount: 500, merchant: 'Bike', account_id: other, date: now, source: 'sms', sms_hash: 'other' });
+  const result = await S.markUpcomingPaid(db, upcoming);
+  assert.equal((await R.getTxn(db, result.id)).account_id, bank);
+  assert.equal((await R.listTxns(db)).length, 2);
+});
+
+test('Undo and repay retain skipped bill dates, including the end of February', async () => {
+  const db = await fresh();
+  const first = dayjs('2026-01-31T09:00').valueOf();
+  const id = await B.saveBill(db, { title: 'Rent', amount: 700, next_date: first });
+  await pay(db);
+  await B.skipRecurring(db, await read(db));
+  const backup = await R.exportAll(db);
+  await R.importAll(db, backup);
+  await R.deleteTxn(db, (await R.listBillPayments(db, id))[0].id);
+  assert.equal((await read(db)).next_date, first);
+  await pay(db);
+  assert.equal(dayjs((await read(db)).next_date).format('YYYY-MM-DD'), '2026-03-31');
+});
+
+test('An older bill edit cannot overwrite a payment or a skip', async () => {
+  const db = await fresh();
+  await B.saveBill(db, { title: 'Phone', amount: 700, next_date: now });
+  const initial = await read(db);
+  await B.skipRecurring(db, initial);
+  await assert.rejects(B.saveBill(db, { ...initial, title: 'Phone plan' }, initial.next_date), /changed while editing/);
+  assert.ok((await read(db)).next_date > now);
+});
+
+test('A same-amount debit from another payee leaves Upcoming open and auto-add works for the right bill', async () => {
+  const db = await fresh();
+  const bank = await account(db);
+  await R.insertSms(db, upcoming);
+  const other = await R.saveTxn(db, { type: 'expense', amount: 500, merchant: 'Cafe', account_id: bank, date: now, source: 'sms', sms_hash: 'cafe' });
+  assert.equal(await S.resolveUpcoming(db, { amount: 500, date: now, accountTail: '0327' }, other), null);
+  await B.saveBill(db, { title: 'Bike', amount: 500, next_date: now, auto_add: 1 });
+  assert.equal(await B.processDueRecurring(db), 1);
+  const result = await S.markUpcomingPaid(db, upcoming);
+  assert.ok(result.linked);
+  assert.equal((await R.getTxn(db, result.id)).account_id, bank);
+  assert.equal((await R.listTxns(db)).length, 2);
+});
+
+test('Ambiguous Upcoming payments roll back without posting or advancing either loan', async () => {
+  const db = await fresh();
+  const bank = await account(db);
+  await R.insertSms(db, upcoming);
+  for (const title of ['Bike one', 'Bike two']) await B.saveBill(db, { ...loan, account_id: bank, title });
+  await assert.rejects(S.markUpcomingPaid(db, upcoming), /Multiple bills/);
+  assert.equal((await R.listTxns(db)).length, 0);
+  assert.equal((await R.listSms(db, ['upcoming'])).length, 1);
+  assert.ok((await R.listRecurring(db)).every(b => b.paid_count === 0));
+});
+
 test('Reports reconcile card EMIs, repayments, Pocket lending, budgets and salary-cycle CSV', async () => {
   const db = await fresh();
   const bank = await account(db);
@@ -525,7 +663,7 @@ test('F37 restart a v1 upgrade after a partial column addition', async () => {
   await db.execAsync('PRAGMA user_version=1; ALTER TABLE accounts ADD COLUMN sort INTEGER NOT NULL DEFAULT 0;');
   await migrateDb(db);
   await migrateDb(db);
-  assert.equal((await db.getFirstAsync('PRAGMA user_version')).user_version, 16);
+  assert.equal((await db.getFirstAsync('PRAGMA user_version')).user_version, 17);
 });
 
 test('F38 and F39 guard withdrawal and show full notification scope', async () => {

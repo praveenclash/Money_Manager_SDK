@@ -70,7 +70,9 @@ export function cardLedger(card: Account, rows: Row[], events: CardEvent[], now:
   if (credit < 0) {
     const opening = -credit;
     credit = 0;
-    add(cycle(closingAt(history[0]?.date ?? card.created_at, day)), opening);
+    // A first payment months later cannot move an existing balance to a newer cycle.
+    const opened = Math.min(card.created_at, history[0]?.date ?? card.created_at);
+    add(cycle(closingAt(opened, day)), opening);
   }
   const groups = new Map<number, Row[]>();
   for (const row of history) {
@@ -102,7 +104,12 @@ export function cardLedger(card: Account, rows: Row[], events: CardEvent[], now:
       credit += left;
     }
     s.billed = money(s.remaining);
-    s.totalAtClose = money(debt);
+    s.totalAtClose = money(debt - credit);
+    // An issuer total includes any carry-over. Only fill the shortfall for payment
+    // allocation and alerts. Backfilled entries replace it on the next rebuild.
+    if (s.reported && s.close < now && cents(s.reported.amount) > debt) {
+      add(s, cents(s.reported.amount) - debt + credit);
+    }
   }
   let overdue = 0, payable = 0, unbilled = 0;
   for (const s of ordered) {

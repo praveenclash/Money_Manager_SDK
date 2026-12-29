@@ -14,7 +14,7 @@ import { exportTransactionsCsv } from '@/lib/csv';
 import { syncLendReminder } from '@/lib/notify';
 import { syncBillReminder } from '@/lib/recurring';
 import { Backdrop, Chip, ChipRow, contentColumn, EmptyState, TAB_BAR_SPACE, GradientHeader, HeaderIconButton, Icon, Input, Sheet, T, toast, Button } from '@/components/ui';
-import { TxnRow, useMoney } from '@/components/finance';
+import { CategoryGrid, TxnRow, useMoney } from '@/components/finance';
 import { PeriodPicker } from '@/components/PeriodPicker';
 import { usePullRefresh } from '@/components/PullRefresh';
 import { closeOpenRow, SwipeRow } from '@/components/SwipeRow';
@@ -99,8 +99,7 @@ export default function Transactions() {
   const activeFilters = [source, categoryId, accountId].filter(Boolean).length;
 
   const q = filterQuery.trim().toLowerCase();
-  // The picked one always stays visible, even when it doesn't match.
-  const shownCats = q ? data.cats.filter((c) => c.id === categoryId || c.name.toLowerCase().includes(q)) : data.cats;
+  // The picked account stays visible even when the shared search only matches a category.
   const shownAccs = q ? data.accs.filter((a) => a.id === accountId || a.name.toLowerCase().includes(q)) : data.accs;
   const closeFilters = () => {
     setFiltersOpen(false);
@@ -269,13 +268,8 @@ export default function Transactions() {
       <Sheet visible={filtersOpen} onClose={closeFilters} title="Filters">
         <Input icon="magnify" placeholder="Search category or account" value={filterQuery} onChangeText={setFilterQuery} returnKeyType="search" />
         <T v="label">Category</T>
-        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
-          <Chip label="Any" selected={!categoryId} onPress={() => setCategoryId(undefined)} />
-          {q && !shownCats.length ? <T v="small">{`No category matches "${filterQuery.trim()}"`}</T> : null}
-          {shownCats.map((c) => (
-            <Chip key={c.id} label={c.name} icon={c.icon} color={c.color} selected={categoryId === c.id} onPress={() => setCategoryId(c.id)} />
-          ))}
-        </View>
+        {filtersOpen && <CategoryGrid key={q} categories={data.cats} value={categoryId ?? null}
+          search={q} onChange={setCategoryId} onClear={() => setCategoryId(undefined)} />}
         <T v="label">Account</T>
         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
           <Chip label="Any" selected={!accountId} onPress={() => setAccountId(undefined)} />
@@ -296,6 +290,7 @@ export default function Transactions() {
             variant="secondary"
             style={{ flex: 1 }}
             onPress={() => {
+              setFilterQuery('');
               setCategoryId(undefined);
               setAccountId(undefined);
               setSource(undefined);

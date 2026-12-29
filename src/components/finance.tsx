@@ -7,7 +7,7 @@ import { useSettings } from '@/store/settings';
 import { useTheme, withAlpha } from '@/theme';
 import { compactMoney, formatMoney, paymentModeLabel, timeLabel, type Period } from '@/lib/format';
 import type { Category, TxnView } from '@/db/types';
-import { Chip, ChipRow, Grid, Icon, IconCircle, Sheet, T } from './ui';
+import { Chip, ChipRow, Icon, IconCircle, Input, Sheet, T } from './ui';
 import { DayCalendar } from './Calendar';
 
 /** Currency + "hide amounts" aware formatter. */
@@ -117,36 +117,92 @@ export function DeltaPill({ value, goodWhenUp = false }: { value: number | null;
   );
 }
 
-export function CategoryGrid({ categories, value, onChange }: { categories: Category[]; value: string | null; onChange: (id: string) => void }) {
+const CATEGORY_PAGE = 4;
+
+/** Paged inline so a picker inside a scrolling sheet never needs a second vertical scroller. */
+export function CategoryGrid({ categories, value, onChange, search, onClear }: {
+  categories: Category[];
+  value: string | null;
+  onChange: (id: string) => void;
+  /** Activity shares its search box with the account filter. */
+  search?: string;
+  onClear?: () => void;
+}) {
   const t = useTheme();
+  const [open, setOpen] = useState(!!search);
+  const [query, setQuery] = useState('');
+  const [page, setPage] = useState(0);
+  const byId = React.useMemo(() => new Map(categories.map(c => [c.id, c])), [categories]);
+  const selected = value ? byId.get(value) : undefined;
+  const placeholder = onClear ? 'Any category' : 'Choose category';
+  const parent = (c: Category) => c.parent_id ? byId.get(c.parent_id)?.name : undefined;
+  const q = (search ?? query).trim().toLowerCase();
+  const matches = q ? categories.filter(c => c.name.toLowerCase().includes(q) || parent(c)?.toLowerCase().includes(q)) : categories;
+  const start = Math.min(page, Math.max(0, Math.ceil(matches.length / CATEGORY_PAGE) - 1)) * CATEGORY_PAGE;
+  const close = () => { setOpen(false); setQuery(''); };
+  const toggle = () => {
+    if (open) return close();
+    setPage(Math.floor(Math.max(0, matches.findIndex(c => c.id === value)) / CATEGORY_PAGE));
+    setOpen(true);
+  };
+  const label = (c: Category) => [parent(c), c.name].filter(Boolean).join(', ');
+  const item = (c?: Category) => {
+    const group = c && parent(c);
+    return <>
+      <IconCircle icon={c?.icon ?? 'shape-outline'} color={c?.color ?? t.primary} size={32} />
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <T v="label" numberOfLines={2}>{c?.name ?? placeholder}</T>
+        {group ? <T v="tiny" numberOfLines={1}>{group}</T> : null}
+      </View>
+    </>;
+  };
+  const paging = (back: boolean) => {
+    const disabled = back ? start === 0 : start + CATEGORY_PAGE >= matches.length;
+    return <Pressable accessibilityRole="button" accessibilityLabel={back ? 'Previous category page' : 'Next category page'}
+      disabled={disabled} accessibilityState={{ disabled }} onPress={() => setPage(start / CATEGORY_PAGE + (back ? -1 : 1))}
+      style={({ pressed }) => ({ width: 44, height: 44, alignItems: 'center', justifyContent: 'center', borderRadius: 12, backgroundColor: pressed ? t.primarySoft : 'transparent' })}>
+      <Icon name={back ? 'chevron-left' : 'chevron-right'} color={disabled ? t.textFaint : t.primary} size={24} />
+    </Pressable>;
+  };
   return (
-    <Grid minItemWidth={66} gap={6}>
-      {categories.map((c) => {
-        const sel = c.id === value;
-        return (
-          <Pressable
-            key={c.id}
-            onPress={() => onChange(c.id)}
-            style={{
-              alignItems: 'center',
-              gap: 5,
-              paddingVertical: 10,
-              borderRadius: 14,
-              backgroundColor: sel ? withAlpha(c.color, 0.18) : 'transparent',
-              borderWidth: 1.5,
-              borderColor: sel ? c.color : 'transparent',
-            }}
-          >
-            <IconCircle icon={c.icon} color={c.color} size={38} />
-            <Text numberOfLines={1} style={{ fontSize: 11, color: sel ? t.text : t.textMuted, fontWeight: sel ? '700' : '500', paddingHorizontal: 2, textAlign: 'center', alignSelf: 'stretch' }}>
-              {c.name}
-            </Text>
+    <View style={{ borderWidth: 1, borderColor: open ? t.primary : t.border, backgroundColor: open ? t.card : t.cardAlt, borderRadius: 16 }}>
+      <Pressable accessibilityRole="button" accessibilityLabel={selected ? 'Category, ' + label(selected) : placeholder}
+        accessibilityState={{ expanded: open }} onPress={toggle}
+        style={({ pressed }) => [picker.row, { minHeight: 54, paddingHorizontal: 12, backgroundColor: pressed ? t.primarySoft : 'transparent' }]}>
+        {item(selected)}
+        <Icon name={open ? 'chevron-up' : 'chevron-down'} color={open ? t.primary : t.textMuted} />
+      </Pressable>
+      {open ? <View style={{ paddingHorizontal: 6, paddingBottom: 6, gap: 2 }}>
+        {search === undefined && <Input placeholder="Search categories" accessibilityLabel="Search categories" icon="magnify"
+          value={query} autoCapitalize="none" autoCorrect={false} returnKeyType="search"
+          onChangeText={text => { setQuery(text); setPage(0); }}
+          right={query ? <Pressable accessibilityRole="button" accessibilityLabel="Clear category search" hitSlop={10}
+            onPress={() => { setQuery(''); setPage(0); }}><Icon name="close-circle" color={t.textMuted} size={24} /></Pressable> : null} />}
+        {onClear && selected ? <Pressable accessibilityRole="button" onPress={() => { onClear(); close(); }} style={picker.row}>
+          {item()}
+        </Pressable> : null}
+        {matches.slice(start, start + CATEGORY_PAGE).map(c => (
+          <Pressable key={c.id} accessibilityRole="button" accessibilityLabel={label(c)} accessibilityState={{ selected: c.id === value }}
+            onPress={() => { onChange(c.id); close(); }}
+            style={({ pressed }) => [picker.row, { backgroundColor: pressed || c.id === value ? t.primarySoft : 'transparent' }]}>
+            {item(c)}
+            {c.id === value && <Icon name="check" color={t.primary} />}
           </Pressable>
-        );
-      })}
-    </Grid>
+        ))}
+        {!matches.length ? <T v="small" style={{ padding: 12 }}>No categories found</T> : null}
+        {matches.length > CATEGORY_PAGE && <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderTopWidth: 1, borderColor: t.border }}>
+          {paging(true)}
+          <T v="small">{start + 1}–{Math.min(start + CATEGORY_PAGE, matches.length)} of {matches.length}</T>
+          {paging(false)}
+        </View>}
+      </View> : null}
+    </View>
   );
 }
+
+const picker = StyleSheet.create({
+  row: { flexDirection: 'row', alignItems: 'center', gap: 10, borderRadius: 12, minHeight: 46, paddingVertical: 5, paddingHorizontal: 8 },
+});
 
 export function DateTimeField({ value, onChange, showTime = true, label }: { value: number; onChange: (ms: number) => void; showTime?: boolean; label?: string }) {
   const t = useTheme();
