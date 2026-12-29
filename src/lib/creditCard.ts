@@ -88,12 +88,19 @@ export function cardLedger(card: Account, rows: Row[], events: CardEvent[], now:
     s.remaining += delta - used;
     debt += delta - used;
   };
+  let openingAt: number | undefined;
   if (credit < 0) {
     const opening = -credit;
     credit = 0;
-    // A first payment months later cannot move an existing balance to a newer cycle.
-    const opened = Math.min(card.created_at, history[0]?.date ?? card.created_at);
-    add(cycle(closingAt(opened, day)), opening);
+    // The opening snapshot already includes unpaid purchases on the latest closed statement.
+    // Use its due date for that part, leaving only the excess in the opening cycle.
+    const opened = Math.min(now, card.created_at, history[0]?.date ?? card.created_at);
+    openingAt = opened;
+    const prior = [...cycles.values()].filter(s => s.reported && s.close < opened)
+      .sort((a, b) => b.close - a.close)[0];
+    const billed = prior?.reported ? Math.min(opening, cents(prior.reported.amount)) : 0;
+    if (billed) add(prior, billed);
+    if (opening > billed) add(cycle(closingAt(opened, day)), opening - billed);
   }
   const groups = new Map<number, Row[]>();
   for (const row of history) {
@@ -126,6 +133,11 @@ export function cardLedger(card: Account, rows: Row[], events: CardEvent[], now:
     }
     s.billed = money(s.remaining);
     s.totalAtClose = money(debt - credit);
+    if (openingAt !== undefined && s.close < openingAt && s.reported) {
+      // Historical totals predate the snapshot. Do not recreate debt already paid before setup.
+      s.totalAtClose = s.reported.amount;
+      continue;
+    }
     // An issuer total includes any carry-over. Only fill the shortfall for payment
     // allocation and alerts. Backfilled entries replace it on the next rebuild.
     if (s.reported && s.close < now && cents(s.reported.amount) > debt) {
@@ -167,6 +179,23 @@ export async function loadCards(db: SQLiteDatabase, now = Date.now()) {
     const events = await db.getAllAsync<CardEvent>('SELECT * FROM card_events WHERE account_id=? AND dismissed=0 ORDER BY date', [card.id]);
     return cardLedger(card, rows, events, now);
   }));
+}
+
+/** The latest statement close on or before `now` (the end of that statement day). */
+export function lastClosing(now: number, day: number) {
+  const close = closingAt(now, day);
+  return close <= now ? close : closingAt(dayjs(close).subtract(1, 'month').startOf('month').valueOf(), day);
+}
+
+/**
+ * A card added after its latest statement that is not paid yet: that bill (part of what was owed when it was added)
+ * becomes that statement, due on the card's due day, instead of waiting as unbilled for the next one. Same as the
+ * issuer's statement SMS would do.
+ */
+export async function saveOpeningBill(db: SQLiteDatabase, card: Pick<Account, 'id' | 'statement_day' | 'payment_day'>, amount: number, now = Date.now()) {
+  const close = lastClosing(now, card.statement_day || 7);
+  await saveCardEvent(db, { id: 'manual-' + card.id + '-' + close, account_id: card.id, kind: 'statement', date: close, due: dueAt(close, card.payment_day || 27), amount, minimum: null });
+  return close;
 }
 
 export async function saveCardEvent(db: SQLiteDatabase, e: CardEvent) {

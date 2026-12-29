@@ -38,7 +38,7 @@ export default function Settings() {
   );
 
   const signOut = () =>
-    Alert.alert('Sign out?', 'Your data stays on this phone. Drive backup stops until you sign in again.', [
+    Alert.alert('Sign out?', 'Your data stays on this phone. Only this Google account can reopen it. Drive backup stops until you sign in again.', [
       { text: 'Cancel', style: 'cancel' },
       {
         text: 'Sign out',

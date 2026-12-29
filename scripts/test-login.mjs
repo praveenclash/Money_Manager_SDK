@@ -51,6 +51,8 @@ function phone(storage = new Map([['install', 'phone-one']])) {
       deleteItemAsync: async key => storage.delete(key),
     },
     'expo-sqlite': { useSQLiteContext: () => db },
+    '@/db/localOwner': { bindApprovedOwner: async (_db, id) => { s.bound = id; } },
+    '@/store/settings': { useSettings: { getState: () => ({ userName: 'Demo' }) } },
     '@react-native-google-signin/google-signin': { GoogleSignin: google, isSuccessResponse: r => r.type === 'success' },
     '@supabase/supabase-js': { createClient: () => client },
     '@/theme': { useTheme: () => ({}) },
@@ -92,6 +94,7 @@ test('Approved phone goes offline, survives restart and loses local access when 
   const a = phone();
   t.after(() => a.unmount());
   await a.start(true);
+  assert.equal(a.bound, user.id);
   assert.equal(a.access.device.admin, true);
   a.network(false);
   await flush();

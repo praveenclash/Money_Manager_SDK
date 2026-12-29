@@ -3,7 +3,7 @@ import { randomUUID } from 'expo-crypto';
 
 import { emiDueDate } from '../lib/emi';
 
-const DB_VERSION = 18;
+const DB_VERSION = 19;
 
 /** v2: savings goals, account order, and ids of sheet rows the user deleted (so a refresh does not bring them back). */
 const SCHEMA_V2 = `
@@ -535,20 +535,37 @@ export async function migrateDb(db: SQLiteDatabase) {
   if (!current) await db.execAsync('PRAGMA journal_mode = WAL');
   await db.withTransactionAsync(async () => {
     if (current < 17) await upgradeThroughV17(db, current);
-    if (current < 18) await repairCashPaymentModes(db);
+    if (current < 19) {
+      const columns = await db.getAllAsync<{ name: string }>('PRAGMA table_info(transactions)');
+      if (!columns.some(c => c.name === 'cash_review_mode')) {
+        await db.execAsync('ALTER TABLE transactions ADD COLUMN cash_review_mode TEXT');
+      }
+      await repairCashPaymentModes(db, current === 18);
+    }
     await db.execAsync(`PRAGMA user_version = ${DB_VERSION}`);
   });
 }
 
 /** Older manual forms kept UPI (or another previous mode) when Cash was selected.
  * Only the source account determines payment mode. Leave bank evidence and linked records intact. */
-export async function repairCashPaymentModes(db: SQLiteDatabase) {
-  await db.execAsync(`
-    UPDATE transactions SET payment_mode = 'cash'
+export async function repairCashPaymentModes(db: SQLiteDatabase, legacyCash = false) {
+  // v18 erased the old mode. A later bank SMS can suggest a match, never silently move cash.
+  await db.runAsync(`
+    UPDATE transactions SET
+      cash_review_mode = CASE WHEN type='transfer' THEN NULL
+        WHEN payment_mode='cash' THEN 'unknown' ELSE payment_mode END,
+      payment_mode = 'cash'
     WHERE account_id IN (SELECT id FROM accounts WHERE type = 'cash')
-      AND source = 'manual' AND payment_mode <> 'cash'
+      AND source = 'manual' AND (payment_mode <> 'cash' OR ? = 1)
+      AND cash_review_mode IS NULL
       AND lending_id IS NULL AND recurring_id IS NULL AND sms_hash IS NULL
       AND NOT EXISTS (SELECT 1 FROM sms_messages s WHERE s.txn_id = transactions.id)
+  `, [legacyCash ? 1 : 0]);
+  // Only fill in the old posting default. Keep actual SMS payment information.
+  await db.execAsync(`
+    UPDATE transactions SET payment_mode = (SELECT type FROM accounts WHERE id=transactions.account_id)
+    WHERE source='recurring' AND payment_mode='other' AND sms_hash IS NULL
+      AND account_id IN (SELECT id FROM accounts WHERE type IN ('cash','card'))
   `);
 }
 

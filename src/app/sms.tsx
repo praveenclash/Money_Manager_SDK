@@ -359,6 +359,9 @@ export default function SmsScreen() {
               </T>
             </View>
             <T v="small">You already added {dups.length} entries with this amount. Is this SMS one of them?</T>
+            {dups.some(x => x.cash_review_mode) && (
+              <T v="small">An earlier entry uses Cash. Link it only if this bank payment was the same purchase or deposit. Linking moves it to the bank account.</T>
+            )}
             {dups.map((x) => (
               <Button
                 key={x.id}

@@ -67,7 +67,11 @@ export async function postInTransaction(db: SQLiteDatabase, snapshot: Recurring,
     if (from) await claimTxnForBill(db, from, { ...r, amount });
     else {
       const number = installmentNumber(r);
+      const source = r.account_id
+        ? await db.getFirstAsync<{ type: string }>('SELECT type FROM accounts WHERE id=?', [r.account_id])
+        : null;
       await saveTxn(db, {
+        payment_mode: source?.type === 'cash' || source?.type === 'card' ? source.type : 'other',
         id: opts.auto ? key : undefined, type: r.type, amount, category_id: r.category_id, account_id: r.account_id,
         date: paidAt, note: isEmi(r) ? `${r.title} · EMI ${number} of ${r.tenure_months}` : r.title,
         merchant: r.title, source: 'recurring', recurring_id: r.id, recurring_due: r.next_date,

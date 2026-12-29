@@ -41,12 +41,12 @@ const LOCAL_MONTH = `strftime('%Y-%m', t.date / 1000, 'unixepoch', 'localtime')`
 /* Accounts                                                             */
 /* ------------------------------------------------------------------ */
 
-/** Opening balance + every entry. */
+/** Balance as of the same instant as the card dashboard. Future entries stay in Activity. */
 const PLAIN_BALANCE_SQL = `
   a.opening_balance
-  + COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.account_id = a.id AND t.type = 'income'), 0)
-  - COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.account_id = a.id AND t.type IN ('expense','transfer')), 0)
-  + COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.to_account_id = a.id AND t.type = 'transfer'), 0)`;
+  + COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.account_id = a.id AND t.type = 'income' AND t.date <= clock.cutoff), 0)
+  - COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.account_id = a.id AND t.type IN ('expense','transfer') AND t.date <= clock.cutoff), 0)
+  + COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.to_account_id = a.id AND t.type = 'transfer' AND t.date <= clock.cutoff), 0)`;
 
 /**
  * Entries after the bank SMS balance; the SMS's own entry (even a hand-added one it was linked to) is already in it.
@@ -57,7 +57,7 @@ const PLAIN_BALANCE_SQL = `
  * `side` = which SMS of the entry is this account's: a transfer between own accounts has two (the debit SMS of the
  * "from" account, the credit SMS of the "to" one), and the "to" account's balance SMS may even come first.
  */
-const afterSms = (side: 'expense' | 'income') => `COALESCE(
+const afterSms = (side: 'expense' | 'income') => `t.date <= clock.cutoff AND COALESCE(
     (SELECT MAX(s.date) FROM sms_messages s WHERE s.txn_id = t.id AND json_extract(s.parsed, '$.type') = '${side}'),
     (SELECT s.date FROM sms_messages s WHERE t.sms_hash IS NOT NULL AND s.id = t.sms_hash),
     t.date) > a.sms_balance_at
@@ -72,16 +72,17 @@ const FOLLOWS_SMS = `a.balance_from_sms = 1 AND a.sms_balance IS NOT NULL AND a.
  * account before the app (or SMS the app never read) is counted, and older entries are not counted twice.
  */
 const BALANCE_SQL = `
-  CASE WHEN ${FOLLOWS_SMS} THEN
+  CASE WHEN ${FOLLOWS_SMS} AND a.sms_balance_at <= clock.cutoff THEN
     a.sms_balance
     + COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.account_id = a.id AND t.type = 'income' AND ${afterSms('income')}), 0)
     - COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.account_id = a.id AND t.type IN ('expense','transfer') AND ${afterSms('expense')}), 0)
     + COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.to_account_id = a.id AND t.type = 'transfer' AND ${afterSms('income')}), 0)
   ELSE ${PLAIN_BALANCE_SQL} END`;
 
-export async function listAccounts(db: SQLiteDatabase, includeArchived = false): Promise<AccountWithBalance[]> {
+export async function listAccounts(db: SQLiteDatabase, includeArchived = false, asOf = Date.now()): Promise<AccountWithBalance[]> {
   return db.getAllAsync<AccountWithBalance>(
-    `SELECT a.*, (${BALANCE_SQL}) AS balance FROM accounts a ${includeArchived ? '' : 'WHERE a.archived = 0'} ORDER BY a.archived, a.sort, a.created_at`,
+    `SELECT a.*, (${BALANCE_SQL}) AS balance FROM accounts a CROSS JOIN (SELECT ? AS cutoff) clock
+     ${includeArchived ? '' : 'WHERE a.archived = 0'} ORDER BY a.archived, a.sort, a.created_at`, [asOf],
   );
 }
 
@@ -209,7 +210,9 @@ export const followsSmsBalance = (a: Pick<Account, 'balance_from_sms' | 'sms_bal
  */
 export async function setBalanceFromSms(db: SQLiteDatabase, id: string, on: boolean) {
   if (!on) {
-    const r = await db.getFirstAsync<{ shown: number; plain: number }>(`SELECT (${BALANCE_SQL}) AS shown, (${PLAIN_BALANCE_SQL}) AS plain FROM accounts a WHERE a.id = ?`, [id]);
+    const r = await db.getFirstAsync<{ shown: number; plain: number }>(
+      `SELECT (${BALANCE_SQL}) AS shown, (${PLAIN_BALANCE_SQL}) AS plain FROM accounts a CROSS JOIN (SELECT ? AS cutoff) clock WHERE a.id = ?`,
+      [Date.now(), id]);
     if (r) await db.runAsync('UPDATE accounts SET opening_balance = opening_balance + ? WHERE id = ?', [roundMoney(r.shown - r.plain), id]);
   }
   await db.runAsync('UPDATE accounts SET balance_from_sms = ? WHERE id = ?', [on ? 1 : 0, id]);
@@ -374,6 +377,7 @@ export type TxnInput = {
   note?: string | null;
   merchant?: string | null;
   payment_mode?: PaymentMode;
+  cash_review_mode?: PaymentMode | null;
   source?: TxnSource;
   sms_hash?: string | null;
   tags?: string | null;
@@ -393,12 +397,12 @@ export async function saveTxn(db: SQLiteDatabase, t: TxnInput, opts: { silent?: 
     }
   }
   await db.runAsync(
-    `INSERT INTO transactions (id, type, amount, category_id, account_id, to_account_id, date, note, merchant, payment_mode, source, sms_hash, tags, created_at, updated_at, recurring_id, recurring_due)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `INSERT INTO transactions (id, type, amount, category_id, account_id, to_account_id, date, note, merchant, payment_mode, source, sms_hash, tags, created_at, updated_at, recurring_id, recurring_due, cash_review_mode)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
      ON CONFLICT(id) DO UPDATE SET type=excluded.type, amount=excluded.amount, category_id=excluded.category_id,
        account_id=excluded.account_id, to_account_id=excluded.to_account_id, date=excluded.date, note=excluded.note,
        merchant=excluded.merchant, payment_mode=excluded.payment_mode, tags=excluded.tags, updated_at=excluded.updated_at,
-       recurring_id=COALESCE(excluded.recurring_id, recurring_id)`,
+       recurring_id=COALESCE(excluded.recurring_id, recurring_id), cash_review_mode=excluded.cash_review_mode`,
     [
       id,
       t.type,
@@ -417,6 +421,7 @@ export async function saveTxn(db: SQLiteDatabase, t: TxnInput, opts: { silent?: 
       now,
       t.recurring_id ?? null,
       t.recurring_due ?? null,
+      t.cash_review_mode ?? null,
     ],
   );
   if (!opts.silent) bumpData();
@@ -521,11 +526,11 @@ export async function findSmsMatches(
          OR (? = 'expense' AND type = 'transfer' AND lending_id IS NOT NULL AND account_id IS NOT NULL)
          OR (? = 'income' AND type = 'transfer' AND lending_id IS NOT NULL AND account_id IS NULL))
        AND date BETWEEN ? AND ?
-       AND payment_mode != 'cash'
+       AND (payment_mode != 'cash' OR (cash_review_mode IS NOT NULL AND ? IS NOT NULL))
        AND (? IS NULL OR COALESCE(account_id, to_account_id) IS NULL OR COALESCE(account_id, to_account_id) = ?
          OR (lending_id IS NULL AND account_id IN (SELECT id FROM accounts WHERE type = 'cash')))
      ORDER BY ABS(date - ?) LIMIT 5`,
-    [Math.abs(m.amount), m.type, m.type, m.type, m.date - SMS_MATCH_WINDOW_MS, m.date + SMS_MATCH_WINDOW_MS, acc, acc, m.date],
+    [Math.abs(m.amount), m.type, m.type, m.type, m.date - SMS_MATCH_WINDOW_MS, m.date + SMS_MATCH_WINDOW_MS, acc, acc, acc, m.date],
   );
 }
 
@@ -545,11 +550,13 @@ export async function linkSmsToTxn(
        account_id = CASE
          WHEN type = 'transfer' AND lending_id IS NOT NULL THEN account_id
          -- paid by UPI / card but saved on the default Cash account: the bank SMS shows where it really went
-         WHEN account_id IN (SELECT id FROM accounts WHERE type = 'cash') AND payment_mode != 'cash' THEN COALESCE(?, account_id)
+         WHEN account_id IN (SELECT id FROM accounts WHERE type = 'cash') AND (payment_mode != 'cash' OR cash_review_mode IS NOT NULL) THEN COALESCE(?, account_id)
          ELSE COALESCE(account_id, ?) END,
        merchant = CASE WHEN lending_id IS NOT NULL THEN merchant ELSE COALESCE(NULLIF(merchant, ''), ?) END,
        category_id = CASE WHEN type = 'transfer' THEN category_id ELSE COALESCE(category_id, ?) END,
-       payment_mode = CASE WHEN payment_mode = 'other' AND ? IS NOT NULL THEN ? ELSE payment_mode END,
+       payment_mode = CASE WHEN cash_review_mode IS NOT NULL THEN COALESCE(NULLIF(?, 'other'), NULLIF(cash_review_mode, 'unknown'), 'other')
+         WHEN payment_mode = 'other' THEN COALESCE(?, payment_mode) ELSE payment_mode END,
+       cash_review_mode = NULL,
        updated_at = ?
      WHERE id = ? AND sms_hash IS NULL`,
     [smsHash, fill.account_id ?? null, fill.account_id ?? null, fill.merchant?.trim() || null, fill.category_id ?? null, fill.payment_mode ?? null, fill.payment_mode ?? null, Date.now(), txnId],
@@ -571,7 +578,7 @@ export async function duplicateTxn(db: SQLiteDatabase, id: string) {
   const t = await getTxn(db, id);
   if (!t) return;
   if (t.recurring_id || t.lending_id || t.id.startsWith('pocket-')) return;
-  await saveTxn(db, { ...t, id: undefined, date: Date.now(), source: 'manual', sms_hash: null });
+  await saveTxn(db, { ...t, id: undefined, date: Date.now(), source: 'manual', sms_hash: null, cash_review_mode: null });
 }
 
 /* ------------------------------------------------------------------ */
@@ -922,7 +929,7 @@ export async function recategorizeMerchant(db: SQLiteDatabase, merchant: string,
 const BACKUP_TABLES = ['accounts', 'categories', 'transactions', 'budgets', 'recurring', 'merchant_rules', 'goals', 'lendings', 'pocket', 'sync_tombstones', 'card_events', 'settings'] as const;
 
 /** Settings that belong to this phone / login, never taken from (or put in) a backup. */
-const DEVICE_SETTINGS = ['authUser', 'authSkipped', 'driveLastBackup', 'driveSeenModified', 'driveAskedFor', 'smsLastScan', 'reminderNotificationId', 'appLock', 'sheetLastSync', 'sheetLastStatus', 'sheetLastOk'];
+const DEVICE_SETTINGS = ['localOwnerId', 'authUser', 'authSkipped', 'driveLastBackup', 'driveSeenModified', 'driveAskedFor', 'smsLastScan', 'reminderNotificationId', 'appLock', 'sheetLastSync', 'sheetLastStatus', 'sheetLastOk'];
 const DEVICE_IN = DEVICE_SETTINGS.map(() => '?').join(',');
 
 export async function exportAll(db: SQLiteDatabase) {
@@ -1027,7 +1034,7 @@ export async function importAll(db: SQLiteDatabase, backup: { app?: string; vers
       await db.runAsync('DELETE FROM sms_messages WHERE txn_id IS NULL OR txn_id NOT IN (SELECT id FROM transactions)');
     }
     // A backup may predate v18. Restore the SMS links before checking which entries are manual.
-    await repairCashPaymentModes(db);
+    await repairCashPaymentModes(db, backup.data!.transactions.some(t => !('cash_review_mode' in t)));
     const cur = await db.getFirstAsync<{ value: string | null }>("SELECT value FROM settings WHERE key = 'smsLastScan'");
     const scan = smsScanAfterRestore(Number(cur?.value ?? 0) || 0, Number(backup.exportedAt));
     await db.runAsync("INSERT INTO settings (key, value) VALUES ('smsLastScan', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [JSON.stringify(scan)]);
@@ -1651,7 +1658,9 @@ export async function findTransferForSms(db: SQLiteDatabase, m: { type: TxnType;
   return db.getFirstAsync<Transaction>(
     `SELECT t.* FROM transactions t
      WHERE t.type = 'transfer' AND t.lending_id IS NULL AND ABS(t.amount - ?) < 0.005 AND t.date BETWEEN ? AND ? AND ${side} = ?
-       AND (? = 'income' OR t.sms_hash IS NULL)
+       AND (? = 'income' OR t.sms_hash IS NULL OR EXISTS (
+         SELECT 1 FROM sms_messages incoming WHERE incoming.id = t.sms_hash AND incoming.txn_id = t.id
+           AND json_extract(incoming.parsed, '$.type') = 'income'))
        AND NOT EXISTS (SELECT 1 FROM sms_messages s WHERE s.txn_id = t.id AND json_extract(s.parsed, '$.type') = ?)
      ORDER BY ABS(t.date - ?) LIMIT 1`,
     [Math.abs(m.amount), m.date - SMS_MATCH_WINDOW_MS, m.date + SMS_MATCH_WINDOW_MS, m.account_id, m.type, m.type, m.date],

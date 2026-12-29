@@ -259,34 +259,46 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
   const lendAccount = lendMode && noteOnly && !id ? null : accountId;
   const accName = (aid: string | null) => data?.accs.find((a) => a.id === aid)?.name;
 
-  /** Saves it on Money reminders; `fromTxn` = an entry that a bank SMS already added, which becomes this reminder. */
-  const saveLend = async (another: boolean, checked = false, fromTxn?: Transaction) => {
+  // Take the lock synchronously, before the first SMS lookup. Alert actions re-enter it.
+  const withSaveLock = async (work: () => Promise<void>) => {
     if (busy.current) return;
-    const person = merchant.trim();
-    if (!amount || amount <= 0) return toast('Enter a valid amount', 'error');
-    if (!person) return toast('Who did you give the money to?', 'error');
-    if (remind && isPast(remindAt)) return toast('Pick a reminder time in the future', 'error');
-    // the bank SMS of this payment may have added it as an expense already: use that entry, do not count it twice
-    const bankAcc = data?.accs.find((a) => a.id === lendAccount);
-    if (!id && !checked) {
-      const twin = (await findLendTwins(db, { person, amount, date, namedOnly: !bankAcc || bankAcc.type === 'cash' }))[0];
-      if (twin) {
-        Alert.alert(
-          'Already added from SMS?',
-          `A bank SMS already added ${fmt(amount)}${twin.merchant ? ` · ${twin.merchant}` : ''} on ${dayjs(twin.date).format('D MMM, h:mm A')}. Make that entry this money reminder?`,
-          [
-            { text: 'Cancel', style: 'cancel' },
-            { text: 'Add new', onPress: () => saveLend(another, true) },
-            { text: 'Use that entry', onPress: () => saveLend(another, true, twin) },
-          ],
-        );
-        return;
-      }
-    }
-    const src = fromTxn ?? (id ? original : null);
     busy.current = true;
     setSaving(true);
     try {
+      await work();
+    } catch (e) {
+      toast(`Could not save: ${(e as Error).message}`, 'error');
+    } finally {
+      busy.current = false;
+      setSaving(false);
+    }
+  };
+
+  /** Saves it on Money reminders; `fromTxn` = an entry that a bank SMS already added, which becomes this reminder. */
+  const saveLend = (another: boolean, checked = false, fromTxn?: Transaction) =>
+    withSaveLock(async () => {
+      const person = merchant.trim();
+      if (!amount || amount <= 0) return toast('Enter a valid amount', 'error');
+      if (!person) return toast('Who did you give the money to?', 'error');
+      if (remind && isPast(remindAt)) return toast('Pick a reminder time in the future', 'error');
+      // the bank SMS of this payment may have added it as an expense already: use that entry, do not count it twice
+      const bankAcc = data?.accs.find((a) => a.id === lendAccount);
+      if (!id && !checked) {
+        const twin = (await findLendTwins(db, { person, amount, date, namedOnly: !bankAcc || bankAcc.type === 'cash' }))[0];
+        if (twin) {
+          Alert.alert(
+            'Already added from SMS?',
+            `A bank SMS already added ${fmt(amount)}${twin.merchant ? ` · ${twin.merchant}` : ''} on ${dayjs(twin.date).format('D MMM, h:mm A')}. Make that entry this money reminder?`,
+            [
+              { text: 'Cancel', style: 'cancel' },
+              { text: 'Add new', onPress: () => saveLend(another, true) },
+              { text: 'Use that entry', onPress: () => saveLend(another, true, twin) },
+            ],
+          );
+          return;
+        }
+      }
+      const src = fromTxn ?? (id ? original : null);
       const lid = await saveLending(db, {
         person,
         amount,
@@ -311,66 +323,61 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
         setMerchant('');
         setNote('');
       } else close();
-    } catch (e) {
-      toast(`Could not save: ${(e as Error).message}`, 'error');
-    } finally {
-      busy.current = false;
-      setSaving(false);
-    }
-  };
+    });
 
-  const save = async (another = false, checked = false) => {
+  const save = (another = false, checked = false): Promise<void> => {
     if (lendMode) return saveLend(another);
-    if (busy.current) return;
-    if (!amount || amount <= 0) return toast('Enter a valid amount', 'error');
-    if (pendingId && (!pending || !data?.accs.some(a => a.id === accountId))) return toast('Choose an account', 'error');
-    if (fromCard && !from) return toast('Choose an active source account', 'error');
-    if (bankTransfer && to?.type !== 'bank') return toast('Choose a bank account', 'error');
-    if (type !== 'transfer' && !categoryId) return toast('Pick a category', 'error');
-    if (type === 'transfer' && (!accountId || !toAccountId || accountId === toAccountId)) return toast('Pick two different accounts', 'error');
-    // A transfer between your own accounts whose bank SMS already added it as an expense / income: make those
-    // entries this transfer, or the money is counted twice.
-    if (!id && !pendingId && !checked && type === 'transfer' && accountId && toAccountId) {
-      const tw = await findTransferTwins(db, { amount, date, from: accountId, to: toAccountId });
-      if (tw.out || tw.in) {
-        const parts = [tw.out ? `${fmt(amount)} out of ${accName(accountId) ?? 'the account'}` : null, tw.in ? `${fmt(amount)} into ${accName(toAccountId) ?? 'the account'}` : null].filter(Boolean);
-        Alert.alert('Already added from SMS?', `Bank SMS already added ${parts.join(' and ')}. Make ${tw.out && tw.in ? 'them' : 'it'} this transfer?`, [
-          { text: 'Cancel', style: 'cancel' },
-          { text: 'Add new', onPress: () => save(another, true) },
-          {
-            text: tw.out && tw.in ? 'Use those entries' : 'Use that entry',
-            onPress: async () => {
-              const keep = await smsEntriesToTransfer(db, { outId: tw.out?.id, inId: tw.in?.id, from: accountId, to: toAccountId, note });
-              // bills / receipts picked on this form go with that transfer
-              if (keep) await commitFiles(keep).catch((e) => toast(`Saved, but a bill could not be kept: ${(e as Error).message}`, 'error'));
-              toast('Transfer saved from the bank SMS entries');
-              if (!another) close();
-            },
-          },
-        ]);
-        return;
-      }
-    }
-    // A new entry that a bank SMS already added? Ask before adding it twice.
-    if (!id && !pendingId && !checked && type !== 'transfer' && mode !== 'cash') {
-      const twins = await findSmsTwins(db, { type, amount, date });
-      const twin = twins[0];
-      if (twin) {
-        Alert.alert(
-          'Already added from SMS?',
-          `A bank SMS already added ${fmt(amount)}${twin.merchant ? ` · ${twin.merchant}` : ''} on ${dayjs(twin.date).format('D MMM, h:mm A')}. Add this one too?`,
-          [
+    return withSaveLock(async () => {
+      if (!amount || amount <= 0) return toast('Enter a valid amount', 'error');
+      if (pendingId && (!pending || !data?.accs.some(a => a.id === accountId))) return toast('Choose an account', 'error');
+      if (fromCard && !from) return toast('Choose an active source account', 'error');
+      if (bankTransfer && to?.type !== 'bank') return toast('Choose a bank account', 'error');
+      if (type !== 'transfer' && !categoryId) return toast('Pick a category', 'error');
+      if (type === 'transfer' && (!accountId || !toAccountId || accountId === toAccountId)) return toast('Pick two different accounts', 'error');
+      // A transfer between your own accounts whose bank SMS already added it as an expense / income: make those
+      // entries this transfer, or the money is counted twice.
+      if (!id && !pendingId && !checked && type === 'transfer' && accountId && toAccountId) {
+        const tw = await findTransferTwins(db, { amount, date, from: accountId, to: toAccountId });
+        if (tw.out || tw.in) {
+          const parts = [tw.out ? `${fmt(amount)} out of ${accName(accountId) ?? 'the account'}` : null, tw.in ? `${fmt(amount)} into ${accName(toAccountId) ?? 'the account'}` : null].filter(Boolean);
+          Alert.alert('Already added from SMS?', `Bank SMS already added ${parts.join(' and ')}. Make ${tw.out && tw.in ? 'them' : 'it'} this transfer?`, [
             { text: 'Cancel', style: 'cancel' },
-            { text: 'Open that entry', onPress: () => router.replace({ pathname: '/transaction/[id]', params: { id: twin.id } }) },
-            { text: 'Add anyway', onPress: () => save(another, true) },
-          ],
-        );
-        return;
+            { text: 'Add new', onPress: () => save(another, true) },
+            {
+              text: tw.out && tw.in ? 'Use those entries' : 'Use that entry',
+              onPress: () => withSaveLock(async () => {
+                const keep = await smsEntriesToTransfer(db, { outId: tw.out?.id, inId: tw.in?.id, from: accountId, to: toAccountId, note });
+                // bills / receipts picked on this form go with that transfer
+                if (keep) await commitFiles(keep).catch((e) => toast(`Saved, but a bill could not be kept: ${(e as Error).message}`, 'error'));
+                toast('Transfer saved from the bank SMS entries');
+                if (another) {
+                  setAmountText('');
+                  setNote('');
+                  setTags('');
+                } else close();
+              }),
+            },
+          ]);
+          return;
+        }
       }
-    }
-    busy.current = true;
-    setSaving(true);
-    try {
+      // A new entry that a bank SMS already added? Ask before adding it twice.
+      if (!id && !pendingId && !checked && type !== 'transfer' && mode !== 'cash') {
+        const twins = await findSmsTwins(db, { type, amount, date });
+        const twin = twins[0];
+        if (twin) {
+          Alert.alert(
+            'Already added from SMS?',
+            `A bank SMS already added ${fmt(amount)}${twin.merchant ? ` · ${twin.merchant}` : ''} on ${dayjs(twin.date).format('D MMM, h:mm A')}. Add this one too?`,
+            [
+              { text: 'Cancel', style: 'cancel' },
+              { text: 'Open that entry', onPress: () => router.replace({ pathname: '/transaction/[id]', params: { id: twin.id } }) },
+              { text: 'Add anyway', onPress: () => save(another, true) },
+            ],
+          );
+          return;
+        }
+      }
       const values = {
         id,
         type,
@@ -412,12 +419,7 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
         setNote('');
         setTags('');
       } else close();
-    } catch (e) {
-      toast(`Could not save: ${(e as Error).message}`, 'error');
-    } finally {
-      busy.current = false;
-      setSaving(false);
-    }
+    });
   };
 
   const remove = () =>
@@ -658,7 +660,7 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
       ) : null}
 
       <Button title={id ? (lendMode ? 'Move to Money reminders' : 'Save changes') : 'Save'} icon="check" variant="gradient" loading={saving} onPress={() => save(false)} />
-      {!id && !pendingId ? <Button title="Save & add another" variant="secondary" onPress={() => save(true)} /> : null}
+      {!id && !pendingId ? <Button title="Save & add another" disabled={saving} variant="secondary" onPress={() => save(true)} /> : null}
       {id ? <Button title="Delete" icon="trash-can-outline" variant="danger" onPress={remove} /> : null}
       <Pressable onPress={close} style={{ alignItems: 'center', padding: 8 }}>
         <T v="label" color={t.textMuted}>

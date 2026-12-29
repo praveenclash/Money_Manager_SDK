@@ -275,7 +275,7 @@ export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: 
       // Already added by hand? Link the SMS to that entry instead of adding it twice.
       const matches = (await findSmsMatches(db, { type: kind, amount: t.amount, date: when, account_id: accountId }))
         .filter(m => !cardTo || m.to_account_id === cardTo);
-      if (autoAdd && matches.length === 1 && (cardTo || !merchantConflict(matches[0], t.merchant, sms.body))) {
+      if (autoAdd && matches.length === 1 && !matches[0].cash_review_mode && (cardTo || !merchantConflict(matches[0], t.merchant, sms.body))) {
         const m = matches[0];
         await linkSmsToTxn(db, m.id, id, { account_id: accountId, merchant: t.merchant, category_id: draft.category_id, payment_mode: t.mode });
         await insertSms(db, { id, sms_id: sms.id, address: sms.address, body: sms.body, date: when, status: 'imported', parsed: JSON.stringify({ ...draft, matched: true }), txn_id: m.id });
@@ -306,7 +306,9 @@ export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: 
         // A transfer between your own accounts typed by hand: this is its debit (from) or credit (to) SMS.
         const tr = accountId ? await findTransferForSms(db, { type, amount: t.amount, date: when, account_id: accountId }) : null;
         if (tr) {
-          if (type === 'expense') await linkSmsToTxn(db, tr.id, id);
+          // A transfer converted from an incoming SMS already owns that hash.
+          // Both sides are tracked independently by sms_messages.txn_id.
+          if (type === 'expense' && !tr.sms_hash) await linkSmsToTxn(db, tr.id, id);
           await insertSms(db, { id, sms_id: sms.id, address: sms.address, body: sms.body, date: when, status: 'imported', parsed: JSON.stringify({ ...draft, matched: true }), txn_id: tr.id });
           res.matched++;
           res.matchedTxns.push({ id: tr.id, amount: t.amount, type: 'transfer', merchant: tr.merchant ?? t.merchant });
@@ -411,7 +413,7 @@ export async function acceptPendingSms(
   if (!opts.addNew) {
     const matches = (await findSmsMatches(db, { type: draft.type, amount: draft.amount, date: draft.date, account_id: draft.account_id }))
       .filter(m => draft.type !== 'transfer' || draft.to_account_id === m.to_account_id);
-    if (matches.length > 1 || merchantConflict(matches[0], draft.merchant, pending.body)) {
+    if (matches.length > 1 || matches[0]?.cash_review_mode || merchantConflict(matches[0], draft.merchant, pending.body)) {
       // A matching manual entry may have appeared after this SMS first entered Review.
       const updated = { ...original, dupOf: matches.map(t => t.id) };
       await db.runAsync("UPDATE sms_messages SET parsed=? WHERE id=? AND status='pending'", [JSON.stringify(updated), msg.id]);
@@ -424,6 +426,21 @@ export async function acceptPendingSms(
       return { id, linked: true };
     }
     if (!matches.length) {
+      if (draft.account_id && draft.type !== 'transfer') {
+        const transfer = await findTransferForSms(db, { ...draft, account_id: draft.account_id });
+        if (transfer) {
+          await write(db, async () => {
+            await readPending(db, msg.id);
+            const current = await findTransferForSms(db, { ...draft, account_id: draft.account_id! });
+            if (current?.id !== transfer.id) throw new Error('Transfer changed. Review the SMS again.');
+            if (draft.type === 'expense' && !current.sms_hash) await linkSmsToTxn(db, current.id, msg.id);
+            await setSmsStatus(db, msg.id, 'imported', current.id);
+            await applyReviewedBalance(db, draft, msg.id);
+          });
+          bumpData();
+          return { id: transfer.id, linked: true };
+        }
+      }
       const lendRow = await findLendRowForSms(db, { type: draft.type, amount: draft.amount, date: draft.date, text: `${draft.merchant ?? ''} ${msg.body}` });
       if (lendRow) {
         await linkLendRowToSms(db, lendRow, msg.id, draft.account_id ?? null);

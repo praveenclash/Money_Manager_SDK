@@ -8,7 +8,7 @@ import { findTransferTwins, listAccounts, saveTxn, smsEntriesToTransfer } from '
 import { useTheme } from '@/theme';
 import { bumpData } from '@/store/dataVersion';
 import { ensureNotificationPermission } from '@/lib/notify';
-import { loadCards, parseLimit, saveCardSettings, saveCardEvent, type CardLedger, type CardEvent, type Statement } from '@/lib/creditCard';
+import { lastClosing, loadCards, parseLimit, saveCardSettings, saveCardEvent, saveOpeningBill, type CardLedger, type CardEvent, type Statement } from '@/lib/creditCard';
 import type { AccountType } from '@/db/types';
 import { transferMode } from '@/lib/format';
 import { CardAmounts } from '@/components/CardSummary';
@@ -16,7 +16,10 @@ import { DateTimeField, useMoney } from '@/components/finance';
 import { Button, Card, Chip, ChipRow, EmptyState, Input, Screen, SectionTitle, Sheet, SwitchRow, T, toast } from '@/components/ui';
 
 const dateText = (date: number) => dayjs(date).format('D MMM YYYY');
+// clock for the settings hint (not read during a pure calculation)
+const nowMs = () => Date.now();
 const number = (value: string) => Number(value.replace(/,/g, '').trim());
+const paymentDateAllowed = (date: number) => Number.isFinite(date) && date <= Date.now();
 
 export default function CreditCards() {
   const params = useLocalSearchParams<{ id?: string }>();
@@ -47,17 +50,18 @@ function Details({ ledger: l, sources }: { ledger: CardLedger; sources: { id: st
   const { fmt } = useMoney();
   const { card } = l;
   const [sheet, show] = useState<'settings' | 'payment' | 'statement' | null>(null);
-  const [settings, set] = useState({ day: '', due: '', limit: '', alerts: false });
+  const [settings, set] = useState({ day: '', due: '', limit: '', alerts: false, billed: '' });
   const [amount, setAmount] = useState('');
   const [source, setSource] = useState('');
   const [date, setDate] = useState(0);
   const [minimum, setMinimum] = useState('');
   const [bill, setBill] = useState<Statement>();
   const [busy, setBusy] = useState(false);
+  const saving = React.useRef(false);
   const [count, setCount] = useState(6);
   const [tab, setTab] = useState<'Statements' | 'Transactions' | 'Payments'>('Statements');
   const openSettings = () => {
-    set({ day: String(card.statement_day ?? 7), due: String(card.payment_day ?? 27), limit: String(card.credit_limit ?? ''), alerts: !!card.card_alerts });
+    set({ day: String(card.statement_day ?? 7), due: String(card.payment_day ?? 27), limit: String(card.credit_limit ?? ''), alerts: !!card.card_alerts, billed: '' });
     show('settings');
   };
   const pay = (receipt?: CardEvent) => {
@@ -73,19 +77,24 @@ function Details({ ledger: l, sources }: { ledger: CardLedger; sources: { id: st
     setBill(s);
     show('statement');
   };
-  const run = async (fn: () => Promise<void>) => {
-    if (busy) return;
+  const run = async (fn: () => Promise<void | false>) => {
+    if (saving.current) return;
+    saving.current = true;
     setBusy(true);
-    try { await fn(); show(null); }
+    try { if (await fn() !== false) show(null); }
     catch (error) { toast((error as Error).message, 'error'); }
-    finally { setBusy(false); }
+    finally { saving.current = false; setBusy(false); }
   };
   const save = async () => {
     if (sheet === 'settings') {
       const limit = settings.limit.trim() ? parseLimit(settings.limit) : 0;
       if (limit == null || (settings.limit.trim() && limit === 0)) throw new Error('Enter a positive credit limit or leave it blank');
       if (settings.alerts && !(await ensureNotificationPermission())) throw new Error('Allow notifications or turn off reminders');
+      const billed = settings.billed.trim() ? number(settings.billed) : 0;
+      if (settings.billed.trim() && (!Number.isFinite(billed) || billed < 0 || billed > l.liability + 0.005)) throw new Error('Last bill: enter an amount up to what the card owes');
       await saveCardSettings(db, card.id, number(settings.day), number(settings.due), limit, settings.alerts);
+      // the latest statement, not paid yet when the card was added: due on the due day, not unbilled
+      if (billed > 0) await saveOpeningBill(db, { id: card.id, statement_day: number(settings.day), payment_day: number(settings.due) }, billed);
       return;
     }
     const value = number(amount);
@@ -99,17 +108,17 @@ function Details({ ledger: l, sources }: { ledger: CardLedger; sources: { id: st
       return;
     }
     if (!source || !sources.some(a => a.id === source)) throw new Error('Choose the account you paid from');
-    if (value < 0.01 || date > Date.now()) throw new Error('Check payment amount and date');
+    if (value < 0.01 || !paymentDateAllowed(date)) throw new Error('Check payment amount and date');
     await saveTxn(db, { type: 'transfer', amount: value, account_id: source, to_account_id: card.id, date,
       payment_mode: transferMode(sources.find(a => a.id === source)?.type), merchant: 'Credit card payment', note: card.name });
     toast('Payment recorded');
   };
-  const submit = async () => {
+  const submit = async (): Promise<void | false> => {
     if (sheet === 'payment' && l.history.some(r => r.to_account_id === card.id && r.account_id === source && r.amount === number(amount) && Math.abs(r.date - date) <= 2 * 86400000)) {
       Alert.alert('Similar payment found', 'A payment for this amount already exists nearby. Did you make another payment?', [
         { text: 'Cancel' }, { text: 'Record another', onPress: () => run(save) },
       ]);
-      return;
+      return false;
     }
     if (sheet === 'payment' && source && number(amount) > 0) {
       const { out } = await findTransferTwins(db, { amount: number(amount), date, from: source, to: card.id });
@@ -120,10 +129,10 @@ function Details({ ledger: l, sources }: { ledger: CardLedger; sources: { id: st
             await smsEntriesToTransfer(db, { outId: out.id, from: source, to: card.id, note: 'Credit card payment' });
           }) },
         ]);
-        return;
+        return false;
       }
     }
-    await run(save);
+    await save();
   };
   const adjust = (s: Statement, diff: number) => {
     Alert.alert('Adjust card balance?', `This will ${diff > 0 ? 'increase' : 'decrease'} the debt recorded in Accounts by ${fmt(Math.abs(diff))} on ${dateText(s.close)}. Check for missing purchases or payments first. This adjustment excludes income and expenses.`, [
@@ -204,6 +213,8 @@ function Details({ ledger: l, sources }: { ledger: CardLedger; sources: { id: st
         <Input label="Statement day (1–31)" keyboardType="number-pad" value={settings.day} onChangeText={day => set({ ...settings, day })} />
         <Input label="Due day (1–31)" keyboardType="number-pad" value={settings.due} onChangeText={due => set({ ...settings, due })} />
         <T v="tiny">The closing day is included. Short months use the last day. Changing dates recalculates past cycles.</T>
+        <Input label="Last bill not paid yet (optional)" keyboardType="decimal-pad" value={settings.billed} onChangeText={billed => set({ ...settings, billed })} placeholder="e.g. 25000" />
+        <T v="tiny">{`The amount on your ${dateText(lastClosing(nowMs(), number(settings.day) || 7))} statement that is still to pay (part of what the card owes). It becomes due on the due day, so reminders come on time. A statement SMS from the bank does this by itself.`}</T>
         <SwitchRow title="Payment reminders" icon="bell-outline" subtitle="7, 3 and 1 day before, due day and one day overdue at 10 AM" value={settings.alerts} onChange={alerts => set({ ...settings, alerts })} />
       </> : sheet ? <>
         {sheet === 'payment' ? <>
@@ -214,7 +225,7 @@ function Details({ ledger: l, sources }: { ledger: CardLedger; sources: { id: st
         <Input label={sheet === 'payment' ? 'Amount paid' : 'Bank statement total including prior dues'} value={amount} onChangeText={setAmount} keyboardType="decimal-pad" />
         <DateTimeField label={sheet === 'payment' ? 'Paid on' : 'Due date'} value={date} onChange={setDate} showTime={sheet === 'payment'} />
       </> : null}
-      <Button loading={busy} title="Save" onPress={() => submit().catch(e => toast(e.message, 'error'))} />
+      <Button loading={busy} title="Save" onPress={() => run(submit)} />
     </Sheet>
   </>;
 }

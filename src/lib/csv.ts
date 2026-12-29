@@ -250,6 +250,8 @@ export async function importTransactionRows(
 
   const accounts = await listAccounts(db, true);
   const accByName = new Map(accounts.map((a) => [a.name.toLowerCase(), a.id]));
+  const cashNames = new Set(accounts.filter(a => a.type === 'cash').map(a => a.name.toLowerCase()));
+  if (!accByName.has('cash')) cashNames.add('cash');
   const ambiguous = new Set(accounts.filter(a => accByName.get(a.name.toLowerCase()) !== a.id).map(a => a.name.toLowerCase()));
   const accountId = async (name: string) => {
     const k = name.trim().toLowerCase();
@@ -346,6 +348,8 @@ export async function importTransactionRows(
             continue;
           }
         }
+        const mode = MODE_MAP[(row[iMode] ?? '').trim().toLowerCase()] ?? 'other';
+        const fromCash = cashNames.has(from);
         const saved = await saveTxn(
           db,
           {
@@ -358,7 +362,8 @@ export async function importTransactionRows(
             to_account_id: type === 'transfer' && iToAcc >= 0 ? await accountId(row[iToAcc] ?? '') : null,
             merchant: iMerchant >= 0 ? row[iMerchant]?.slice(0, 60) : null,
             note: iNote >= 0 ? row[iNote] : null,
-            payment_mode: MODE_MAP[(row[iMode] ?? '').trim().toLowerCase()] ?? 'other',
+            payment_mode: fromCash ? 'cash' : mode,
+            cash_review_mode: fromCash && type !== 'transfer' && mode !== 'cash' && mode !== 'other' ? mode : null,
             source: opts.source ?? 'manual',
           },
           { silent: true },

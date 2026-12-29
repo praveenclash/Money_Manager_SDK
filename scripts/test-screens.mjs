@@ -8,6 +8,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import dayjs from 'dayjs';
 import * as format from '../src/lib/format.ts';
+import { evalAmount } from '../src/lib/calc.ts';
 import { billRemindAt, isPocketLoan } from '../src/db/repo.ts';
 import * as recurring from '../src/lib/recurring.ts';
 
@@ -27,7 +28,8 @@ function render(screen, options = {}) {
     loansSummary: bills => ({ count: bills.length, perMonth: 0, left: 0 }),
     defaultLendRemind: () => now, useLocalSearchParams: () => ({ entry: options.entry, id: options.card, ...options.params }),
     useLayoutWidth: () => [320, () => {}],
-    router: { push: route => routes.push(route) }, toast: () => {},
+    router: { push: route => routes.push(route), canGoBack: () => true, back: () => routes.push('back') }, toast: () => {},
+    evalAmount, saveAttachments: async () => 0, checkBudgetAlerts: async () => {}, buzz: { success() {} },
     useDbQuery: (query, deps, initial) => {
       queries.push({ query, deps });
       return { data: options.results?.[queries.length - 1] ?? options.data ?? initial };
@@ -43,7 +45,16 @@ function render(screen, options = {}) {
       return target[name];
     },
   });
-  const react = options.period || options.tab || options.devices ? {
+  // Replay state updates between two static renders so tests can fill and submit a form.
+  let slot = 0;
+  const react = options.formState ? {
+    ...React,
+    useState: initial => {
+      const i = slot++;
+      const [value] = React.useState(initial);
+      return [options.formState.has(i) ? options.formState.get(i) : value, next => options.formState.set(i, next)];
+    },
+  } : options.period || options.tab || options.devices ? {
     ...React,
     useState: initial => React.useState(() => {
       const value = typeof initial === 'function' ? initial() : initial;
@@ -279,6 +290,34 @@ test('Default cash transaction shows only Cash and the card shortcut selects the
   assert.equal(transfer.views.find(v => accs.some(a => a.name === v.label)).label, 'Platinum');
   assert.equal(transfer.views.filter(v => v.label === 'Savings').length, 2);
   assert.equal(transfer.views.filter(v => v.label === 'Pocket').length, 1);
+});
+
+test('Transfer Save and Save & add another share one lock before the SMS lookup', async () => {
+  const accs = [{ id: 'card', type: 'card', name: 'Platinum' }, { id: 'bank', type: 'bank', name: 'Savings' }];
+  const pending = Promise.withResolvers();
+  const writes = [];
+  let lookups = 0;
+  const options = {
+    results: [{ accs, cats: [], payees: [] }, []], formState: new Map(),
+    params: { type: 'transfer', fromCard: 'card' },
+    repo: {
+      findTransferTwins: () => { lookups++; return pending.promise; },
+      saveTxn: async (_, values) => { writes.push(values); return 'saved'; },
+    },
+  };
+  const initial = render('transaction/new', options);
+  initial.views.find(v => v.placeholder === '0').onChangeText('5000');
+  initial.views.filter(v => v.label === 'Savings').at(-1).onPress();
+  const { views, routes } = render('transaction/new', options);
+  const press = title => views.find(v => v.title === title).onPress();
+  const first = press('Save');
+  const second = press('Save');
+  const third = press('Save & add another');
+  pending.resolve({});
+  await Promise.all([first, second, third]);
+  assert.equal(lookups, 1);
+  assert.deepEqual(writes.map(v => [v.amount, v.account_id, v.to_account_id]), [[5000, 'card', 'bank']]);
+  assert.deepEqual(routes, ['back']);
 });
 
 test('Activity identifies a card-funded bank transfer and keeps a repayment distinct', () => {

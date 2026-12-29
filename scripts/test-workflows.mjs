@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import dayjs from 'dayjs';
 import { openTestDb } from './shims/test-db.ts';
+import { bindApprovedOwner, needsOwnerVerification } from '../src/db/localOwner.ts';
 import { migrateDb, SCHEMA_V1 } from '../src/db/schema.ts';
 import * as R from '../src/db/repo.ts';
 import * as S from '../src/lib/smsImport.ts';
@@ -16,7 +17,7 @@ import { refreshAll } from '../src/lib/refresh.ts';
 import { useSettings } from '../src/store/settings.ts';
 import { scheduled, sent, setPermission } from './shims/expo-notifications.mjs';
 import { syncCardAlerts } from '../src/lib/notify.ts';
-import { saveCardSettings, loadCards, initialCardBalance } from '../src/lib/creditCard.ts';
+import { saveCardSettings, loadCards, initialCardBalance, lastClosing, saveOpeningBill } from '../src/lib/creditCard.ts';
 import { activityTotals, currentBalances } from '../src/lib/activityReport.ts';
 
 async function fresh() {
@@ -111,8 +112,8 @@ test('v17 manual Cash expense is repaired once on startup, including reports and
   await db.execAsync('PRAGMA user_version = 17');
   await migrateDb(db);
   await migrateDb(db);
-  assert.equal((await db.getFirstAsync('PRAGMA user_version')).user_version, 18);
-  assert.deepEqual(await R.getTxn(db, id), { ...original, payment_mode: 'cash' });
+  assert.equal((await db.getFirstAsync('PRAGMA user_version')).user_version, 19);
+  assert.deepEqual(await R.getTxn(db, id), { ...original, payment_mode: 'cash', cash_review_mode: 'upi' });
   assert.deepEqual(await R.listAccounts(db), balances);
   assert.equal(balances.find(a => a.id === cash).balance, 880);
   assert.deepEqual(await R.paymentModeTotals(db, now - 1, now + 1), [{ payment_mode: 'cash', total: 120, count: 1 }]);
@@ -142,7 +143,8 @@ test('Upgrade and old backup restore fix only manual Cash sources without bank e
   const linked = await add({});
   await R.insertSms(db, { id: 'linked', address: 'BANK', body: '', date: now, status: 'imported', txn_id: linked });
   const old = await R.exportAll(db);
-  const expected = old.data.transactions.map(t => corrected.has(t.id) ? { ...t, payment_mode: 'cash' } : t);
+  const expected = old.data.transactions.map(t => corrected.has(t.id)
+    ? { ...t, payment_mode: 'cash', cash_review_mode: t.type === 'transfer' ? null : t.payment_mode } : t);
   await db.execAsync('PRAGMA user_version = 17');
   await migrateDb(db);
   assert.deepEqual((await R.exportAll(db)).data.transactions, expected);
@@ -150,6 +152,164 @@ test('Upgrade and old backup restore fix only manual Cash sources without bank e
   assert.deepEqual((await R.exportAll(db)).data.transactions, expected);
   await R.importAll(db, await R.exportAll(db));
   assert.deepEqual((await R.exportAll(db)).data.transactions, expected);
+});
+
+test('A late debit after Cash repair waits for review, including v18 with the original mode lost', async () => {
+  for (const version of [17, 18]) {
+    const db = await fresh();
+    const cash = (await R.listAccounts(db)).find(a => a.type === 'cash').id;
+    const bank = await account(db);
+    const id = await R.saveTxn(db, { account_id: cash, date: now, type: 'expense', amount: 2000,
+      payment_mode: version === 17 ? 'upi' : 'cash', merchant: 'Ravi' });
+    await db.execAsync('ALTER TABLE transactions DROP COLUMN cash_review_mode; PRAGMA user_version=' + version);
+    await migrateDb(db);
+    await R.importAll(db, await R.exportAll(db));
+    const result = await S.processSmsBatch(db, [debit], { autoImport: true });
+    assert.deepEqual([result.added, result.matched, result.pending], [0, 0, 1]);
+    const pending = await R.listSms(db, ['pending']);
+    assert.deepEqual(JSON.parse(pending[0].parsed).dupOf, [id]);
+    assert.equal((await S.acceptAllPending(db, pending)).skipped, 1);
+    assert.equal((await R.getTxn(db, id)).account_id, cash);
+    await S.linkPendingSms(db, pending[0], id);
+    const rows = await R.listTxns(db);
+    assert.deepEqual([rows.length, rows[0].account_id, rows[0].payment_mode, rows[0].cash_review_mode], [1, bank, 'upi', null]);
+    assert.equal((await S.processSmsBatch(db, [debit])).duplicates, 1);
+  }
+});
+
+test('Card transfer links both SMS in either order, including delayed Review and repeated scans', async () => {
+  for (const incomingFirst of [true, false]) for (const autoImport of [true, false]) {
+    const db = await fresh();
+    const bank = await account(db);
+    const card = await R.saveAccount(db, { name: 'ICICI', type: 'card', last4: '5566', credit_limit: 50000 });
+    const incoming = { id: 'in', address: 'JK-IOBCHN-S', body: 'Rs.300.00 Credited to SB-xxx0327 AcBal:1111.00 CLRBal: 1122.80 [NEFT-UTIB-AXISCN1575357793-TRF-/CUST/ SWI ] ERAL on 22-12-2026 21:31:56.IOB.', date: now };
+    const outgoing = { id: 'out', address: 'AX-ICICIT-S', body: 'INR 300.00 spent using ICICI Bank Card XX5566 on 20-Dec-26 on WALLET. Avl Limit: INR 48,501.00.', date: now + 1000 };
+    const pair = incomingFirst ? [incoming, outgoing] : [outgoing, incoming];
+    await S.processSmsBatch(db, [pair[0]], { autoImport: true });
+    const twins = await R.findTransferTwins(db, { from: card, to: bank, amount: 300, date: now });
+    const keep = await R.smsEntriesToTransfer(db, { from: card, to: bank, inId: twins.in?.id, outId: twins.out?.id });
+    const result = await S.processSmsBatch(db, [pair[1]], { autoImport });
+    if (!autoImport) await S.acceptPendingSms(db, (await R.listSms(db, ['pending']))[0]);
+    else assert.equal(result.matched, 1);
+    assert.deepEqual((await R.listSms(db, ['imported'])).map(m => m.txn_id), [keep, keep]);
+    assert.equal((await S.processSmsBatch(db, pair)).duplicates, 2);
+    assert.deepEqual((await R.listTxns(db)).map(t => t.type), ['transfer']);
+    assert.equal((await loadCards(db))[0].liability, 300);
+  }
+});
+
+test('Opening snapshot allocates billed credit to the issuer due date, leaving new charges unbilled', async () => {
+  const db = await fresh();
+  const created = dayjs('2026-12-21T12:00').valueOf();
+  const card = await R.saveAccount(db, { name: 'Card', type: 'card', created_at: created, last4: '5566',
+    opening_balance: -25000, credit_limit: 100000 });
+  await saveCardSettings(db, card, 7, 27, 100000, true);
+  const sms = { id: 'bill', address: 'AD-ICICIT-S', date: dayjs('2026-12-07').valueOf(),
+    body: 'Your ICICI Credit Card XX5566 statement has been generated. Total amount due Rs.25,000. Minimum due Rs.1,000. Due date 27-Dec-2026.' };
+  await S.processSmsBatch(db, [sms]);
+  await R.saveTxn(db, { account_id: card, amount: 500, date: created, type: 'expense' });
+  const [ledger] = await loadCards(db, created);
+  assert.deepEqual([ledger.payable, ledger.unbilled, ledger.available], [25000, 500, 74500]);
+  await syncCardAlerts(db, created);
+  assert.ok([...scheduled].some(([key, item]) => key.startsWith('card:' + card + ':') && dayjs(item.trigger.date).format('YYYY-MM-DD') === '2026-12-27'));
+  const bank = await account(db);
+  await R.saveTxn(db, { account_id: bank, to_account_id: card, type: 'transfer', amount: 5000, date: created + 1000 });
+  const [late] = await loadCards(db, dayjs('2026-12-29').valueOf());
+  assert.deepEqual([late.overdue, late.unbilled, late.liability], [20000, 500, 20500]);
+});
+
+test('Card added after an unpaid statement: the bill typed in setup is due on the due day, not unbilled', async () => {
+  const db = await fresh();
+  const created = dayjs('2026-12-21T12:00').valueOf();
+  assert.deepEqual([lastClosing(created, 7), lastClosing(dayjs('2026-12-05T12:00').valueOf(), 7), lastClosing(dayjs('2027-03-15').valueOf(), 31)].map((d) => dayjs(d).format('YYYY-MM-DD')), ['2026-12-07', '2026-11-07', '2027-02-28']);
+  const card = await R.saveAccount(db, { name: 'Card', type: 'card', created_at: created, opening_balance: -25000, credit_limit: 100000 });
+  await saveCardSettings(db, card, 7, 27, 100000, true);
+  const [before] = await loadCards(db, created);
+  assert.deepEqual([before.payable, before.unbilled], [0, 25000]);
+  await saveOpeningBill(db, { id: card, statement_day: 7, payment_day: 27 }, 25000, created);
+  await R.saveTxn(db, { account_id: card, amount: 500, date: created, type: 'expense' });
+  const [ledger] = await loadCards(db, created);
+  assert.deepEqual([ledger.payable, ledger.unbilled, ledger.available, ledger.liability], [25000, 500, 74500, 25500]);
+  await syncCardAlerts(db, created);
+  assert.ok([...scheduled].some(([key, item]) => key.startsWith('card:' + card + ':') && dayjs(item.trigger.date).format('YYYY-MM-DD') === '2026-12-27'));
+  const [late] = await loadCards(db, dayjs('2026-12-29').valueOf());
+  assert.deepEqual([late.overdue, late.unbilled, late.liability], [25000, 500, 25500]);
+});
+
+test('Future card transfers show in Activity but affect both account balances only when due', async () => {
+  const db = await fresh();
+  const card = await R.saveAccount(db, { name: 'Card', type: 'card', credit_limit: 50000 });
+  const bank = await account(db);
+  const due = Date.now() + 86400000;
+  await R.saveTxn(db, { type: 'transfer', amount: 5000, date: due, account_id: card, to_account_id: bank });
+  const balances = async at => {
+    const all = await R.listAccounts(db, false, at);
+    return [all.find(a => a.id === card).balance, all.find(a => a.id === bank).balance, (await loadCards(db, at))[0].available];
+  };
+  assert.equal((await R.listTxns(db)).length, 1);
+  assert.deepEqual(await balances(due - 1), [0, 0, 50000]);
+  assert.deepEqual(await balances(due), [-5000, 5000, 45000]);
+  await R.updateAccountSmsBalance(db, bank, 800, now, 'prior');
+  assert.deepEqual(await balances(due - 1), [0, 800, 50000]);
+  assert.deepEqual(await balances(due), [-5000, 5800, 45000]);
+});
+
+test('Cash and card EMI modes agree across posting, reports, CSV and legacy restore', async () => {
+  const db = await fresh();
+  for (const [type, amount] of [['cash', 500], ['card', 600]]) {
+    const account_id = await R.saveAccount(db, { name: type, type });
+    const id = await B.saveBill(db, { ...loan, amount, account_id });
+    await B.markRecurringPaid(db, (await R.listRecurring(db)).find(b => b.id === id), now);
+  }
+  const check = async () => {
+    assert.deepEqual((await R.listTxns(db)).map(t => t.payment_mode).sort(), ['card','cash']);
+    assert.deepEqual((await C.transactionTable(db)).slice(1).map(r => r[9]).sort(), ['Card','Cash']);
+    assert.deepEqual((await R.paymentModeTotals(db, now - 1, now + 1)).map(m => m.payment_mode), ['card','cash']);
+  };
+  await check();
+  const backup = await R.exportAll(db);
+  for (const row of backup.data.transactions) row.payment_mode = 'other';
+  await R.importAll(db, backup);
+  await check();
+});
+
+test('CSV conflict uses the Cash account on import and keeps the original mode for later review', async () => {
+  const db = await fresh();
+  const csv = 'Date,Type,Amount,Account,Payment Mode\n2026-12-21,Expense,450,Cash,UPI';
+  assert.equal((await C.importTransactionsCsvText(db, csv)).added, 1);
+  const backup = await R.exportAll(db);
+  assert.equal(backup.data.transactions[0].payment_mode, 'cash');
+  assert.equal(backup.data.transactions[0].cash_review_mode, 'upi');
+  await R.importAll(db, backup);
+  assert.deepEqual((await R.exportAll(db)).data.transactions, backup.data.transactions);
+  assert.equal((await C.importTransactionsCsvText(db, csv)).existing, 1);
+});
+
+test('Local owner survives logout, restart and restore, stays out of exports and blocks other accounts', async () => {
+  const db = await fresh();
+  const settings = useSettings.getState();
+  const owner = { id: 'owner', email: 'first@example.org' };
+  await settings.set(db, 'authUser', owner);
+  await bindApprovedOwner(db, owner.id);
+  await R.saveTxn(db, { type: 'expense', date: now, amount: 120 });
+  const backup = await R.exportAll(db);
+  assert.ok(!backup.data.settings.some(s => s.key === 'localOwnerId'));
+  backup.data.settings.push({ key: 'localOwnerId', value: JSON.stringify('different') });
+  await R.importAll(db, backup);
+  await settings.set(db, 'authUser', null);
+  await settings.load(db);
+  await assert.rejects(settings.set(db, 'authUser', { id: 'different' }), /another Google account/);
+  assert.equal(useSettings.getState().authUser, null);
+  await settings.set(db, 'authUser', owner);
+  assert.equal((await R.listTxns(db))[0].amount, 120);
+  await R.resetAll(db);
+  await settings.load(db);
+  assert.equal(await needsOwnerVerification(db), false);
+  await R.saveTxn(db, { type: 'expense', date: now, amount: 50 });
+  assert.equal(await needsOwnerVerification(db), true);
+  await assert.rejects(settings.signIn(db, owner, false), /Unlock/);
+  await settings.signIn(db, owner, true);
+  await bindApprovedOwner(db, owner.id);
 });
 
 test('v16 missing card tables upgrades without losing existing cards or payments', async () => {
@@ -781,7 +941,7 @@ test('F37 restart a v1 upgrade after a partial column addition', async () => {
   await db.execAsync('PRAGMA user_version=1; ALTER TABLE accounts ADD COLUMN sort INTEGER NOT NULL DEFAULT 0;');
   await migrateDb(db);
   await migrateDb(db);
-  assert.equal((await db.getFirstAsync('PRAGMA user_version')).user_version, 18);
+  assert.equal((await db.getFirstAsync('PRAGMA user_version')).user_version, 19);
 });
 
 test('F38 and F39 guard withdrawal and show full notification scope', async () => {

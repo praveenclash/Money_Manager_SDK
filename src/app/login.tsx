@@ -7,7 +7,9 @@ import Svg, { Defs, RadialGradient, Rect, Stop } from 'react-native-svg';
 import { useSQLiteContext } from 'expo-sqlite';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSettings } from '@/store/settings';
-import { googleSignIn, googleUnavailableReason } from '@/lib/google';
+import { googleSignIn, googleSignOut, googleUnavailableReason } from '@/lib/google';
+import * as LocalAuthentication from 'expo-local-authentication';
+import { needsOwnerVerification } from '@/db/localOwner';
 import { Icon, toast } from '@/components/ui';
 
 const FEATURES = [
@@ -30,9 +32,20 @@ export default function Login() {
     try {
       const user = await googleSignIn();
       if (!user) return; // cancelled
-      await set(db, 'authUser', user);
+      try {
+        const legacy = await needsOwnerVerification(db);
+        if (legacy) {
+          const result = await LocalAuthentication.authenticateAsync({
+            promptMessage: 'Link existing records to ' + user.email,
+          });
+          if (!result.success) throw new Error('Set up or use your phone’s screen lock to link existing records. Your records have not changed.');
+        }
+        await useSettings.getState().signIn(db, user, legacy);
+      } catch (error) {
+        await googleSignOut();
+        throw error;
+      }
       await set(db, 'authSkipped', false);
-      if (!useSettings.getState().userName) await set(db, 'userName', user.givenName ?? user.name ?? '');
       toast(`Welcome, ${user.givenName ?? user.name ?? user.email}`);
     } catch (e) {
       setError((e as Error).message);

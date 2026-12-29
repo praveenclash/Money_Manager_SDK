@@ -3,6 +3,7 @@ import type { SQLiteDatabase } from 'expo-sqlite';
 import type { AccentKey, BarStyle, BodyStrength, BodyStyle, FooterStyle } from '@/theme';
 import type { BackupEvery } from '@/lib/backupSchedule';
 import type { GoogleUser } from '@/lib/google';
+import { saveLocalSession } from '@/db/localOwner';
 import type { FontChoice, TextSize } from '@/theme/fonts';
 
 /** A bank / wallet SMS sender the user picked (Settings → SMS → Sender IDs). */
@@ -169,6 +170,7 @@ const DEFAULTS: Omit<Settings, 'loaded'> = {
 type SettingKey = keyof typeof DEFAULTS;
 
 type Store = Settings & {
+  signIn: (db: SQLiteDatabase, user: GoogleUser, verified: boolean) => Promise<void>;
   load: (db: SQLiteDatabase) => Promise<void>;
   set: <K extends SettingKey>(db: SQLiteDatabase, key: K, value: Settings[K]) => Promise<void>;
 };
@@ -189,7 +191,17 @@ export const useSettings = create<Store>((set) => ({
     }
     set({ ...DEFAULTS, ...next, loaded: true });
   },
+  async signIn(db, user, verified) {
+    await saveLocalSession(db, user, verified);
+    set({ authUser: user });
+  },
   async set(db, key, value) {
+    if (key === 'authUser') {
+      const user = value as GoogleUser | null;
+      await saveLocalSession(db, user);
+      set({ authUser: user });
+      return;
+    }
     set({ [key]: value } as Partial<Settings>);
     await db.runAsync('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', [
       key,

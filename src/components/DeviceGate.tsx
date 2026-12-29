@@ -6,6 +6,7 @@ import * as Location from 'expo-location';
 import { deviceSession, type Device } from '@/lib/deviceAccess';
 import { googleSignOut, type GoogleUser } from '@/lib/google';
 import { useSettings } from '@/store/settings';
+import { bindApprovedOwner } from '@/db/localOwner';
 import { useTheme } from '@/theme';
 import { Button, Card, T } from './ui';
 
@@ -79,6 +80,7 @@ export function DeviceGate({ user, children, onBlocked }: {
       if (active) timer = setTimeout(() => check(), 15000);
     }
     let offline = false;
+    let bound = false;
     const disconnected = (state: Network.NetworkState) => state.isConnected === false || state.isInternetReachable === false;
     async function check(city?: string, cover = false, state?: Network.NetworkState) {
       if (stopped || !active) return;
@@ -108,6 +110,15 @@ export function DeviceGate({ user, children, onBlocked }: {
         }, city);
         if (revision !== current) return;
         if (!device) return deny();
+        if (device.status === 'approved' && !bound) {
+          await bindApprovedOwner(db, user.id);
+          if (revision !== current) return;
+          bound = true;
+          if (!useSettings.getState().userName) {
+            await useSettings.getState().set(db, 'userName', user.givenName ?? user.name ?? '');
+            if (revision !== current) return;
+          }
+        }
         clearTimeout(deadline);
         setAccess({ device, offline, session: api, refresh: (value) => check(value) });
         setChecking(false);

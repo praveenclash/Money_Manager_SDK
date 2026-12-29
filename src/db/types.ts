@@ -102,6 +102,7 @@ export type Transaction = {
   note: string | null;
   merchant: string | null;
   payment_mode: PaymentMode;
+  cash_review_mode?: PaymentMode | 'unknown' | null;
   source: TxnSource;
   sms_hash: string | null;
   tags: string | null;

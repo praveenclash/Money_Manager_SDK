@@ -357,7 +357,8 @@ for (let i = 0; i < N; i++) {
 }
 
 // ---- checks ----------------------------------------------------------------------------------------
-const appBal = async (d: DB) => Object.fromEntries((await listAccounts(d)).map((a) => [nameOf[a.id] ?? a.name, r2(a.balance)]));
+// The simulated timeline can extend past today. Compare balances at the end of that timeline.
+const appBal = async (d: DB) => Object.fromEntries((await listAccounts(d, false, range.to)).map((a) => [nameOf[a.id] ?? a.name, r2(a.balance)]));
 const want = Object.fromEntries(Object.entries(bal).map(([k, v]) => [k, r2(v)]));
 const range = { from: dayjs('2026-01-01').valueOf(), to: dayjs('2040-01-01').valueOf() };
 const totals = async (d: DB) => {
