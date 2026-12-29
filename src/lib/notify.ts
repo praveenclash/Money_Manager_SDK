@@ -90,6 +90,21 @@ export async function scheduleDailyReminder(hour: number): Promise<string | null
 }
 
 /** Cancels a scheduled reminder. A bill keeps several ids joined by "," (due reminder + overdue repeats). */
+/**
+ * Card reminders the other v16 build scheduled (ids in accounts.card_notification_id). Nothing keeps them up to date
+ * any more, so a paid bill would still say "overdue": cancel them once and forget the ids.
+ */
+export async function cancelOldCardReminders(db: SQLiteDatabase) {
+  const cols = await db.getAllAsync<{ name: string }>('PRAGMA table_info(accounts)');
+  if (!cols.some((c) => c.name === 'card_notification_id')) return 0;
+  const rows = await db.getAllAsync<{ id: string; ids: string }>('SELECT id, card_notification_id ids FROM accounts WHERE card_notification_id IS NOT NULL');
+  for (const r of rows) {
+    await cancelNotification(r.ids);
+    await db.runAsync('UPDATE accounts SET card_notification_id = NULL WHERE id = ?', [r.id]);
+  }
+  return rows.length;
+}
+
 export async function cancelNotification(id: string | null | undefined) {
   if (!id) return;
   for (const one of id.split(',').filter(Boolean)) {

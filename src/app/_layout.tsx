@@ -30,6 +30,7 @@ import {
   onNotificationTap,
   SMS_NOTIFY_URL,
   syncNotificationList,
+  cancelOldCardReminders,
 } from '@/lib/notify';
 import { addNotification, markNotificationRead } from '@/db/repo';
 import { processDueRecurring, refreshOverdueReminders } from '@/lib/recurring';
@@ -311,6 +312,8 @@ function AppServices() {
       const bills = await processDueRecurring(db);
       // EMIs / bills past their date and not marked paid: keep the daily reminders going
       await refreshOverdueReminders(db).catch(() => 0);
+      // reminders an older card build set and nothing updates now
+      await cancelOldCardReminders(db).catch(() => 0);
       if (bills) {
         bumpData();
         await addNotification(db, { kind: 'bill', title: `${bills} bill${bills > 1 ? 's' : ''} added automatically`, body: 'Bills set to auto-add were recorded.', url: '/transactions' });

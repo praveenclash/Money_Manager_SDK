@@ -576,6 +576,11 @@ async function upgrade(db: SQLiteDatabase, current: number) {
   })) {
     if (!(await has('accounts', column))) await db.execAsync(`ALTER TABLE accounts ADD COLUMN ${column} ${def}`);
   }
+  // The other v16 build kept a card's due day in accounts.due_day and reminded for every card that had one:
+  // carry the due day over and keep its reminders on (else it becomes the 27th, alerts off).
+  if (current < 17 && (await has('accounts', 'due_day'))) {
+    await db.execAsync("UPDATE accounts SET payment_day = due_day, card_alerts = 1 WHERE type = 'card' AND due_day IS NOT NULL");
+  }
   await db.execAsync(`
     CREATE TABLE IF NOT EXISTS card_events (
       id TEXT PRIMARY KEY, account_id TEXT NOT NULL, kind TEXT NOT NULL, date INTEGER NOT NULL,

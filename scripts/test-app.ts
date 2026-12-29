@@ -95,7 +95,7 @@ import { isSaverOn, saverActive, setPhoneSaver } from '../src/store/battery.ts';
 import { ACCENTS, buildTheme, luminance, mix, type AccentKey, type BarStyle, type BodyStyle, type FooterStyle } from '../src/theme/index.ts';
 import { evalAmount } from '../src/lib/calc.ts';
 import { guessCategory } from '../src/lib/categorize.ts';
-import { captureNotification, checkBudgetAlerts, notifySmsImport, overdueRemindTimes, smsImportMessage, syncNotificationList } from '../src/lib/notify.ts';
+import { cancelOldCardReminders, captureNotification, checkBudgetAlerts, notifySmsImport, overdueRemindTimes, smsImportMessage, syncNotificationList } from '../src/lib/notify.ts';
 import { personIn } from '../src/lib/lendMatch.ts';
 import type { Recurring } from '../src/db/types.ts';
 import { acceptAllPending, acceptPendingSms, applyBankRepayments, linkPendingSms, markUpcomingPaid, processSmsBatch, scanSince, type ImportResult, type SmsDraft } from '../src/lib/smsImport.ts';
@@ -1639,6 +1639,26 @@ async function main() {
     const off = await saveBill(db, { title: 'EB', amount: 700, type: 'expense', frequency: 'monthly', next_date: past });
     eq('notifications off: no reminder, app open sets none', [(await bill(off)).notification_id, await refreshOverdueReminders(db)], [null, 0]);
     setPermission({ granted: true, canAskAgain: true });
+  }
+
+  section('upgrade from the other v16 card build');
+  {
+    const db = await freshDb();
+    // that build kept the due day in accounts.due_day and its reminder ids in card_notification_id
+    await db.execAsync('ALTER TABLE accounts ADD COLUMN due_day INTEGER; ALTER TABLE accounts ADD COLUMN card_notification_id TEXT;');
+    const card = await saveAccount(db, { name: 'ICICI Card', type: 'card' });
+    const plain = await saveAccount(db, { name: 'SBI Card', type: 'card' });
+    scheduled.set('old1', {});
+    scheduled.set('old2', {});
+    await db.runAsync("UPDATE accounts SET statement_day = 5, due_day = 25, payment_day = 27, card_alerts = 0, card_notification_id = 'old1,old2' WHERE id = ?", [card]);
+    await db.runAsync('UPDATE accounts SET payment_day = 27, card_alerts = 0 WHERE id = ?', [plain]);
+    await db.execAsync('PRAGMA user_version = 16');
+    await migrateDb(db);
+    const row = (id: string) => db.getFirstAsync<{ payment_day: number; card_alerts: number; card_notification_id: string | null }>('SELECT payment_day, card_alerts, card_notification_id FROM accounts WHERE id = ?', [id]);
+    eq('due day 25 carried over to the payment day, reminders kept on', [(await row(card))?.payment_day, (await row(card))?.card_alerts], [25, 1]);
+    eq('a card without a due day keeps the defaults', [(await row(plain))?.payment_day, (await row(plain))?.card_alerts], [27, 0]);
+    eq('app open: its old reminders are cancelled once', [await cancelOldCardReminders(db), scheduled.has('old1') || scheduled.has('old2'), (await row(card))?.card_notification_id ?? null, await cancelOldCardReminders(db)], [1, false, null, 0]);
+    eq('a database without that column: nothing to do', await cancelOldCardReminders(await freshDb()), 0);
   }
 
   section('auto-debit alerts: paid, and closed by the debit SMS');
