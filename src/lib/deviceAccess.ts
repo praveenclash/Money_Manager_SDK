@@ -5,6 +5,7 @@ import { randomUUID } from 'expo-crypto';
 import * as SecureStore from 'expo-secure-store';
 import type { SQLiteDatabase } from 'expo-sqlite';
 import { googleIdentityToken, type GoogleUser } from './google';
+import { clearOfflineApproval, readApproval, rememberApproval } from './offlineApproval';
 
 export type Status = 'pending' | 'approved' | 'locked';
 export type Device = { id: string; status: Status; admin: boolean; city: string | null };
@@ -35,6 +36,10 @@ export function deviceSession(db: SQLiteDatabase, user: GoogleUser) {
     auth: { persistSession: false, detectSessionInUrl: false, autoRefreshToken: false },
   });
   let installation = '';
+  let installing: Promise<string> | undefined;
+  async function identify() {
+    if (!installation) installation = await (installing ??= credential(db));
+  }
   let expires = 0;
   let watching = '';
   let disposed = false;
@@ -55,33 +60,55 @@ export function deviceSession(db: SQLiteDatabase, user: GoogleUser) {
   }
   return {
     pause,
+    async offline(): Promise<Device | null> {
+      await identify();
+      const id = await readApproval(user, installation);
+      return id && !disposed ? { id, status: 'approved', admin: false, city: null } : null;
+    },
     async check(onStatus: (status: string) => void, sharedCity?: string) {
       const current = generation;
-      if (!installation) installation = await credential(db);
+      await identify();
       if (Date.now() >= expires) {
         const token = await googleIdentityToken(user.id);
         const { data, error } = await client.auth.signInWithIdToken({ provider: 'google', token });
         if (error || !data.session || data.user?.email?.toLowerCase() !== user.email.toLowerCase()) {
+          if (current === generation && (!error || [400, 401, 403].includes(error.status ?? 0))) {
+            await clearOfflineApproval().catch(() => {});
+          }
           throw new Error('Google verification failed');
         }
         expires = (data.session.expires_at ?? 0) * 1000 - 60000;
       }
       if (disposed || current !== generation) throw new Error('Closed');
-      const { data, error } = await client.rpc('check_device', {
+      const { data, error, status } = await client.rpc('check_device', {
         installation, os_name: Platform.OS, shared_city: sharedCity ?? null,
       });
       if (current !== generation) {
         void leave(data?.presence_id);
         throw new Error('Check cancelled');
       }
+      if (status === 401 || status === 403 || error?.code === 'P0001') {
+        await clearOfflineApproval().catch(() => {});
+        throw new Error('Approval denied');
+      }
       if (error || !data?.id || !['approved', 'pending', 'locked'].includes(data.status) ||
           typeof data.admin !== 'boolean') throw new Error('Approval unavailable');
       heartbeat = data.presence_id;
+      if (data.status === 'approved') {
+        await rememberApproval(user, installation, data.id).catch(() => {});
+      } else {
+        await clearOfflineApproval().catch(() => {});
+      }
+      if (current !== generation) throw new Error('Check cancelled');
       if (watching !== data.id) {
         watching = data.id;
         client.channel('approval-' + watching).on('postgres_changes', {
           event: 'UPDATE', schema: 'public', table: 'app_devices', filter: 'id=eq.' + watching,
-        }, (event) => { if (!disposed) onStatus(event.new.status); }).subscribe();
+        }, (event) => {
+          if (disposed) return;
+          if (event.new.status !== 'approved') void clearOfflineApproval().catch(() => {});
+          onStatus(event.new.status);
+        }).subscribe();
       }
       return data as Device;
     },

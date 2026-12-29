@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { router } from 'expo-router';
+import { router, useLocalSearchParams } from 'expo-router';
 import { Alert, Pressable, View } from 'react-native';
 import { Text } from '@/components/AppText';
 import { useSQLiteContext } from 'expo-sqlite';
@@ -7,6 +7,7 @@ import dayjs from 'dayjs';
 import { useTheme } from '@/theme';
 import { useDbQuery } from '@/hooks/useDbQuery';
 import { syncAffectedReminders } from '@/lib/recurring';
+import { initialCardBalance, parseLimit } from '@/lib/creditCard';
 import { deleteAccountWith, followsSmsBalance, listAccounts, saveAccount, saveOrder, setAccountArchived, setBalanceFromSms, usageCounts, type DeleteMode } from '@/db/repo';
 import type { AccountType, AccountWithBalance } from '@/db/types';
 import { Button, Card, Chip, ChipRow, EmptyState, HeroCard, Icon, Input, Screen, Sheet, SwitchRow, T, tapFeedback, toast } from '@/components/ui';
@@ -19,13 +20,27 @@ const TYPES: { key: AccountType; label: string; icon: string }[] = [
   { key: 'wallet', label: 'Wallet', icon: 'cellphone-nfc' },
 ];
 
-type Draft = { id?: string; name: string; type: AccountType; last4: string; bank: string; opening: string; color: string; icon: string; archived: number };
+type Draft = {
+  id?: string; name: string; type: AccountType; last4: string; bank: string; opening: string; color: string; icon: string; archived: number;
+  limit: string; available: string; statement: string; due: string; manualOpening?: boolean;
+};
+
+function newAccount(type: AccountType = 'bank'): Draft {
+  return { name: '', type, bank: '', last4: '', opening: '0', color: '#2563EB', icon: type === 'card' ? 'credit-card-outline' : 'bank',
+    archived: 0, limit: '', available: '', statement: '7', due: '27' };
+}
 
 export default function Accounts() {
   const t = useTheme();
   const db = useSQLiteContext();
   const { fmt } = useMoney();
-  const [draft, setDraft] = useState<Draft | null>(null);
+  const { newCard } = useLocalSearchParams<{ newCard?: string }>();
+  const [draft, setDraft] = useState<Draft | null>(() => newCard === '1' ? newAccount('card') : null);
+  const [saving, setSaving] = useState(false);
+  const savingRef = React.useRef(false);
+  const useLimits = draft?.type === 'card' && !draft.id && !draft.manualOpening;
+  const initial = useLimits && (draft.limit.trim() || draft.available.trim())
+    ? initialCardBalance(draft.limit, draft.available) : null;
   const [arrange, setArrange] = useState(false);
   const [removing, setRemoving] = useState<AccountWithBalance | null>(null);
   const [mode, setMode] = useState<DeleteMode['kind']>('move');
@@ -49,29 +64,51 @@ export default function Accounts() {
     setShowIcons(false);
     setDraft(
       a
-        ? { id: a.id, name: a.name, type: a.type, last4: a.last4 ?? '', bank: a.bank ?? '', opening: String(a.opening_balance), color: a.color, icon: a.icon, archived: a.archived }
-        : { name: '', type: 'bank', last4: '', bank: '', opening: '0', color: '#2563EB', icon: 'bank', archived: 0 },
+        ? { id: a.id, name: a.name, type: a.type, last4: a.last4 ?? '', bank: a.bank ?? '', opening: String(a.opening_balance), color: a.color, icon: a.icon, archived: a.archived,
+          limit: String(a.credit_limit ?? ''), available: '', statement: String(a.statement_day ?? 7), due: String(a.payment_day ?? 27) }
+        : newAccount(),
     );
   };
 
   const save = async () => {
+    if (savingRef.current) return;
     if (!draft?.name.trim()) return toast('Enter a name', 'error');
+    if (initial?.error) return toast(initial.error, 'error');
+    const card = draft.type === 'card';
+    const limit = card && draft.limit.trim() ? parseLimit(draft.limit) : null;
+    if (card && draft.limit.trim() && !limit) return toast('Enter a positive total credit limit.', 'error');
+    const opening = useLimits ? initial?.opening ?? 0 : Number(draft.opening.replace(/,/g, ''));
+    if (!Number.isFinite(opening)) return toast('Check the opening balance.', 'error');
     const existing = data.all.find((a) => a.id === draft.id);
-    const id = await saveAccount(db, {
-      id: draft.id,
-      name: draft.name,
-      type: draft.type,
-      last4: draft.last4.replace(/\D/g, '') || null,
-      bank: draft.bank,
-      opening_balance: parseFloat(draft.opening.replace(/,/g, '')) || 0,
-      color: draft.color,
-      icon: draft.icon,
-      archived: draft.archived,
-      created_at: existing?.created_at,
-    });
-    setDraft(null);
-    toast(draft.id ? 'Account updated' : 'Account added');
-    if (draft.type === 'card' && !draft.archived) router.push({ pathname: '/credit-cards', params: { id } });
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      const id = await saveAccount(db, {
+        id: draft.id,
+        name: draft.name,
+        type: draft.type,
+        last4: draft.last4.replace(/\D/g, '') || null,
+        bank: draft.bank,
+        opening_balance: opening,
+        ...(card ? { credit_limit: limit, statement_day: Number(draft.statement), payment_day: Number(draft.due) } : {}),
+        color: draft.color,
+        icon: draft.icon,
+        archived: draft.archived,
+        created_at: existing?.created_at,
+      });
+      setDraft(null);
+      toast(draft.id ? 'Account updated' : 'Account added');
+      if (card && !draft.archived) {
+        const route = { pathname: '/credit-cards' as const, params: { id } };
+        if (newCard === '1') router.dismissTo(route);
+        else router.push(route);
+      }
+    } catch (e) {
+      toast((e as Error).message, 'error');
+    } finally {
+      setSaving(false);
+      savingRef.current = false;
+    }
   };
 
   /** Balance = last bank SMS balance + entries after it (or back to opening balance + entries). */
@@ -178,7 +215,7 @@ export default function Accounts() {
       </T>
 
       {/* Edit */}
-      <Sheet visible={!!draft} onClose={() => setDraft(null)} title={draft?.id ? 'Edit account' : 'New account'}>
+      <Sheet visible={!!draft} onClose={() => setDraft(null)} title={draft?.id ? 'Edit account' : draft?.type === 'card' ? 'New credit card' : 'New account'}>
         {draft ? (
           <>
             <View style={{ alignItems: 'center', gap: 6 }}>
@@ -192,7 +229,7 @@ export default function Accounts() {
                 <Chip key={x.key} label={x.label} icon={x.icon} selected={draft.type === x.key} onPress={() => setDraft({ ...draft, type: x.key, icon: TYPES.some((y) => y.icon === draft.icon) ? x.icon : draft.icon })} />
               ))}
             </ChipRow>
-            <Input label="Name" value={draft.name} onChangeText={(v) => setDraft({ ...draft, name: v })} placeholder="e.g. IOB Savings" />
+            <Input label="Name" value={draft.name} onChangeText={(v) => setDraft({ ...draft, name: v })} placeholder={draft.type === 'card' ? 'e.g. HDFC Credit Card' : 'e.g. IOB Savings'} />
             <View style={{ flexDirection: 'row', gap: 10 }}>
               <View style={{ flex: 1, minWidth: 0 }}>
                 <Input label="Bank" value={draft.bank} onChangeText={(v) => setDraft({ ...draft, bank: v })} placeholder="IOB" />
@@ -201,8 +238,29 @@ export default function Accounts() {
                 <Input label="Last digits (SMS)" value={draft.last4} onChangeText={(v) => setDraft({ ...draft, last4: v })} placeholder="0327" keyboardType="number-pad" maxLength={6} />
               </View>
             </View>
-            <Input label="Opening balance" value={draft.opening} onChangeText={(v) => setDraft({ ...draft, opening: v })} keyboardType="numbers-and-punctuation" />
-            {draft.type === 'card' ? <T v="tiny">Use a negative opening balance for debt you already owe. Set limit, billing dates and reminders after saving.</T> : null}
+            {draft.type === 'card' && <>
+              <Input label="Total credit limit" icon="credit-card-outline" value={draft.limit} placeholder="e.g. 1,00,000"
+                keyboardType="decimal-pad" onChangeText={limit => setDraft({ ...draft, limit })} />
+              {useLimits && <>
+                <Input label="Available limit" icon="wallet-outline" value={draft.available} placeholder="Full limit if left blank"
+                  keyboardType="decimal-pad" onChangeText={available => setDraft({ ...draft, available })} />
+                {initial && ('error' in initial ? <T v="small" color={t.danger}>{initial.error}</T> :
+                  <View style={{ backgroundColor: t.cardAlt, padding: 14, gap: 6, borderRadius: 16 }}>
+                    <T v="label">Opening outstanding · {fmt(initial.used)}</T>
+                    <T v="small">{fmt(initial.available)} available · {Math.round(initial.used / initial.limit * 100)}% used</T>
+                    <T v="tiny">Only include debt from before the first transaction you record.</T>
+                  </View>)}
+              </>}
+              {!draft.id && <Button small variant="ghost" title={useLimits ? 'Use opening balance instead' : 'Use available limit instead'}
+                onPress={() => setDraft({ ...draft, manualOpening: !draft.manualOpening })} />}
+              <View style={{ flexDirection: 'row', gap: 10 }}>
+                <View style={{ flex: 1 }}><Input label="Statement day" value={draft.statement} keyboardType="number-pad" maxLength={2} onChangeText={statement => setDraft({ ...draft, statement })} /></View>
+                <View style={{ flex: 1 }}><Input label="Due day" value={draft.due} keyboardType="number-pad" maxLength={2} onChangeText={due => setDraft({ ...draft, due })} /></View>
+              </View>
+              <T v="tiny">Choose days from 1 to 31. Short months use the last day.</T>
+            </>}
+            {!useLimits && <Input label="Opening balance" value={draft.opening} onChangeText={(v) => setDraft({ ...draft, opening: v })} keyboardType="numbers-and-punctuation" />}
+            {draft.type === 'card' && !useLimits && <T v="tiny">Use a negative opening balance for existing debt. Available credit updates with each transaction.</T>}
             {(() => {
               const a = draft.id ? data.all.find((x) => x.id === draft.id) : undefined;
               if (!a || a.sms_balance == null || draft.type === 'card') return null;
@@ -232,7 +290,7 @@ export default function Accounts() {
             {draft.id ? (
               <SwitchRow icon="eye-off-outline" title="Hide account" subtitle="Leaves net worth and pickers; history stays" value={!!draft.archived} onChange={(v) => setDraft({ ...draft, archived: v ? 1 : 0 })} />
             ) : null}
-            <Button title="Save" icon="check" variant="gradient" onPress={save} />
+            <Button title="Save" icon="check" variant="gradient" loading={saving} onPress={save} />
             {draft.id ? (
               <Button
                 title="Delete account"

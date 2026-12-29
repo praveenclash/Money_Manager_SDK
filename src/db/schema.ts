@@ -3,8 +3,7 @@ import { randomUUID } from 'expo-crypto';
 
 import { emiDueDate } from '../lib/emi';
 
-// Two v16 builds shipped different card schemas. Re-run the idempotent table and column checks.
-const DB_VERSION = 17;
+const DB_VERSION = 18;
 
 /** v2: savings goals, account order, and ids of sheet rows the user deleted (so a refresh does not bring them back). */
 const SCHEMA_V2 = `
@@ -535,12 +534,25 @@ export async function migrateDb(db: SQLiteDatabase) {
   // Changing journal mode is only allowed outside a transaction.
   if (!current) await db.execAsync('PRAGMA journal_mode = WAL');
   await db.withTransactionAsync(async () => {
-    await upgrade(db, current);
+    if (current < 17) await upgradeThroughV17(db, current);
+    if (current < 18) await repairCashPaymentModes(db);
     await db.execAsync(`PRAGMA user_version = ${DB_VERSION}`);
   });
 }
 
-async function upgrade(db: SQLiteDatabase, current: number) {
+/** Older manual forms kept UPI (or another previous mode) when Cash was selected.
+ * Only the source account determines payment mode. Leave bank evidence and linked records intact. */
+export async function repairCashPaymentModes(db: SQLiteDatabase) {
+  await db.execAsync(`
+    UPDATE transactions SET payment_mode = 'cash'
+    WHERE account_id IN (SELECT id FROM accounts WHERE type = 'cash')
+      AND source = 'manual' AND payment_mode <> 'cash'
+      AND lending_id IS NULL AND recurring_id IS NULL AND sms_hash IS NULL
+      AND NOT EXISTS (SELECT 1 FROM sms_messages s WHERE s.txn_id = transactions.id)
+  `);
+}
+
+async function upgradeThroughV17(db: SQLiteDatabase, current: number) {
   if (!current) {
     await db.execAsync(SCHEMA_V1.replace('PRAGMA journal_mode = WAL;', ''));
     if (!(await db.getFirstAsync('SELECT 1 FROM categories LIMIT 1'))) await seedDefaults(db);

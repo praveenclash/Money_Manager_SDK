@@ -9,7 +9,7 @@ import { useSettings } from '@/store/settings';
 import { useTheme } from '@/theme';
 import { Button, Card, T } from './ui';
 
-type Access = { device: Device; session: ReturnType<typeof deviceSession>; refresh: (city?: string) => void };
+type Access = { device: Device; offline: boolean; session: ReturnType<typeof deviceSession>; refresh: (city?: string) => void };
 const Context = createContext<Access | null>(null);
 export const useAccess = () => useContext(Context);
 const Verified = createContext(false);
@@ -22,6 +22,7 @@ export function CitySharing() {
   const access = useAccess();
   const [busy, setBusy] = useState(false);
   if (!access || access.device.admin) return null;
+  if (access.offline) return <T v="small">Offline · Device approval will be checked when you reconnect.</T>;
   const share = async () => {
     setBusy(true);
     try {
@@ -77,30 +78,42 @@ export function DeviceGate({ user, children, onBlocked }: {
       onBlocked();
       if (active) timer = setTimeout(() => check(), 15000);
     }
-    function check(city?: string, cover = false) {
+    let offline = false;
+    const disconnected = (state: Network.NetworkState) => state.isConnected === false || state.isInternetReachable === false;
+    async function check(city?: string, cover = false, state?: Network.NetworkState) {
       if (stopped || !active) return;
       invalidate();
       const current = revision;
       if (cover) setChecking(true);
-      deadline = setTimeout(deny, 12000);
+      deadline = setTimeout(() => { if (revision === current) deny(); }, 12000);
       try {
+        const networkState = state ?? await Network.getNetworkStateAsync();
+        if (revision !== current) return;
+        const wasOffline = offline;
+        offline = disconnected(networkState);
+        if (offline && !wasOffline) {
+          session?.close();
+          session = undefined;
+        }
         const api = session ??= deviceSession(db, user);
-        api.check((status) => {
+        // Only a confirmed network outage may use a previous approval. A server
+        // denial, auth error or timeout while connected must never grant access.
+        const device = offline ? await api.offline() : await api.check((status) => {
           if (stopped || !active || api !== session) return;
           if (status !== 'approved') {
             setChecking(true);
             onBlocked();
           }
           check();
-        }, city).then((device) => {
-          if (revision !== current) return;
-          clearTimeout(deadline);
-          setAccess({ device, session: api, refresh: (value) => check(value) });
-          setChecking(false);
-          if (device.status !== 'approved') onBlocked();
-          timer = setTimeout(() => check(), 25000);
-        }).catch(() => { if (revision === current) deny(); });
-      } catch { deny(); }
+        }, city);
+        if (revision !== current) return;
+        if (!device) return deny();
+        clearTimeout(deadline);
+        setAccess({ device, offline, session: api, refresh: (value) => check(value) });
+        setChecking(false);
+        if (device.status !== 'approved') onBlocked();
+        timer = setTimeout(() => check(), 25000);
+      } catch { if (revision === current) deny(); }
     }
     retry.current = () => check(undefined, true);
     const app = AppState.addEventListener('change', (state) => {
@@ -114,16 +127,9 @@ export function DeviceGate({ user, children, onBlocked }: {
         check(undefined, true);
       }
     });
-    let offline = false;
     const network = Network.addNetworkStateListener((state) => {
       if (!active || stopped) return;
-      if (state.isConnected === false || state.isInternetReachable === false) {
-        offline = true;
-        deny();
-      } else if (offline) {
-        offline = false;
-        check(undefined, true);
-      }
+      if (disconnected(state) !== offline) void check(undefined, true, state);
     });
     check();
     return () => {
@@ -150,7 +156,7 @@ export function DeviceGate({ user, children, onBlocked }: {
     <ScrollView style={{ backgroundColor: t.bg }} contentContainerStyle={{ flexGrow: 1, justifyContent: 'center', padding: 28, paddingVertical: 60, gap: 14 }}>
       <T v="title">{!device ? 'Unable to verify access' : device.status === 'locked' ? 'App locked' : 'Waiting for approval'}</T>
       <T>{user.email}</T>
-      <T v="muted">{device ? 'Contact Admin to enable this installation. Share the device code below.' : 'Check your internet connection and try again. If this continues, sign in again or contact the admin.'}</T>
+      <T v="muted">{device ? 'Contact Admin to enable this installation. Share the device code below.' : 'Connect to the internet to verify this device. Offline access needs a previous approval for this account.'}</T>
       {device && <T v="label">Device code · {device.id.slice(0, 8)}</T>}
       <Button title="Retry" onPress={() => retry.current()} />
       <Button variant="secondary" title="Contact Admin" icon="email-outline" onPress={email} />

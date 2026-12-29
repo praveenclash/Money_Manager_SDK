@@ -30,7 +30,7 @@ import type {
 import { roundMoney } from '@/lib/format';
 import { emiDueDate, installmentNumber, installmentAmount, MAX_EMI_MONTHS } from '@/lib/emi';
 import { write } from './write';
-import { backfillInstallments, seedDefaults, seedSubcategories } from './schema';
+import { backfillInstallments, repairCashPaymentModes, seedDefaults, seedSubcategories } from './schema';
 import { smsScanAfterRestore } from '@/lib/driveSync';
 import { personIn, pickLending } from '@/lib/lendMatch';
 
@@ -89,11 +89,17 @@ export type AccountInput = Partial<Account> & { name: string };
 
 export async function saveAccount(db: SQLiteDatabase, a: AccountInput): Promise<string> {
   const id = a.id ?? randomUUID();
+  if (a.credit_limit != null && (!Number.isFinite(a.credit_limit) || a.credit_limit <= 0)) throw new Error('Enter a positive credit limit');
+  if ([a.statement_day, a.payment_day].some(day => day != null && (!Number.isInteger(day) || day < 1 || day > 31))) {
+    throw new Error('Choose billing days from 1 to 31');
+  }
   await db.runAsync(
-    `INSERT INTO accounts (id, name, type, last4, bank, opening_balance, color, icon, archived, created_at)
-     VALUES (?,?,?,?,?,?,?,?,?,?)
+    `INSERT INTO accounts (id, name, type, last4, bank, opening_balance, color, icon, archived, created_at, credit_limit, statement_day, payment_day)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
      ON CONFLICT(id) DO UPDATE SET name=excluded.name, type=excluded.type, last4=excluded.last4, bank=excluded.bank,
-       opening_balance=excluded.opening_balance, color=excluded.color, icon=excluded.icon, archived=excluded.archived`,
+       opening_balance=excluded.opening_balance, color=excluded.color, icon=excluded.icon, archived=excluded.archived,
+       credit_limit=CASE WHEN ? THEN excluded.credit_limit ELSE accounts.credit_limit END,
+       statement_day=COALESCE(?,accounts.statement_day), payment_day=COALESCE(?,accounts.payment_day)`,
     [
       id,
       a.name.trim(),
@@ -105,6 +111,8 @@ export async function saveAccount(db: SQLiteDatabase, a: AccountInput): Promise<
       a.icon ?? 'bank',
       a.archived ?? 0,
       a.created_at ?? Date.now(),
+      a.credit_limit ?? null, a.statement_day ?? 7, a.payment_day ?? 27,
+      a.credit_limit !== undefined ? 1 : 0, a.statement_day ?? null, a.payment_day ?? null,
     ],
   );
   bumpData();
@@ -338,7 +346,7 @@ export async function listTxns(db: SQLiteDatabase, f: TxnFilter = {}): Promise<T
   const { sql, params } = whereFor(f);
   return db.getAllAsync<TxnView>(
     `SELECT t.*, c.name category_name, c.icon category_icon, c.color category_color,
-            a.name account_name, ta.name to_account_name,
+            a.name account_name, ta.name to_account_name, a.type account_type, ta.type to_account_type,
             (SELECT COUNT(*) FROM attachments x WHERE x.txn_id = t.id) files
      FROM transactions t
      LEFT JOIN categories c ON c.id = t.category_id
@@ -1018,6 +1026,8 @@ export async function importAll(db: SQLiteDatabase, backup: { app?: string; vers
       // the inbox again from the backup's time: nothing after it is lost, nothing before it is added twice.
       await db.runAsync('DELETE FROM sms_messages WHERE txn_id IS NULL OR txn_id NOT IN (SELECT id FROM transactions)');
     }
+    // A backup may predate v18. Restore the SMS links before checking which entries are manual.
+    await repairCashPaymentModes(db);
     const cur = await db.getFirstAsync<{ value: string | null }>("SELECT value FROM settings WHERE key = 'smsLastScan'");
     const scan = smsScanAfterRestore(Number(cur?.value ?? 0) || 0, Number(backup.exportedAt));
     await db.runAsync("INSERT INTO settings (key, value) VALUES ('smsLastScan', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [JSON.stringify(scan)]);
@@ -1669,8 +1679,10 @@ export async function smsEntriesToTransfer(db: SQLiteDatabase, p: { outId?: stri
   const now = Date.now();
   await write(db, async () => {
     await db.runAsync(
-      "UPDATE transactions SET type = 'transfer', account_id = ?, to_account_id = ?, category_id = NULL, note = COALESCE(NULLIF(?, ''), note), updated_at = ? WHERE id = ?",
-      [p.from, p.to, p.note ?? null, now, keep],
+      `UPDATE transactions SET type='transfer', account_id=?, to_account_id=?, category_id=NULL,
+       payment_mode=CASE (SELECT type FROM accounts WHERE id=?) WHEN 'card' THEN 'card' WHEN 'cash' THEN 'cash' ELSE payment_mode END,
+       note=COALESCE(NULLIF(?, ''), note), updated_at=? WHERE id=?`,
+      [p.from, p.to, p.from, p.note ?? null, now, keep],
     );
     if (p.outId && p.inId) {
       await db.runAsync('UPDATE sms_messages SET txn_id = ? WHERE txn_id = ?', [keep, p.inId]);

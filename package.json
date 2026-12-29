@@ -79,7 +79,8 @@
     "test:big": "node --no-warnings --import ./scripts/register-ts.mjs scripts/test-big.ts",
     "test:workflows": "node --no-warnings --import ./scripts/register-ts.mjs scripts/test-workflows.mjs",
     "test:screens": "node --no-warnings --import ./scripts/register-ts.mjs scripts/test-screens.mjs",
-    "test": "npm run test:parser && npm run test:senders && npm run test:app && npm run test:workflows && npm run test:screens"
+    "test:login": "node --no-warnings scripts/test-login.mjs",
+    "test": "npm run test:parser && npm run test:senders && npm run test:app && npm run test:workflows && npm run test:screens && npm run test:login"
   },
   "private": true
 }

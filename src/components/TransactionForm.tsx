@@ -30,7 +30,7 @@ import { acceptPendingSms, readPending, type SmsDraft } from '@/lib/smsImport';
 import type { SmsMessage, Attachment, PaymentMode, Transaction, TxnType } from '@/db/types';
 import { attachmentUri, openFile, pickFiles, pickPhotos, removeAttachment, saveAttachments, takePhoto, type PickedFile } from '@/lib/attachments';
 import { AttachmentButtons, AttachmentTiles, ImageViewer, type AttachmentTile } from './Attachments';
-import { PAYMENT_MODES } from '@/lib/format';
+import { paymentForAccount, paymentModesFor, transferMode } from '@/lib/format';
 import { evalAmount } from '@/lib/calc';
 import { checkBudgetAlerts, syncLendReminder } from '@/lib/notify';
 import { applyBankRepayments } from '@/lib/smsImport';
@@ -44,7 +44,7 @@ import { defaultLendRemind, LendRemindFields } from './LendRemindFields';
 /** Outside the component: reading the clock is only done on Save. */
 const isPast = (ms: number) => ms <= Date.now();
 
-export function TransactionForm({ id, initialType, pendingId }: { id?: string; initialType?: TxnType; pendingId?: string }) {
+export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?: string; initialType?: TxnType; pendingId?: string; fromCard?: string }) {
   const t = useTheme();
   const db = useSQLiteContext();
   const { currency, fmt } = useMoney();
@@ -56,13 +56,13 @@ export function TransactionForm({ id, initialType, pendingId }: { id?: string; i
   const [amountText, setAmountText] = useState('');
   const [calcOpen, setCalcOpen] = useState(false);
   const [categorySel, setCategoryId] = useState<string | null>(null);
-  const [accountSel, setAccountId] = useState<string | null>(null);
+  const [accountSel, setAccountId] = useState<string | null>(fromCard ?? null);
   const [toAccountId, setToAccountId] = useState<string | null>(null);
   const [date, setDate] = useState(() => Date.now());
   const [merchant, setMerchant] = useState('');
   const [note, setNote] = useState('');
   const [tags, setTags] = useState('');
-  const [mode, setMode] = useState<PaymentMode>('upi');
+  const [chosenMode, setMode] = useState<PaymentMode | null>(null);
   const [remember, setRemember] = useState(true);
   const [smsBody, setSmsBody] = useState<string | null>(null);
   // Money reminder: an expense that is money lent to someone (saved on Money reminders, not as an expense)
@@ -191,6 +191,11 @@ export function TransactionForm({ id, initialType, pendingId }: { id?: string; i
   // Derived selections: a new transaction defaults to the first account, and a
   // category that does not fit the chosen type (expense ↔ income) is dropped.
   const accountId = accountSel ?? (id || pendingId ? null : (data?.accs[0]?.id ?? null));
+  const from = data?.accs.find(a => a.id === accountId);
+  const to = data?.accs.find(a => a.id === toAccountId);
+  const mode = paymentForAccount(from?.type, chosenMode);
+  const bankTransfer = type === 'transfer' && from?.type === 'card' && fromCard === accountId;
+  const destinations = data?.accs.filter(a => a.id !== accountId && (!bankTransfer || a.type === 'bank')) ?? [];
   const cats = useMemo(() => (data?.cats ?? []).filter((c) => c.type === (type === 'income' ? 'income' : 'expense')), [data, type]);
   const categoryId = categorySel && cats.some((c) => c.id === categorySel) ? categorySel : null;
   // Main categories in the grid; a picked sub-category lights up its parent and shows as a chip below.
@@ -239,7 +244,7 @@ export function TransactionForm({ id, initialType, pendingId }: { id?: string; i
   const pickPayee = (p: Payee) => {
     setMerchant(p.name);
     if (p.category_id && cats.some((c) => c.id === p.category_id)) setCategoryId(p.category_id);
-    if (!id) {
+    if (!id && !pendingId && !accountSel) {
       if (p.account_id && data?.accs.some((a) => a.id === p.account_id)) setAccountId(p.account_id);
       setMode(p.payment_mode);
     }
@@ -319,6 +324,8 @@ export function TransactionForm({ id, initialType, pendingId }: { id?: string; i
     if (busy.current) return;
     if (!amount || amount <= 0) return toast('Enter a valid amount', 'error');
     if (pendingId && (!pending || !data?.accs.some(a => a.id === accountId))) return toast('Choose an account', 'error');
+    if (fromCard && !from) return toast('Choose an active source account', 'error');
+    if (bankTransfer && to?.type !== 'bank') return toast('Choose a bank account', 'error');
     if (type !== 'transfer' && !categoryId) return toast('Pick a category', 'error');
     if (type === 'transfer' && (!accountId || !toAccountId || accountId === toAccountId)) return toast('Pick two different accounts', 'error');
     // A transfer between your own accounts whose bank SMS already added it as an expense / income: make those
@@ -375,7 +382,7 @@ export function TransactionForm({ id, initialType, pendingId }: { id?: string; i
         merchant,
         note,
         tags,
-        payment_mode: type === 'transfer' ? 'netbanking' as const : mode,
+        payment_mode: type === 'transfer' ? transferMode(from?.type) : mode,
         source: original?.source ?? 'manual',
         sms_hash: original?.sms_hash ?? null,
       };
@@ -431,6 +438,9 @@ export function TransactionForm({ id, initialType, pendingId }: { id?: string; i
 
   if (!loaded || !data) return <Screen>{null}</Screen>;
 
+  // Keep the shortcut's card visible on narrow screens, even after switching sources.
+  const shortcut = fromCard && data.accs.find(a => a.id === fromCard);
+  const sources = shortcut ? [shortcut, ...data.accs.filter(a => a.id !== fromCard)] : data.accs;
   const typeColor = type === 'income' ? t.income : type === 'transfer' ? t.transfer : t.expense;
 
   return (
@@ -550,7 +560,7 @@ export function TransactionForm({ id, initialType, pendingId }: { id?: string; i
       <Card style={{ gap: 10 }}>
         <T v="h2">{type === 'transfer' ? 'From account' : lendMode ? 'Money went out of' : 'Account'}</T>
         <ChipRow>
-          {data.accs.map((a) => (
+          {sources.map((a) => (
             <Chip
               key={a.id}
               label={a.name}
@@ -558,6 +568,10 @@ export function TransactionForm({ id, initialType, pendingId }: { id?: string; i
               color={a.color}
               selected={lendAccount === a.id}
               onPress={() => {
+                if (accountId !== a.id) {
+                  setMode(null);
+                  if (a.id === toAccountId || a.id === fromCard) setToAccountId(null);
+                }
                 setAccountId(a.id);
                 setNoteOnly(false);
               }}
@@ -568,20 +582,22 @@ export function TransactionForm({ id, initialType, pendingId }: { id?: string; i
         </ChipRow>
         {type === 'transfer' ? (
           <>
-            <T v="h2">To account</T>
+            <T v="h2">{bankTransfer ? 'To bank account' : 'To account'}</T>
             <ChipRow>
-              {data.accs
-                .filter((a) => a.id !== accountId)
-                .map((a) => (
+              {destinations.map((a) => (
                   <Chip key={a.id} label={a.name} icon={a.icon} color={a.color} selected={toAccountId === a.id} onPress={() => setToAccountId(a.id)} />
                 ))}
             </ChipRow>
+            {bankTransfer && !destinations.length && <Button title="Add bank account" icon="bank-plus" small variant="secondary" onPress={() => router.push('/accounts')} />}
+            {from?.type === 'card' && (bankTransfer || to?.type === 'bank') && (
+              <T v="small">From credit card · {from.name}{to ? ' → ' + to.name : ''}. This increases card debt and your bank balance. It counts as a transfer.</T>
+            )}
           </>
         ) : lendMode ? null : (
           <>
-            <T v="h2">Paid via</T>
+            <T v="h2">{type === 'income' ? 'Received via' : 'Paid via'}</T>
             <ChipRow>
-              {PAYMENT_MODES.map((m) => (
+              {paymentModesFor(from?.type).map((m) => (
                 <Chip key={m.key} label={m.label} icon={m.icon} selected={mode === m.key} onPress={() => setMode(m.key)} />
               ))}
             </ChipRow>

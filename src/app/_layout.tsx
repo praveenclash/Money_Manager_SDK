@@ -37,8 +37,8 @@ import { processDueRecurring, refreshOverdueReminders } from '@/lib/recurring';
 import { sweepAttachments } from '@/lib/attachments';
 import { processSmsBatch, scanInbox, senderKey, useSmsPermission } from '@/lib/smsImport';
 import { formatMoney } from '@/lib/format';
-import { DeviceGate, WhenVerified } from '@/components/DeviceGate';
-import { googleRestore } from '@/lib/google';
+import { DeviceGate, useAccess, WhenVerified } from '@/components/DeviceGate';
+import { googleRestore, hasDriveAccess } from '@/lib/google';
 import { backupToDrive, driveBackupStatus, restoreFromDrive, type DriveFile } from '@/lib/drive';
 import { backupDue, planFromSettings } from '@/lib/backupSchedule';
 import { runSheetSync, sheetSyncDue } from '@/lib/sheets';
@@ -211,6 +211,7 @@ function Bootstrap() {
 /** Background jobs while the app is open: SMS sync, live SMS, due bills, Drive backup. */
 function AppServices() {
   const db = useSQLiteContext();
+  const offline = useAccess()?.offline;
   const smsEnabled = useSettings((s) => s.smsEnabled);
   const hide = useSettings(s => s.hideAmounts);
   const live = useSettings((s) => s.smsLiveListen);
@@ -231,13 +232,13 @@ function AppServices() {
   const driveLooked = useRef(false);
   const driveRunning = useRef(false);
   const driveBackup = useCallback(async () => {
-    if (driveRunning.current) return; // the open-app sync and the schedule check can meet
+    if (offline || driveRunning.current) return;
     driveRunning.current = true;
     try {
       const s = useSettings.getState();
       if (!s.authUser) return;
       const user = await googleRestore();
-      if (!user || user.id !== s.authUser.id) return;
+      if (!user || user.id !== s.authUser.id || !hasDriveAccess(user.id)) return;
       // the user's schedule (Backup screen): daily / weekly on a weekday / monthly on a date, at a time
       const due = s.driveAutoBackup && backupDue(planFromSettings(s), s.driveLastBackup, Date.now());
       // this phone never used Drive (new phone / reinstall / reset): look for an old backup once per launch
@@ -271,7 +272,7 @@ function AppServices() {
     } finally {
       driveRunning.current = false;
     }
-  }, [db]);
+  }, [db, offline]);
 
   // App open when the scheduled time comes: back up then (a closed app catches up on the next open).
   const autoBackup = useSettings((s) => s.driveAutoBackup);
@@ -287,7 +288,7 @@ function AppServices() {
 
   /** Google Sheets auto refresh when its interval is due. */
   const sheetTick = useCallback(async () => {
-    if (!sheetSyncDue()) return;
+    if (offline || !sheetSyncDue()) return;
     try {
       const r = await runSheetSync(db);
       if (r?.added) {
@@ -298,7 +299,7 @@ function AppServices() {
     } catch (e) {
       console.warn('sheet sync failed', e);
     }
-  }, [db]);
+  }, [db, offline]);
 
   // while the app stays open: check every minute (battery saver: only on open / pull to refresh)
   useEffect(() => {

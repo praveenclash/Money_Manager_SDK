@@ -66,12 +66,37 @@ function render(screen, options = {}) {
   };
   imports['@/components/finance'] = { ...components, ...load('components/finance') };
   imports['./finance'] = imports['@/components/finance'];
+  if (screen === 'transaction/new') imports['@/components/TransactionForm'] = load('components/TransactionForm');
   if (screen === '(tabs)/more' || screen === 'settings') imports['@/components/AppearanceCard'] = load('components/AppearanceCard');
   const Screen = options.chart ? load('components/charts')[screen]
+    : screen === 'CategoryGrid' || screen === 'TxnRow' ? imports['./finance'][screen]
     : screen === 'ActivityReport' ? load('components/ActivityReport').ActivityReport : load('app/' + screen).default;
   const html = renderToStaticMarkup(React.createElement(Screen, options.props));
   return { views, alerts, routes, queries, deletes, html, now };
 }
+
+test('101 categories collapse into one field that keeps the chosen subcategory and parent visible', () => {
+  const categories = Array.from({ length: 101 }, (_, i) => ({ id: String(i), name: 'Choice ' + i }));
+  categories[100] = { id: '100', name: 'Bike EMI', parent_id: '11' };
+  const { views, html } = render('CategoryGrid', { props: { categories, value: '100' } });
+  assert.match(html, /Bike EMI.*Choice 11/);
+  assert.doesNotMatch(html, /Choice 99/);
+  assert.equal(views.filter(v => v.name === 'Pressable').length, 1);
+});
+
+test('Activity category search limits visible rows, selects by ID, clears and shows no matches', () => {
+  const categories = Array.from({ length: 30 }, (_, id) => ({ id: String(id), name: 'Travel ' + id }));
+  let value = '12';
+  const props = { categories, value, search: 'travel', onChange: id => { value = id; }, onClear: () => { value = null; } };
+  const { views } = render('CategoryGrid', { props });
+  const rows = views.filter(v => v.accessibilityState?.selected !== undefined);
+  assert.equal(rows.length, 4);
+  rows[1].onPress();
+  assert.equal(value, '1');
+  views.find(v => v.name === 'Pressable' && !v.accessibilityState).onPress();
+  assert.equal(value, null);
+  assert.match(render('CategoryGrid', { props: { ...props, search: 'zzz' } }).html, /No categories found/);
+});
 
 test('Admin separates per-installation activity from approvals and handles older server responses', () => {
   const access = { device: { admin: true }, session: {} };
@@ -229,6 +254,39 @@ test('Credit card screen opens the selected account and sends its ID to the EMI 
   assert.ok(views.find(v => v.title === 'Record payment'));
   views.find(v => v.title === 'Add card EMI').onPress();
   assert.deepEqual(routes.at(-1), { pathname: '/bills', params: { emiCard: 'second' } });
+  views.find(v => v.title === 'Transfer to bank').onPress();
+  assert.deepEqual(routes.at(-1), { pathname: '/transaction/new', params: { type: 'transfer', fromCard: 'second' } });
+  views.find(v => v.label === 'Add card').onPress();
+  assert.deepEqual(routes.at(-1), { pathname: '/accounts', params: { newCard: '1' } });
+});
+
+test('New credit card opens with both limits and billing days, without a conflicting signed balance', () => {
+  const { views } = render('accounts', { params: { newCard: '1' } });
+  const labels = views.filter(v => v.name === 'Input').map(v => v.label);
+  for (const name of ['Total credit limit', 'Available limit', 'Statement day', 'Due day']) assert.ok(labels.includes(name), name);
+  assert.ok(!labels.includes('Opening balance'));
+});
+
+test('Default cash transaction shows only Cash and the card shortcut selects the right source', () => {
+  const accs = [{ id: 'cash', name: 'Pocket', type: 'cash' }, { id: 'bank', name: 'Savings', type: 'bank' }, { id: 'card', name: 'Platinum', type: 'card' }];
+  const results = [{ accs, cats: [], payees: [] }, []];
+  const { views } = render('transaction/new', { results });
+  assert.ok(views.some(v => v.name === 'Chip' && v.label === 'Cash' && v.selected));
+  assert.ok(!views.some(v => v.name === 'Chip' && v.label === 'UPI'));
+  const transfer = render('transaction/new', { results, params: { type: 'transfer', fromCard: 'card' } });
+  assert.match(transfer.html, /To bank account.*From credit card · Platinum/);
+  assert.ok(transfer.views.some(v => v.label === 'Platinum' && v.selected));
+  assert.equal(transfer.views.find(v => accs.some(a => a.name === v.label)).label, 'Platinum');
+  assert.equal(transfer.views.filter(v => v.label === 'Savings').length, 2);
+  assert.equal(transfer.views.filter(v => v.label === 'Pocket').length, 1);
+});
+
+test('Activity identifies a card-funded bank transfer and keeps a repayment distinct', () => {
+  const t = { type: 'transfer', date: 1000, amount: 500, payment_mode: 'netbanking', account_type: 'card', to_account_type: 'bank', account_name: 'Platinum', to_account_name: 'Savings' };
+  const row = render('TxnRow', { props: { t } });
+  assert.match(row.html, /Platinum → Savings.*From credit card/);
+  assert.doesNotMatch(row.html, /Net banking/);
+  assert.doesNotMatch(render('TxnRow', { props: { t: { ...t, account_type: 'bank', to_account_type: 'card' } } }).html, /From credit card/);
 });
 
 test('F14 and F43 long press requires confirmation and hides Duplicate on linked rows', async () => {

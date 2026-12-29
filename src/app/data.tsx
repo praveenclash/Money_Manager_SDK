@@ -16,7 +16,8 @@ import {
   type CsvImportResult,
 } from '@/lib/csv';
 import { backupToDrive, deleteDriveBackup, driveBackupStatus, restoreFromDrive, type DriveFile } from '@/lib/drive';
-import { googleUnavailableReason } from '@/lib/google';
+import { connectDrive, googleUnavailableReason, hasDriveAccess } from '@/lib/google';
+import { useAccess } from '@/components/DeviceGate';
 import { BackupSchedule } from '@/components/BackupSchedule';
 import { Button, Card, Chip, ChipRow, Row, Screen, SectionTitle, T, toast } from '@/components/ui';
 
@@ -35,8 +36,24 @@ export default function DataScreen() {
   const autoPaused = useSettings((s) => !!s.driveAskedFor && s.driveAskedFor !== s.driveSeenModified);
   const autoBackup = useSettings((s) => s.driveAutoBackup);
   const setSetting = useSettings((s) => s.set);
-  const [driveBusy, setDriveBusy] = useState<'up' | 'down' | 'delete' | null>(null);
-  const driveBlocked = !user ? 'Sign in with Google (Settings) to use Drive backup.' : googleUnavailableReason();
+  const [driveBusy, setDriveBusy] = useState<'connect' | 'up' | 'down' | 'delete' | null>(null);
+  const offline = useAccess()?.offline;
+  const unavailable = !user ? 'Sign in with Google (Settings) to use Drive backup.'
+    : offline ? 'Reconnect to the internet to use Google Drive.' : googleUnavailableReason();
+  const needsConsent = !unavailable && user && !hasDriveAccess(user.id);
+  const driveBlocked = unavailable ?? (needsConsent ? 'Connect Drive to back up and restore files created by Money Manager.' : null);
+  const connect = async () => {
+    if (!user || driveBusy) return;
+    setDriveBusy('connect');
+    try {
+      await connectDrive(user.id);
+      toast('Google Drive connected');
+    } catch (error) {
+      toast((error as Error).message, 'error');
+    } finally {
+      setDriveBusy(null);
+    }
+  };
 
   const upload = async (known: DriveFile | null) => {
     setDriveBusy('up');
@@ -140,6 +157,7 @@ export default function DataScreen() {
           {driveBlocked ??
             `Saved as "Money Manager Backup.json" in ${user?.email}'s Drive. Last backup: ${lastBackup ? dayjs(lastBackup).format('D MMM YYYY, h:mm A') : 'never'}`}
         </T>
+        {needsConsent && <Button title="Connect Google Drive" icon="google-drive" variant="gradient" loading={driveBusy === 'connect'} onPress={connect} />}
         {!driveBlocked && autoPaused ? (
           <T v="small" color="#D97706">
             Auto backup is paused: your Drive has a backup from another phone or an earlier install. Restore it, or tap Back up now to replace it with this phone&apos;s data.
@@ -150,7 +168,7 @@ export default function DataScreen() {
           <Button title="Restore" icon="cloud-download" small variant="secondary" style={{ flex: 1 }} loading={driveBusy === 'down'} disabled={!!driveBlocked || !!driveBusy} onPress={restoreDrive} />
         </View>
         <Button title="Delete Drive backup" icon="trash-can-outline" small variant="danger" loading={driveBusy === 'delete'} disabled={!!driveBlocked || !!driveBusy} onPress={deleteDrive} />
-        <BackupSchedule disabled={!user} />
+        {!driveBlocked && <BackupSchedule disabled={!user} />}
       </Card>
 
       <Card style={{ gap: 0 }}>

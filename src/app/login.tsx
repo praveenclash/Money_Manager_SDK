@@ -13,7 +13,7 @@ import { Icon, toast } from '@/components/ui';
 const FEATURES = [
   { icon: 'message-processing', text: 'Bank SMS become entries automatically' },
   { icon: 'chart-donut', text: 'Reports, trends & month compare' },
-  { icon: 'google-drive', text: 'Daily backup to your own Google Drive' },
+  { icon: 'google-drive', text: 'Optional backup to your own Google Drive' },
 ];
 
 export default function Login() {
@@ -86,7 +86,7 @@ export default function Login() {
           {unavailable ? <Text style={{ color: BRAND.textSoft, fontSize: 13, textAlign: 'center' }}>{unavailable}</Text> : null}
           {error ? <Text style={{ color: '#FCA5A5', fontSize: 13, textAlign: 'center' }}>{error}</Text> : null}
           <Text style={{ color: BRAND.textFaint, fontSize: 12, textAlign: 'center', marginTop: 4 }}>
-            Online approval required. Admins see your Google email, device code, platform, first login, online status while the app is open, last check-in and any city you choose to share. Financial records stay on your phone or in your own backups.
+            Sign in online for device approval. Once approved, you can use this device offline. Admins see your Google email, device code, platform, first login, online status, last check-in and any city you choose to share. Financial records stay on your phone or in your own backups.
           </Text>
         </View>
       </ScrollView>

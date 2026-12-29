@@ -1,4 +1,5 @@
 import dayjs, { type Dayjs } from 'dayjs';
+import type { AccountType, PaymentMode } from '@/db/types';
 
 const nf = (digits: number) => new Intl.NumberFormat('en-IN', { minimumFractionDigits: digits, maximumFractionDigits: digits });
 const nf0 = nf(0);
@@ -129,6 +130,24 @@ export const PAYMENT_MODES = [
 ] as const;
 
 export const paymentModeLabel = (k: string) => PAYMENT_MODES.find((m) => m.key === k)?.label ?? 'Other';
+
+export function paymentModesFor(type?: AccountType) {
+  return PAYMENT_MODES.filter(({ key }) => {
+    if (type === 'cash') return key === 'cash';
+    if (type === 'wallet') return key === 'upi' || key === 'other';
+    if (type === 'card') return key === 'card' || key === 'upi' || key === 'other';
+    return type !== 'bank' || key !== 'cash';
+  });
+}
+
+export function paymentForAccount(type?: AccountType, choice?: PaymentMode | null): PaymentMode {
+  if (choice && paymentModesFor(type).some(m => m.key === choice)) return choice;
+  return type === 'cash' ? 'cash' : type === 'card' ? 'card' : 'upi';
+}
+
+export function transferMode(type?: AccountType): PaymentMode {
+  return type === 'card' ? 'card' : type === 'cash' ? 'cash' : type === 'wallet' ? 'other' : 'netbanking';
+}
 
 /** Small stable string hash (FNV-1a, 32-bit) → hex. */
 export function hashString(s: string): string {

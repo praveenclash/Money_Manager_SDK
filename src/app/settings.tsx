@@ -233,7 +233,7 @@ export default function Settings() {
         }
       />
       <T v="tiny" style={{ textAlign: 'center' }}>
-        Money Manager v{Constants.expoConfig?.version ?? '1.0.0'} · {user ? 'backed up to your Google Drive' : 'data stays on this device'}
+        Money Manager v{Constants.expoConfig?.version ?? '1.0.0'} · {user && s.driveLastBackup ? 'Last Drive backup ' + dayjs(s.driveLastBackup).format('D MMM YYYY') : 'Data stored on this device'}
       </T>
     </Screen>
   );

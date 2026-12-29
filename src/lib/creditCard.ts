@@ -13,7 +13,9 @@ export type CardEvent = {
   due?: number | null;
 };
 
-type Row = Pick<Transaction, 'id' | 'date' | 'type' | 'account_id' | 'to_account_id' | 'amount' | 'merchant' | 'note'>;
+type Row = Pick<Transaction, 'id' | 'date' | 'type' | 'account_id' | 'to_account_id' | 'amount' | 'merchant' | 'note'> & {
+  bank_destination?: string | null;
+};
 export type Statement = {
   close: number;
   due: number;
@@ -26,6 +28,25 @@ export type Statement = {
 
 const cents = (value: number) => Math.round(value * 100);
 const money = (value: number) => value / 100;
+
+/** Accept plain numbers and correctly grouped Indian or international currency amounts. */
+export function parseLimit(input: string): number | null {
+  const text = input.trim();
+  if (!/^(?:\d+|\d{1,2}(?:,\d{2})+,\d{3}|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?$/.test(text)) return null;
+  const value = Number(text.replace(/,/g, ''));
+  return Number.isSafeInteger(cents(value)) ? money(cents(value)) : null;
+}
+
+/** The available amount is a snapshot at account creation. Later entries move it automatically. */
+export function initialCardBalance(total: string, available: string) {
+  const limit = parseLimit(total);
+  if (!limit) return { error: 'Enter a positive total credit limit.' } as const;
+  const left = available.trim() ? parseLimit(available) : limit;
+  if (left == null || left > limit) return { error: 'Available limit must be between zero and the total limit.' } as const;
+  const used = money(cents(limit) - cents(left));
+  return { limit, available: left, used, opening: used ? -used : 0 } as const;
+}
+
 const dateIn = (month: dayjs.Dayjs, day: number) => month.startOf('month').date(Math.min(day, month.daysInMonth()));
 export function closingAt(time: number, day: number) {
   const month = dayjs(time).startOf('month');
@@ -139,7 +160,9 @@ export async function loadCards(db: SQLiteDatabase, now = Date.now()) {
   const cards = await db.getAllAsync<Account>("SELECT * FROM accounts WHERE type='card' AND archived=0 ORDER BY sort, created_at");
   return Promise.all(cards.map(async card => {
     const rows = await db.getAllAsync<Row>(
-      "SELECT id,date,type,account_id,to_account_id,amount,merchant,note FROM transactions WHERE (account_id=? OR (type='transfer' AND to_account_id=?)) AND date<=? ORDER BY date,created_at",
+      `SELECT t.id,t.date,t.type,t.account_id,t.to_account_id,t.amount,t.merchant,t.note,b.name bank_destination
+       FROM transactions t LEFT JOIN accounts b ON t.type='transfer' AND b.id=t.to_account_id AND b.type='bank'
+       WHERE (t.account_id=? OR (t.type='transfer' AND t.to_account_id=?)) AND t.date<=? ORDER BY t.date,t.created_at`,
       [card.id, card.id, now]);
     const events = await db.getAllAsync<CardEvent>('SELECT * FROM card_events WHERE account_id=? AND dismissed=0 ORDER BY date', [card.id]);
     return cardLedger(card, rows, events, now);

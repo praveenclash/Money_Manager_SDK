@@ -12,6 +12,7 @@
  */
 import { Platform, TurboModuleRegistry } from 'react-native';
 import type * as GoogleSigninModule from '@react-native-google-signin/google-signin';
+import { clearOfflineApproval } from './offlineApproval';
 
 /** Only files this app creates are visible to it (non-sensitive scope). */
 export const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
@@ -59,7 +60,8 @@ function ensureConfigured(): Lib {
     g.GoogleSignin.configure({
       webClientId: WEB_CLIENT_ID || undefined,
       iosClientId: IOS_CLIENT_ID || undefined,
-      scopes: [DRIVE_SCOPE],
+      // Basic profile and email only. Drive consent is a separate, optional action.
+      scopes: [],
       offlineAccess: false,
     });
     configured = true;
@@ -82,11 +84,15 @@ export async function googleSignIn(): Promise<GoogleUser | null> {
   try {
     const res = await g.GoogleSignin.signIn();
     if (!g.isSuccessResponse(res)) return null;
+    await clearOfflineApproval();
     return toUser(res.data.user);
   } catch (e) {
     if (g.isErrorWithCode(e)) {
       if (e.code === g.statusCodes.IN_PROGRESS) return null;
       if (e.code === g.statusCodes.PLAY_SERVICES_NOT_AVAILABLE) throw new Error('Google Play services is not available on this phone.');
+      if (e.code === '403' || e.code === 'access_denied') {
+        throw new Error('Google blocked this account. Contact the app owner to check Google OAuth test access.');
+      }
       if (e.code === 'DEVELOPER_ERROR' || e.code === '10')
         throw new Error('Google sign-in is not configured for this build (check the Android OAuth client SHA-1 and package name).');
     }
@@ -110,13 +116,17 @@ export async function googleRestore(): Promise<GoogleUser | null> {
 export async function googleIdentityToken(expectedId: string) {
   const g = ensureConfigured();
   const restored = await g.GoogleSignin.signInSilently();
-  if (restored.type !== 'success' || restored.data.user.id !== expectedId) throw new Error('Sign in again');
-  const { idToken } = await g.GoogleSignin.getTokens();
+  if (restored.type !== 'success' || restored.data.user.id !== expectedId) {
+    await clearOfflineApproval().catch(() => {});
+    throw new Error('Sign in again');
+  }
+  const idToken = restored.data.idToken ?? (await g.GoogleSignin.getTokens()).idToken;
   if (!idToken) throw new Error('Google ID token unavailable');
   return idToken;
 }
 
 export async function googleSignOut() {
+  await clearOfflineApproval().catch(() => {});
   const g = google();
   if (!g || !configured) return;
   try {
@@ -126,13 +136,29 @@ export async function googleSignOut() {
   }
 }
 
-/** Fresh OAuth access token for Google REST APIs (Drive). */
-export async function googleAccessToken(): Promise<string> {
+export function hasDriveAccess(expectedId: string): boolean {
+  if (googleUnavailableReason()) return false;
+  const current = ensureConfigured().GoogleSignin.getCurrentUser();
+  return current?.user.id === expectedId && current.scopes.includes(DRIVE_SCOPE);
+}
+
+/** Only called by the Connect Drive button, never by startup or automatic backup. */
+export async function connectDrive(expectedId: string) {
   const g = ensureConfigured();
-  if (!g.GoogleSignin.getCurrentUser()) {
-    const r = await g.GoogleSignin.signInSilently();
-    if (r.type !== 'success') throw new Error('Sign in with Google first');
+  const user = await googleRestore();
+  if (user?.id !== expectedId) throw new Error('Sign in again with the same Google account.');
+  if (hasDriveAccess(expectedId)) return;
+  const result = await g.GoogleSignin.addScopes({ scopes: [DRIVE_SCOPE] });
+  if (result?.type !== 'success' || result.data.user.id !== expectedId || !hasDriveAccess(expectedId)) {
+    throw new Error('Drive permission was not granted. Local data is still available.');
   }
+}
+
+/** Background requests must never open a Google consent prompt. */
+export async function googleAccessToken(expectedId?: string): Promise<string> {
+  if (!expectedId || !hasDriveAccess(expectedId)) throw new Error('Connect Google Drive in CSV & backup first.');
+  const g = ensureConfigured();
   const { accessToken } = await g.GoogleSignin.getTokens();
+  if (!hasDriveAccess(expectedId)) throw new Error('Google account changed. Reconnect Drive.');
   return accessToken;
 }

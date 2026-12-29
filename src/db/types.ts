@@ -121,6 +121,8 @@ export type TxnView = Transaction & {
   category_color: string | null;
   account_name: string | null;
   to_account_name: string | null;
+  account_type?: AccountType | null;
+  to_account_type?: AccountType | null;
   /** How many bills / receipts are attached. */
   files?: number;
 };

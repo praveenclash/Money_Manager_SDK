@@ -17,7 +17,7 @@ const UPLOAD = 'https://www.googleapis.com/upload/drive/v3/files';
 export type DriveFile = { id: string; name: string; modifiedTime: string; size?: string };
 
 async function call(url: string, init: RequestInit = {}) {
-  const token = await googleAccessToken();
+  const token = await googleAccessToken(useSettings.getState().authUser?.id);
   const res = await fetch(url, { ...init, headers: { Authorization: `Bearer ${token}`, ...(init.headers ?? {}) } });
   if (!res.ok) {
     const text = await res.text().catch(() => '');

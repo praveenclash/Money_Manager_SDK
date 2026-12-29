@@ -8,7 +8,9 @@ import { findTransferTwins, listAccounts, saveTxn, smsEntriesToTransfer } from '
 import { useTheme } from '@/theme';
 import { bumpData } from '@/store/dataVersion';
 import { ensureNotificationPermission } from '@/lib/notify';
-import { loadCards, saveCardSettings, saveCardEvent, type CardLedger, type CardEvent, type Statement } from '@/lib/creditCard';
+import { loadCards, parseLimit, saveCardSettings, saveCardEvent, type CardLedger, type CardEvent, type Statement } from '@/lib/creditCard';
+import type { AccountType } from '@/db/types';
+import { transferMode } from '@/lib/format';
 import { CardAmounts } from '@/components/CardSummary';
 import { DateTimeField, useMoney } from '@/components/finance';
 import { Button, Card, Chip, ChipRow, EmptyState, Input, Screen, SectionTitle, Sheet, SwitchRow, T, toast } from '@/components/ui';
@@ -18,28 +20,28 @@ const number = (value: string) => Number(value.replace(/,/g, '').trim());
 
 export default function CreditCards() {
   const params = useLocalSearchParams<{ id?: string }>();
-  const [selected, setSelected] = useState(params.id);
+  const addCard = () => router.push({ pathname: '/accounts', params: { newCard: '1' } });
   const { data, loading } = useDbQuery(async db => ({
     cards: await loadCards(db),
     sources: (await listAccounts(db)).filter(a => a.type !== 'card'),
   }), [], null);
-  const current = data?.cards.find(c => c.card.id === selected) ?? data?.cards[0];
+  const current = data?.cards.find(c => c.card.id === params.id) ?? data?.cards[0];
   return <Screen>
     <SectionTitle title="Your cards" action="Manage accounts" onAction={() => router.push('/accounts')} />
     {!loading && !current ? <Card>
-      <EmptyState icon="credit-card-outline" title="Add a credit card" subtitle="In Accounts, add an account and select Card. Include the last four digits to match SMS." />
-      <Button title="Open accounts" onPress={() => router.push('/accounts')} />
+      <EmptyState icon="credit-card-outline" title="Add a credit card" subtitle="Set your credit limit, available amount and billing dates. Include the last four digits to match SMS." />
+      <Button title="Add credit card" icon="plus" onPress={addCard} />
     </Card> : null}
     {data && current ? <>
-      {data.cards.length > 1 ? <ChipRow>{data.cards.map(({ card }) =>
-        <Chip key={card.id} label={card.name} selected={current.card.id === card.id} onPress={() => setSelected(card.id)} />
-      )}</ChipRow> : null}
+      <ChipRow>{data.cards.map(({ card }) =>
+        <Chip key={card.id} label={card.name} selected={current.card.id === card.id} onPress={() => router.setParams({ id: card.id })} />
+      )}<Chip label="Add card" icon="plus" onPress={addCard} /></ChipRow>
       <Details key={current.card.id} ledger={current} sources={data.sources} />
     </> : null}
   </Screen>;
 }
 
-function Details({ ledger: l, sources }: { ledger: CardLedger; sources: { id: string; name: string }[] }) {
+function Details({ ledger: l, sources }: { ledger: CardLedger; sources: { id: string; name: string; type: AccountType }[] }) {
   const db = useSQLiteContext();
   const t = useTheme();
   const { fmt } = useMoney();
@@ -80,8 +82,10 @@ function Details({ ledger: l, sources }: { ledger: CardLedger; sources: { id: st
   };
   const save = async () => {
     if (sheet === 'settings') {
+      const limit = settings.limit.trim() ? parseLimit(settings.limit) : 0;
+      if (limit == null || (settings.limit.trim() && limit === 0)) throw new Error('Enter a positive credit limit or leave it blank');
       if (settings.alerts && !(await ensureNotificationPermission())) throw new Error('Allow notifications or turn off reminders');
-      await saveCardSettings(db, card.id, number(settings.day), number(settings.due), number(settings.limit), settings.alerts);
+      await saveCardSettings(db, card.id, number(settings.day), number(settings.due), limit, settings.alerts);
       return;
     }
     const value = number(amount);
@@ -97,7 +101,7 @@ function Details({ ledger: l, sources }: { ledger: CardLedger; sources: { id: st
     if (!source || !sources.some(a => a.id === source)) throw new Error('Choose the account you paid from');
     if (value < 0.01 || date > Date.now()) throw new Error('Check payment amount and date');
     await saveTxn(db, { type: 'transfer', amount: value, account_id: source, to_account_id: card.id, date,
-      payment_mode: 'netbanking', merchant: 'Credit card payment', note: card.name });
+      payment_mode: transferMode(sources.find(a => a.id === source)?.type), merchant: 'Credit card payment', note: card.name });
     toast('Payment recorded');
   };
   const submit = async () => {
@@ -141,11 +145,18 @@ function Details({ ledger: l, sources }: { ledger: CardLedger; sources: { id: st
         <View style={{ backgroundColor: t.cardAlt, height: 8, borderRadius: 4, overflow: 'hidden' }}>
           <View style={{ backgroundColor: usage > 100 ? t.danger : card.color, width: `${Math.min(100, usage)}%`, height: 8 }} />
         </View>
-        <T v="tiny">{fmt(l.available)} available of {fmt(card.credit_limit)} · {Math.round(usage)}% used</T>
+        <View style={{ flexDirection: 'row', gap: 12 }}>
+          <View style={{ flex: 1 }}><T v="tiny">{l.available < 0 ? 'Over limit' : 'Available limit'}</T>
+            <T v="label" fit color={l.available < 0 ? t.danger : t.income}>{fmt(Math.abs(l.available))}</T></View>
+          <View style={{ flex: 1 }}><T v="tiny">Total limit · {Math.round(usage)}% used</T>
+            <T v="label" fit>{fmt(card.credit_limit)}</T></View>
+        </View>
       </> : <Button small variant="secondary" title="Set credit limit and billing dates" onPress={openSettings} />}
       <CardAmounts cards={[l]} />
       <T v="tiny">Next statement {dateText(l.next)} · due {dateText(l.nextDue)}</T>
       <Button title="Record payment" icon="bank-transfer" variant="gradient" onPress={() => pay()} />
+      <Button title="Transfer to bank" icon="bank-transfer-out" variant="secondary" small onPress={() =>
+        router.push({ pathname: '/transaction/new', params: { type: 'transfer', fromCard: card.id } })} />
       <Button title="Add card EMI" icon="calendar-clock" variant="secondary" small onPress={() => router.push({ pathname: '/bills', params: { emiCard: card.id } })} />
       <T v="tiny">Use EMI for instalments charged to this card. Avoid recording the full purchase twice.</T>
     </Card>
@@ -182,7 +193,7 @@ function Details({ ledger: l, sources }: { ledger: CardLedger; sources: { id: st
     </> : <>
       {!rows.length ? <T v="small">No entries yet</T> : null}
       {rows.slice(0, count).map(r => <Card key={r.id} onPress={() => router.push({ pathname: '/transaction/[id]', params: { id: r.id } })}>
-        <T v="label">{r.merchant || r.note || 'Card transaction'}</T>
+        <T v="label">{r.bank_destination ? 'Credit card → ' + r.bank_destination : r.merchant || r.note || 'Card transaction'}</T>
         <T v="small">{dateText(r.date)} · {r.type === 'income' || r.to_account_id === card.id ? 'Credit' : 'Debit'} {fmt(r.amount)}</T>
       </Card>)}
     </>}

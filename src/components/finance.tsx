@@ -26,6 +26,7 @@ export function TxnRow({ t, onPress, onLongPress }: { t: TxnView; onPress?: () =
   const { fmt } = useMoney();
   // Money reminder rows: money lent out of an account, or got back into one.
   const lend = t.lending_id ? (t.id === 'lend-' + t.lending_id ? 'out' : 'back') : null;
+  const fromCard = !lend && t.type === 'transfer' && t.account_type === 'card' && t.to_account_type === 'bank';
   const color = lend ? (lend === 'back' ? th.income : th.transfer) : t.type === 'income' ? th.income : t.type === 'transfer' ? th.transfer : th.expense;
   const icon = lend ? (lend === 'back' ? 'hand-coin' : 'account-arrow-right') : t.type === 'transfer' ? 'bank-transfer' : (t.category_icon ?? 'help-circle-outline');
   const iconColor = lend ? color : t.type === 'transfer' ? th.transfer : (t.category_color ?? '#94A3B8');
@@ -35,7 +36,7 @@ export function TxnRow({ t, onPress, onLongPress }: { t: TxnView; onPress?: () =
       ? `${t.account_name ?? 'Account'} → ${t.to_account_name ?? 'Account'}`
       : t.merchant || t.category_name || 'Uncategorised';
   const sub = [
-    lend ? `Money reminder · ${(lend === 'out' ? t.account_name : t.to_account_name) ?? 'Account'}` : t.type === 'transfer' ? 'Transfer' : t.merchant ? t.category_name : t.note,
+    lend ? `Money reminder · ${(lend === 'out' ? t.account_name : t.to_account_name) ?? 'Account'}` : fromCard ? 'From credit card' : t.type === 'transfer' ? 'Transfer' : t.merchant ? t.category_name : t.note,
     t.account_name && t.type !== 'transfer' ? t.account_name : null,
     timeLabel(t.date),
   ]
@@ -43,7 +44,7 @@ export function TxnRow({ t, onPress, onLongPress }: { t: TxnView; onPress?: () =
     .join(' · ');
   return (
     <Pressable onPress={onPress} onLongPress={onLongPress} style={({ pressed }) => ({ flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 10, opacity: pressed ? 0.7 : 1 })}>
-      <IconCircle icon={icon} color={iconColor} size={42} />
+      <IconCircle icon={fromCard ? 'credit-card-outline' : icon} color={iconColor} size={42} />
       <View style={{ flex: 1, minWidth: 0 }}>
         <T v="label" numberOfLines={1}>
           {title}
@@ -58,7 +59,7 @@ export function TxnRow({ t, onPress, onLongPress }: { t: TxnView; onPress?: () =
           {t.source === 'sms' ? <Icon name="message-processing-outline" size={12} color={th.textFaint} /> : null}
           {t.source === 'recurring' ? <Icon name="repeat" size={12} color={th.textFaint} /> : null}
           {'files' in t && t.files ? <Icon name="paperclip" size={12} color={th.textFaint} /> : null}
-          <T v="tiny">{paymentModeLabel(t.payment_mode)}</T>
+          <T v="tiny">{paymentModeLabel(fromCard ? 'card' : t.account_type === 'cash' ? 'cash' : t.payment_mode)}</T>
         </View>
       </View>
     </Pressable>
