@@ -20,6 +20,7 @@ async function hasRecords(db: SQLiteDatabase) {
     OR EXISTS (SELECT 1 FROM goals) OR EXISTS (SELECT 1 FROM budgets)
     OR EXISTS (SELECT 1 FROM recurring) OR EXISTS (SELECT 1 FROM lendings)
     OR EXISTS (SELECT 1 FROM pocket) OR EXISTS (SELECT 1 FROM sms_messages)
+    OR EXISTS (SELECT 1 FROM borrows) OR EXISTS (SELECT 1 FROM pf_entries)
     OR EXISTS (SELECT 1 FROM notifications) OR EXISTS (SELECT 1 FROM merchant_rules)
     OR EXISTS (SELECT 1 FROM settings WHERE key IN ('userName','sheetUrl','sheetSecret','driveLastBackup','appLock')
                AND value NOT IN ('""','false','0','null'))`);

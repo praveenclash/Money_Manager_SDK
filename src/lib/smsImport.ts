@@ -3,17 +3,18 @@ import { create } from 'zustand';
 import type { SQLiteDatabase } from 'expo-sqlite';
 import { SmsReader, type RawSms } from '@modules/sms-reader';
 import { write } from '@/db/write';
-import { bankFromSms, cardNotice, findRef, classifySms, isPhoneNumberSender, isPromoSender, senderCode, type ParsedTxn } from './smsParser';
+import { bankFromSms, cardNotice, findRef, findTxnAmount, classifySms, isPhoneNumberSender, isPromoSender, senderCode, type ParsedTxn } from './smsParser';
 import { saveCardEvent } from './creditCard';
-import { findSenderRule, isBlockedSender, senderKey } from './senders';
+import { findSenderRule, isBlockedSender, keyMatches, senderKey } from './senders';
 import { guessCategory } from './categorize';
-import { hashString } from './format';
+import { bankKey, banksIn, hashString } from './format';
 import {
   accountTailMatches,
   findAccountByTail,
   insertSms,
   listCategories,
   listRecurring,
+  findBillTwins,
   saveAccount,
   saveTxn,
   setSmsStatus,
@@ -32,6 +33,8 @@ import {
   smsEntriesToTransfer,
   type TxnInput,
 } from '@/db/repo';
+import { loadPersonAliases } from '@/db/people';
+import { afterAdd } from '@/db/move';
 import { personIn, pickLending } from './lendMatch';
 import { syncLendReminder } from './notify';
 import { billNameMatches, installmentAmount, markRecurringPaid, postInTransaction, syncBillReminder } from './recurring';
@@ -168,10 +171,20 @@ function merchantConflict(entry: Transaction | undefined, merchant: string | nul
  * Classifies and stores a batch of SMS. Safe to call many times with the same
  * messages: each SMS is keyed by a hash of sender + body.
  */
+/** A spend from an add-on card's digits (Cardholders on the credit card): tag who used the card. */
+async function tagCardUser(db: SQLiteDatabase, txnId: string, accountId: string | null | undefined, tail: string | null | undefined) {
+  if (!accountId || !tail) return;
+  const user = await db.getFirstAsync<{ id: string }>(
+    "SELECT id FROM card_users WHERE account_id = ? AND archived = 0 AND last4 IS NOT NULL AND ? LIKE '%' || last4 LIMIT 1", [accountId, tail]);
+  if (user) await db.runAsync('UPDATE transactions SET card_user_id = ? WHERE id = ? AND card_user_id IS NULL', [user.id, txnId]);
+}
+
 export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: { autoImport?: boolean } = {}): Promise<ImportResult> {
   const settings = getSettings();
   const autoImport = settings.smsAutoImport;
   const res = emptyResult();
+  // the names each person's bank SMS use (People & SMS names), for money back / loans / splits
+  await loadPersonAliases(db);
   const categories = await listCategories(db);
 
   // oldest first, so balances end on the latest value
@@ -218,12 +231,16 @@ export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: 
       }
 
       if (c.status === 'ignore') {
+        // the lender saying an EMI was received: marks that loan's EMI paid (when its SMS sender is set on the loan)
+        if (c.reason === 'loan-emi-received') await loanEmiReceived(db, sms, id);
         res.ignored++;
         continue; // not stored: keeps personal SMS off the device DB
       }
 
       if (c.status === 'upcoming') {
-        const info: UpcomingInfo = { amount: c.amount, merchant: c.merchant, accountTail: c.accountTail, bank: rule?.label || c.bank, dueDate: c.dueDate };
+        // a loan's own notice ("EMI … will be processed on 03-JAN"): shown under that loan's name
+        const loan = await loanForSms(db, sms.address, sms.body);
+        const info: UpcomingInfo = { amount: c.amount, merchant: loan?.title ?? c.merchant, accountTail: c.accountTail, bank: rule?.label || c.bank, dueDate: c.dueDate };
         await insertSms(db, { id, sms_id: sms.id, address: sms.address, body: sms.body, date: sms.date || Date.now(), status: 'upcoming', parsed: JSON.stringify(info), txn_id: null });
         res.upcoming++;
         continue;
@@ -331,6 +348,7 @@ export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: 
 
       if (autoAdd && !draft.dupOf) {
         const txnId = await saveTxn(db, draft, { silent: true });
+        await tagCardUser(db, txnId, draft.account_id, t.accountTail);
         await insertSms(db, { id, sms_id: sms.id, address: sms.address, body: sms.body, date: when, status: 'imported', parsed: JSON.stringify(draft), txn_id: txnId });
         // the "will be debited" alert for this money is done: off Home / the Upcoming tab
         if (kind === 'expense') {
@@ -350,8 +368,15 @@ export async function processSmsBatch(db: SQLiteDatabase, list: RawSms[], opts: 
           }
           continue;
         }
+        // a spend on a card someone else uses = money they owe you; their lump-sum payback clears their reminders
+        const routed = kind === 'expense' || kind === 'income' ? await afterAdd(db, txnId, `${t.merchant ?? ''} ${sms.body}`) : { id: txnId, kind: null };
+        if (routed.kind === 'moneyBack') {
+          res.repaid++;
+          res.repaidTxns.push({ id: routed.id, lendingId: routed.lendingId ?? '', amount: t.amount, person: routed.person ?? '', left: routed.left ?? 0 });
+          continue;
+        }
         res.added++;
-        res.addedTxns.push({ id: txnId, amount: t.amount, type: kind, merchant: t.merchant, ...(cardTo ? { via: 'card' as const } : {}) });
+        res.addedTxns.push({ id: routed.id, amount: t.amount, type: kind, merchant: t.merchant, ...(cardTo ? { via: 'card' as const } : {}) });
       } else {
         await insertSms(db, { id, sms_id: sms.id, address: sms.address, body: sms.body, date: when, status: 'pending', parsed: JSON.stringify(draft), txn_id: null });
         res.pending++;
@@ -466,6 +491,7 @@ export async function acceptPendingSms(
     await validateDraft(db, draft);
     const reviewed = { ...draft, id: undefined, source: 'sms' as const, sms_hash: msg.id };
     const id = await saveTxn(db, reviewed, { silent: true });
+    await tagCardUser(db, id, reviewed.account_id, draft.accountTail);
     await db.runAsync("UPDATE sms_messages SET status='imported', parsed=?, txn_id=? WHERE id=?", [JSON.stringify(reviewed), id, msg.id]);
     await applyReviewedBalance(db, draft, msg.id);
     return id;
@@ -476,8 +502,78 @@ export async function acceptPendingSms(
   if (draft.type === 'expense' || draft.type === 'income') {
     const merged = await mergeSelfTransfer(db, txnId);
     if (merged) return { id: merged.id, linked: false };
+    // a card someone else uses / a lump-sum payback (as when the SMS is added by itself)
+    const routed = await afterAdd(db, txnId, text);
+    if (routed.kind === 'moneyBack') return { id: routed.id, linked: false, repaid: { id: routed.id, lendingId: routed.lendingId ?? '', amount: draft.amount, person: routed.person ?? '', left: routed.left ?? 0 } };
+    return { id: routed.id, linked: false };
   }
   return { id: txnId, linked: false };
+}
+
+/**
+ * The loan / EMI whose SMS sender is this one (Bills → loan → SMS sender ID), and whose loan number digits (if set)
+ * are in the SMS. Null when none or it is not clear which.
+ */
+export async function loanForSms(db: SQLiteDatabase, address: string, body: string) {
+  const key = senderKey(address);
+  const text = body.replace(/[^0-9A-Za-z]/g, '').toUpperCase();
+  const loans = (await listRecurring(db)).filter((b) => b.sms_sender && keyMatches(key, b.sms_sender) && (!b.sms_ref || text.includes(b.sms_ref.toUpperCase())));
+  const withRef = loans.filter((b) => b.sms_ref);
+  const list = withRef.length ? withRef : loans;
+  return list.length === 1 ? list[0] : list.find((b) => b.active && Math.abs(installmentAmount(b) - (findTxnAmount(body) ?? -1)) < 1) ?? null;
+}
+
+/**
+ * "We have received your EMI payment of Rs.6112" from the lender: that loan's EMI is paid. Uses the bank debit SMS
+ * entry already in Activity (else records the payment; a bank SMS coming later links to it, not a second entry). Does
+ * nothing when this EMI is already recorded (its bank debit marked it) or the amount is not the EMI.
+ */
+export async function loanEmiReceived(db: SQLiteDatabase, sms: RawSms, id: string) {
+  const bill = await loanForSms(db, sms.address, sms.body);
+  const amount = findTxnAmount(sms.body);
+  if (!bill || !bill.active || !amount || Math.abs(amount - installmentAmount(bill)) > 1) return null;
+  const when = sms.date || Date.now();
+  const done = await db.getFirstAsync<{ id: string }>('SELECT id FROM transactions WHERE recurring_id = ? AND ABS(date - ?) <= ?', [bill.id, when, 10 * 864e5]);
+  if (!done) {
+    const twin = (await findBillTwins(db, { ...bill, amount: installmentAmount(bill) }, when))[0];
+    const r = await markRecurringPaid(db, bill, when, { fromTxnId: twin?.id });
+    if (!r.changed) return null;
+  }
+  // remembered (no text kept), so reading the inbox again does not mark it twice
+  await insertSms(db, { id, sms_id: sms.id, address: sms.address, body: '', date: when, status: 'ignored', parsed: null, txn_id: null });
+  return bill.title;
+}
+
+/**
+ * Entries an older build added from SMS that were not money moving: a loan's "EMI will be processed on…" notice
+ * (now Upcoming) and a lender's "EMI received" (the bank debit has it). Removed; the SMS stays (as Upcoming).
+ * Returns how many.
+ */
+export async function repairMisreadSms(db: SQLiteDatabase) {
+  const rows = await db.getAllAsync<{ id: string; address: string; body: string; txn_id: string; date: number }>(
+    `SELECT s.id, s.address, s.body, s.txn_id, s.date FROM sms_messages s JOIN transactions t ON t.id = s.txn_id
+      WHERE s.status = 'imported' AND s.body <> '' AND t.source = 'sms' AND t.sms_hash = s.id AND t.type IN ('income', 'expense')
+        AND t.lending_id IS NULL AND t.recurring_id IS NULL AND t.split_id IS NULL`,
+  );
+  let n = 0;
+  for (const r of rows) {
+    const decision = senderDecision(r.address);
+    const rule = decision.allowed ? decision.rule : undefined;
+    const c = classifySms(r.address, r.body, { trusted: !!rule });
+    const upcoming = c.status === 'upcoming';
+    if (!upcoming && !(c.status === 'ignore' && c.reason === 'loan-emi-received')) continue;
+    const loan = upcoming ? await loanForSms(db, r.address, r.body) : null;
+    await write(db, async () => {
+      await db.runAsync('DELETE FROM transactions WHERE id = ?', [r.txn_id]);
+      if (c.status === 'upcoming') {
+        const info: UpcomingInfo = { amount: c.amount, merchant: loan?.title ?? c.merchant, accountTail: c.accountTail, bank: rule?.label || c.bank, dueDate: c.dueDate };
+        await db.runAsync("UPDATE sms_messages SET status = 'upcoming', parsed = ?, txn_id = NULL WHERE id = ?", [JSON.stringify(info), r.id]);
+      } else await db.runAsync("UPDATE sms_messages SET status = 'ignored', parsed = NULL, body = '', txn_id = NULL WHERE id = ?", [r.id]);
+    });
+    n++;
+  }
+  if (n) bumpData();
+  return n;
 }
 
 export async function readPending(db: SQLiteDatabase, id: string) {
@@ -564,14 +660,23 @@ const CARD_PAY_RE = /\bcredit\s*card\b[^.]{0,40}\b(?:payment|bill|dues?)\b|\b(?:
  */
 export async function cardPaymentTarget(db: SQLiteDatabase, body: string, fromAccountId: string): Promise<string | null> {
   if (!CARD_PAY_RE.test(body)) return null;
-  const accs = await db.getAllAsync<{ id: string; type: string; last4: string | null }>('SELECT id, type, last4 FROM accounts WHERE archived = 0');
+  const accs = await db.getAllAsync<{ id: string; type: string; last4: string | null; bank: string | null }>('SELECT id, type, last4, bank FROM accounts WHERE archived = 0');
   const from = accs.find((a) => a.id === fromAccountId);
   if (!from || from.type === 'card') return null;
   const cards = accs.filter((a) => a.type === 'card');
   if (!cards.length) return null;
-  const digits = [...body.matchAll(/card[^0-9]{0,24}?(\d{4,})\b/gi)].map((m) => m[1].slice(-4));
-  const hits = cards.filter(c => c.last4 && digits.includes(c.last4.slice(-4)));
-  return hits.length === 1 ? hits[0].id : !digits.length && cards.length === 1 ? cards[0].id : null;
+  // the number after "card" (XX1111), not a reference number further on ("card bill payment, ref 6000…")
+  const digits = [...body.matchAll(/card[^0-9]{0,24}?(\d{4,})\b/gi)].filter((m) => !/\b(ref|utr|rrn|txn|imps|neft|upi|id)\b/i.test(m[0])).map((m) => m[1].slice(-4));
+  // the card's own digits, or an add-on card's (its bill is the main card's)
+  const users = await db.getAllAsync<{ account_id: string; last4: string }>('SELECT account_id, last4 FROM card_users WHERE archived = 0 AND last4 IS NOT NULL');
+  const hits = cards.filter((c) => (c.last4 && digits.includes(c.last4.slice(-4))) || users.some((u) => u.account_id === c.id && digits.includes(u.last4)));
+  if (hits.length === 1) return hits[0].id;
+  if (digits.length) return null;
+  if (cards.length === 1) return cards[0].id;
+  // no digits: the only card of the bank the SMS names ("towards your SBI Card"); several (3 SBI cards) → Review asks
+  const named = banksIn(body);
+  const ofBank = cards.filter((c) => named.has(bankKey(c.bank)));
+  return ofBank.length === 1 ? ofBank[0].id : null;
 }
 
 /**

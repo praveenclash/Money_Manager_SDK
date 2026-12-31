@@ -140,6 +140,44 @@ export function paymentModesFor(type?: AccountType) {
   });
 }
 
+const BANK_ALIASES: [RegExp, string][] = [
+  [/\bstate bank\b|\bsbi\b/, 'sbi'],
+  [/\bindian overseas\b|\biob\b/, 'iob'],
+  [/\bunion bank\b/, 'union'],
+  [/\bcentral bank\b/, 'cbi'],
+  [/\bbank of india\b|\bboi\b/, 'boi'],
+  [/\bbank of baroda\b|\bbob\b/, 'bob'],
+  [/\bpunjab national\b|\bpnb\b/, 'pnb'],
+  [/\bindian bank\b/, 'indianbank'],
+  [/\bhdfc\b/, 'hdfc'],
+  [/\bicici\b/, 'icici'],
+  [/\baxis\b/, 'axis'],
+  [/\bkotak\b/, 'kotak'],
+  [/\bidfc\b/, 'idfc'],
+  [/\byes bank\b/, 'yes'],
+  [/\bindusind\b/, 'indusind'],
+  [/\bamerican express\b|\bamex\b/, 'amex'],
+  [/\bstandard chartered\b/, 'sc'],
+  [/\bcanara\b/, 'canara'],
+  [/\bfederal\b/, 'federal'],
+  [/\bhsbc\b/, 'hsbc'],
+  [/\brbl\b/, 'rbl'],
+  [/\bau small\b|\bau bank\b/, 'au'],
+];
+
+/** Every bank a text names ("…towards your SBI Card" → sbi). */
+export function banksIn(text: string) {
+  const s = ' ' + text.toLowerCase().replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, ' ').trim() + ' ';
+  return new Set(BANK_ALIASES.filter(([re]) => re.test(s)).map(([, key]) => key));
+}
+
+/** One key per bank however it is written: "SBI Card", "State Bank of India", " sbi" → "sbi" ('' = no bank). */
+export function bankKey(name?: string | null) {
+  const s = ' ' + (name ?? '').toLowerCase().replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, ' ').trim() + ' ';
+  for (const [re, key] of BANK_ALIASES) if (re.test(s)) return key;
+  return s.replace(/\b(credit|debit|cards?|bank|ltd|limited|of|india|the)\b/g, ' ').replace(/\s+/g, '');
+}
+
 export function paymentForAccount(type?: AccountType, choice?: PaymentMode | null): PaymentMode {
   if (choice && paymentModesFor(type).some(m => m.key === choice)) return choice;
   return type === 'cash' ? 'cash' : type === 'card' ? 'card' : 'upi';

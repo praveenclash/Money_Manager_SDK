@@ -21,30 +21,58 @@ export function useMoney() {
   };
 }
 
-export function TxnRow({ t, onPress, onLongPress }: { t: TxnView; onPress?: () => void; onLongPress?: () => void }) {
+/** Keep the first spelling a person used, even when a tag occurs more than once. */
+export function transactionTags(value?: string | null) {
+  const tags = new Map<string, string>();
+  for (const token of value?.split(',') ?? []) {
+    const label = token.trim().replace(/^#+/, '').trim();
+    const key = label.toLowerCase();
+    if (label && !tags.has(key)) tags.set(key, label);
+  }
+  return Array.from(tags.values());
+}
+
+/** Linked movements are edited together with their source record. */
+export function managedTxnRoute(t: TxnView) {
+  if (t.id?.startsWith('borrow-') || t.id?.startsWith('repay-')) return '/borrow' as const;
+  if (t.id?.startsWith('pf-')) return '/pf' as const;
+  if (t.split_id) return t.lending_id ? '/lent' as const : '/splits' as const;
+}
+
+export function TxnRow({ t, onPress, onLongPress, onTag }: {
+  t: TxnView; onPress?: () => void; onLongPress?: () => void; onTag?: (tag: string) => void;
+}) {
   const th = useTheme();
   const { fmt } = useMoney();
+  const tags = transactionTags(t.tags);
+  const borrowed = t.id?.startsWith('borrow-');
+  const repaid = t.id?.startsWith('repay-');
+  const pf = t.id?.startsWith('pf-');
   // Money reminder rows: money lent out of an account, or got back into one.
   const lend = t.lending_id ? (t.id === 'lend-' + t.lending_id ? 'out' : 'back') : null;
   const fromCard = !lend && t.type === 'transfer' && t.account_type === 'card' && t.to_account_type === 'bank';
   const color = lend ? (lend === 'back' ? th.income : th.transfer) : t.type === 'income' ? th.income : t.type === 'transfer' ? th.transfer : th.expense;
   const icon = lend ? (lend === 'back' ? 'hand-coin' : 'account-arrow-right') : t.type === 'transfer' ? 'bank-transfer' : (t.category_icon ?? 'help-circle-outline');
   const iconColor = lend ? color : t.type === 'transfer' ? th.transfer : (t.category_color ?? '#94A3B8');
-  const title = lend
+  const title = borrowed ? `Borrowed from ${t.merchant || 'someone'}`
+    : repaid ? `Repaid ${t.merchant || 'someone'}`
+    : pf ? t.merchant || 'PF'
+    : lend
     ? `${lend === 'out' ? 'Lent to' : 'Got back from'} ${t.merchant ?? 'someone'}`
     : t.type === 'transfer'
       ? `${t.account_name ?? 'Account'} → ${t.to_account_name ?? 'Account'}`
       : t.merchant || t.category_name || 'Uncategorised';
   const sub = [
-    lend ? `Money reminder · ${(lend === 'out' ? t.account_name : t.to_account_name) ?? 'Account'}` : fromCard ? 'From credit card' : t.type === 'transfer' ? 'Transfer' : t.merchant ? t.category_name : t.note,
-    t.account_name && t.type !== 'transfer' ? t.account_name : null,
+    borrowed || repaid ? 'Loan' : pf ? t.note || 'PF' : lend ? `Money reminder · ${(lend === 'out' ? t.account_name : t.to_account_name) ?? 'Account'}` : fromCard ? 'From credit card' : t.type === 'transfer' ? 'Transfer' : t.merchant ? t.category_name : t.note,
+    borrowed || repaid || pf ? t.account_name || t.to_account_name : t.type !== 'transfer' ? t.account_name : null,
     timeLabel(t.date),
   ]
     .filter(Boolean)
     .join(' · ');
   return (
-    <Pressable onPress={onPress} onLongPress={onLongPress} style={({ pressed }) => ({ flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 10, opacity: pressed ? 0.7 : 1 })}>
-      <IconCircle icon={fromCard ? 'credit-card-outline' : icon} color={iconColor} size={42} />
+    <Pressable onPress={onPress} onLongPress={onLongPress} style={({ pressed }) => ({ paddingVertical: 10, opacity: pressed ? 0.7 : 1 })}>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+      <IconCircle icon={borrowed || repaid ? 'hand-coin' : pf ? 'piggy-bank-outline' : fromCard ? 'credit-card-outline' : icon} color={iconColor} size={42} />
       <View style={{ flex: 1, minWidth: 0 }}>
         <T v="label" numberOfLines={1}>
           {title}
@@ -54,7 +82,7 @@ export function TxnRow({ t, onPress, onLongPress }: { t: TxnView; onPress?: () =
         </T>
       </View>
       <View style={{ alignItems: 'flex-end', gap: 2, flexShrink: 0, maxWidth: '45%' }}>
-        <Text style={{ color, fontWeight: '700', fontSize: 15 }} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.7}>{fmt(t.type === 'expense' || lend === 'out' ? -t.amount : t.amount, { sign: t.type === 'income' || lend === 'back' })}</Text>
+        <Text style={{ color, fontWeight: '700', fontSize: 15 }} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.7}>{fmt(t.type === 'expense' || lend === 'out' || repaid ? -t.amount : t.amount, { sign: t.type === 'income' || lend === 'back' || borrowed })}</Text>
         <View style={{ flexDirection: 'row', gap: 4, alignItems: 'center' }}>
           {t.source === 'sms' ? <Icon name="message-processing-outline" size={12} color={th.textFaint} /> : null}
           {t.source === 'recurring' ? <Icon name="repeat" size={12} color={th.textFaint} /> : null}
@@ -62,6 +90,23 @@ export function TxnRow({ t, onPress, onLongPress }: { t: TxnView; onPress?: () =
           <T v="tiny">{paymentModeLabel(fromCard ? 'card' : t.account_type === 'cash' ? 'cash' : t.payment_mode)}</T>
         </View>
       </View>
+      </View>
+      {t.card_user_name || t.split_id || tags.length ? (
+        <View style={{ marginTop: 4, paddingLeft: 54, flexDirection: 'row', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+          {t.card_user_name ? <T v="tiny" numberOfLines={1} style={{ maxWidth: '100%' }}>Used by {t.card_user_name}</T> : null}
+          {t.split_id ? <T v="tiny" color={th.transfer}>Split with friends</T> : null}
+          {tags.map(tag => {
+            const label = <T v="tiny" color={th.primary} style={{ fontWeight: '700' }}>#{tag}</T>;
+            return onTag ? (
+              <Pressable key={tag} accessibilityRole="button" accessibilityLabel={`Filter by tag ${tag}`}
+                hitSlop={3} onPress={e => { e.stopPropagation(); onTag(tag); }}
+                style={{ borderRadius: 7, backgroundColor: th.primarySoft, paddingVertical: 5, paddingHorizontal: 7, maxWidth: '100%' }}>
+                {label}
+              </Pressable>
+            ) : <View key={tag} style={{ maxWidth: '100%' }}>{label}</View>;
+          })}
+        </View>
+      ) : null}
     </Pressable>
   );
 }

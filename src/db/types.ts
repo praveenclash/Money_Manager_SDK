@@ -23,6 +23,15 @@ export type Frequency = 'daily' | 'weekly' | 'monthly' | 'yearly';
 export type SmsStatus = 'pending' | 'imported' | 'ignored' | 'upcoming' | 'dismissed';
 
 export type Account = {
+  shared_limit_id?: string | null;
+  /** a card given to someone else: its spends are money they owe you (Money reminders), not your spending */
+  used_by?: string | null;
+  /** account group it is shown under (null = none) */
+  group_id?: string | null;
+  share_bank_limit?: number;
+  debit_last4?: string | null;
+  cycle_start?: number | null;
+  cycle_end?: number | null;
   statement_day?: number;
   payment_day?: number;
   credit_limit?: number | null;
@@ -92,6 +101,10 @@ export type Category = {
 };
 
 export type Transaction = {
+  card_user_id?: string | null;
+  coupon_discount?: number | null;
+  coupon_name?: string | null;
+  split_id?: string | null;
   id: string;
   type: TxnType;
   amount: number;
@@ -117,6 +130,7 @@ export type Transaction = {
 
 /** Transaction joined with its category / account for lists. */
 export type TxnView = Transaction & {
+  card_user_name?: string | null;
   category_name: string | null;
   category_icon: string | null;
   category_color: string | null;
@@ -204,6 +218,9 @@ export type Recurring = {
   bought_on?: number | null;
   /** EMI: paid up front (price = loan amount + down payment). */
   down_payment?: number | null;
+  /** The lender's SMS sender ID ("LNTFIN") and the loan number's last digits: its SMS are matched to this loan. */
+  sms_sender?: string | null;
+  sms_ref?: string | null;
 };
 
 export type SmsMessage = {
@@ -233,6 +250,7 @@ export type MerchantRuleView = MerchantRule & {
 
 /** Money lent to someone, to collect back (Money reminders). */
 export type Lending = {
+  split_id?: string | null;
   id: string;
   person: string;
   amount: number;

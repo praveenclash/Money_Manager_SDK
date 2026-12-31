@@ -206,7 +206,7 @@ export async function scheduleBillReminder(
 export const LEND_NOTIFY_URL = '/lent';
 
 /** `Collect ₹500 from Ravi` at the chosen time. Null when the time has passed or notifications are off. */
-export async function scheduleLendReminder(l: { id?: string; person: string; amount: number; returned: number; note: string | null; remind_at: number | null }): Promise<string | null> {
+export async function scheduleLendReminder(l: { id?: string; person: string; amount: number; returned: number; note: string | null; remind_at: number | null }, borrowed = false): Promise<string | null> {
   if (!l.remind_at || l.remind_at <= Date.now()) return null;
   if (!(await ensureNotificationPermission())) return null;
   const currency = getSettings().currency;
@@ -214,9 +214,9 @@ export async function scheduleLendReminder(l: { id?: string; person: string; amo
   try {
     return await Notifications.scheduleNotificationAsync({
       content: {
-        title: `Collect ${due} from ${l.person}`,
-        body: l.note ? `Note: ${l.note}` : 'Money you lent. Tap to mark it received.',
-        data: { url: LEND_NOTIFY_URL, kind: 'lend', nid: l.id ? lendNotifId(l.id, l.remind_at) : undefined } satisfies NotifData,
+        title: borrowed ? `Repay ${due} to ${l.person}` : `Collect ${due} from ${l.person}`,
+        body: l.note ? `Note: ${l.note}` : borrowed ? 'Tap to record a repayment.' : 'Money you lent. Tap to mark it received.',
+        data: { url: borrowed ? '/borrow' : LEND_NOTIFY_URL, kind: 'lend', nid: l.id ? lendNotifId(l.id, l.remind_at) : undefined } satisfies NotifData,
       },
       trigger: { type: Notifications.SchedulableTriggerInputTypes.DATE, date: new Date(l.remind_at), channelId: CHANNEL },
     });

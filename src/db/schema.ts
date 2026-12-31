@@ -3,7 +3,7 @@ import { randomUUID } from 'expo-crypto';
 
 import { emiDueDate } from '../lib/emi';
 
-const DB_VERSION = 19;
+const DB_VERSION = 25;
 
 /** v2: savings goals, account order, and ids of sheet rows the user deleted (so a refresh does not bring them back). */
 const SCHEMA_V2 = `
@@ -542,8 +542,88 @@ export async function migrateDb(db: SQLiteDatabase) {
       }
       await repairCashPaymentModes(db, current === 18);
     }
+    if (current < 20) await upgradeV20(db);
+    if (current < 21) await upgradeV21(db);
+    // v22: people with the names their bank SMS use ("Sasi" = "SASI KUMAR" / a UPI id), and extra SMS account numbers
+    if (current < 22) await db.execAsync(`
+      CREATE TABLE IF NOT EXISTS people (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_people_name ON people(lower(name));
+      CREATE TABLE IF NOT EXISTS person_aliases (person_id TEXT NOT NULL, alias TEXT NOT NULL, PRIMARY KEY (person_id, alias));
+      CREATE TABLE IF NOT EXISTS account_aliases (tail TEXT PRIMARY KEY, account_id TEXT NOT NULL);
+    `);
+    // v23: the entry as it was before "Move to…" (category, tags, note…), so a move can be undone exactly
+    if (current < 23) await db.execAsync('CREATE TABLE IF NOT EXISTS txn_moves (id TEXT PRIMARY KEY, target TEXT NOT NULL, original TEXT NOT NULL, moved_at INTEGER NOT NULL)');
+    // v24: a card given to someone else (their spends are money they owe you), an add-on cardholder who pays you back
+    if (current < 24) {
+      const accCols = await db.getAllAsync<{ name: string }>('PRAGMA table_info(accounts)');
+      if (!accCols.some((c) => c.name === 'used_by')) await db.execAsync('ALTER TABLE accounts ADD COLUMN used_by TEXT');
+      const userCols = await db.getAllAsync<{ name: string }>('PRAGMA table_info(card_users)');
+      if (!userCols.some((c) => c.name === 'pays_back')) await db.execAsync('ALTER TABLE card_users ADD COLUMN pays_back INTEGER NOT NULL DEFAULT 0');
+    }
+    // v25: a loan's SMS sender (L&T: LNTFIN) and loan number digits: its "EMI will be processed" notices show under
+    // it, its "EMI received" SMS marks that EMI paid
+    if (current < 25) {
+      const recCols = await db.getAllAsync<{ name: string }>('PRAGMA table_info(recurring)');
+      if (!recCols.some((c) => c.name === 'sms_sender')) await db.execAsync('ALTER TABLE recurring ADD COLUMN sms_sender TEXT');
+      if (!recCols.some((c) => c.name === 'sms_ref')) await db.execAsync('ALTER TABLE recurring ADD COLUMN sms_ref TEXT');
+    }
     await db.execAsync(`PRAGMA user_version = ${DB_VERSION}`);
   });
+}
+
+/**
+ * v21: account groups (a name + colour; an account is in one or none, only for showing totals together) and card
+ * purchases converted to EMI (the purchase stays one expense; its principal is billed month by month on the card,
+ * interest / fee are added as card charges when due).
+ */
+async function upgradeV21(db: SQLiteDatabase) {
+  const cols = await db.getAllAsync<{ name: string }>('PRAGMA table_info(accounts)');
+  if (!cols.some((c) => c.name === 'group_id')) await db.execAsync('ALTER TABLE accounts ADD COLUMN group_id TEXT');
+  await db.execAsync(`
+    CREATE TABLE IF NOT EXISTS account_groups (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, color TEXT NOT NULL, sort INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS card_emis (
+      id TEXT PRIMARY KEY, account_id TEXT NOT NULL, txn_id TEXT NOT NULL UNIQUE, principal REAL NOT NULL,
+      rate REAL NOT NULL DEFAULT 0, months INTEGER NOT NULL, first_due INTEGER NOT NULL, fee REAL NOT NULL DEFAULT 0,
+      gst INTEGER NOT NULL DEFAULT 1, closed_at INTEGER, created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_card_emis_account ON card_emis(account_id);
+  `);
+}
+
+async function upgradeV20(db: SQLiteDatabase) {
+  for (const [table, fields] of Object.entries({
+    accounts: { shared_limit_id: 'TEXT', share_bank_limit: 'INTEGER DEFAULT 0', debit_last4: 'TEXT', cycle_start: 'INTEGER', cycle_end: 'INTEGER' },
+    transactions: { card_user_id: 'TEXT', coupon_discount: 'REAL', coupon_name: 'TEXT', split_id: 'TEXT' },
+    lendings: { split_id: 'TEXT' },
+  })) {
+    const old = await db.getAllAsync<{ name: string }>(`PRAGMA table_info(${table})`);
+    for (const [name, type] of Object.entries(fields)) {
+      if (!old.some(c => c.name === name)) await db.execAsync(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+    }
+  }
+  await db.execAsync(`
+    CREATE TABLE IF NOT EXISTS card_users (
+      id TEXT PRIMARY KEY, account_id TEXT NOT NULL, nickname TEXT NOT NULL,
+      person TEXT NOT NULL, last4 TEXT, archived INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS borrows (
+      id TEXT PRIMARY KEY, person TEXT NOT NULL, amount REAL NOT NULL, account_id TEXT,
+      date INTEGER NOT NULL, note TEXT, remind_at INTEGER, notification_id TEXT
+    );
+    CREATE TABLE IF NOT EXISTS borrow_payments (
+      id TEXT PRIMARY KEY, borrow_id TEXT NOT NULL, amount REAL NOT NULL, date INTEGER NOT NULL, account_id TEXT
+    );
+    CREATE TABLE IF NOT EXISTS pf_entries (
+      id TEXT PRIMARY KEY, kind TEXT NOT NULL, amount REAL NOT NULL, date INTEGER NOT NULL,
+      account_id TEXT, note TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_txn_split ON transactions(split_id);
+    CREATE INDEX IF NOT EXISTS idx_lend_split ON lendings(split_id);
+    CREATE INDEX IF NOT EXISTS idx_card_users ON card_users(account_id);
+    CREATE INDEX IF NOT EXISTS idx_borrow_payments ON borrow_payments(borrow_id);
+  `);
 }
 
 /** Older manual forms kept UPI (or another previous mode) when Cash was selected.

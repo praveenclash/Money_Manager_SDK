@@ -6,7 +6,7 @@ import dayjs from 'dayjs';
 import { useTheme, withAlpha } from '@/theme';
 import { useSettings } from '@/store/settings';
 import { useDbQuery } from '@/hooks/useDbQuery';
-import { listCategories, listSms, setSmsStatus, smsCounts } from '@/db/repo';
+import { listAccounts, listCategories, listSms, setSmsStatus, smsCounts } from '@/db/repo';
 import type { SmsMessage, Transaction } from '@/db/types';
 import { classifySms } from '@/lib/smsParser';
 import {
@@ -52,13 +52,13 @@ export default function SmsScreen() {
 
   const { data } = useDbQuery(
     async (db) => {
-      const [counts, list, cats] = await Promise.all([smsCounts(db), listSms(db, tab === 'imported' ? ['imported'] : [tab], 200), listCategories(db)]);
+      const [counts, list, cats, accs] = await Promise.all([smsCounts(db), listSms(db, tab === 'imported' ? ['imported'] : [tab], 200), listCategories(db), listAccounts(db)]);
       // entries a pending SMS may duplicate ("Possible duplicate" choices)
       const dupIds = [...new Set(list.flatMap((m) => (JSON.parse(m.parsed ?? '{}') as SmsDraft).dupOf ?? []))];
       const dupTxns = dupIds.length
         ? await db.getAllAsync<Transaction>(`SELECT * FROM transactions WHERE sms_hash IS NULL AND id IN (${dupIds.map(() => '?').join(',')})`, dupIds)
         : [];
-      return { counts, list, cats, dupById: new Map(dupTxns.map((x) => [x.id, x])) };
+      return { counts, list, cats, cards: accs.filter((a) => a.type === 'card'), dupById: new Map(dupTxns.map((x) => [x.id, x])) };
     },
     [tab],
     null,
@@ -333,7 +333,28 @@ export default function SmsScreen() {
         <T v="tiny" numberOfLines={3}>
           {m.address}: {s.hideAmounts ? 'SMS text hidden' : m.body || '(restored from backup · SMS text is not kept in backups)'}
         </T>
-        {tab === 'pending' && d.needsAccount ? <T v="small">Several accounts match. Tap Edit and choose the right account.</T> : null}
+        {tab === 'pending' && d.needsAccount && d.type === 'transfer' && d.account_id && !d.to_account_id && data?.cards.length ? (
+          <View style={{ gap: 6 }}>
+            <T v="small">Credit card bill paid. Which card?</T>
+            <ChipRow>
+              {data.cards.map((c) => (
+                <Chip
+                  key={c.id}
+                  label={`${c.name}${c.last4 ? ` ••${c.last4.slice(-4)}` : ''}`}
+                  icon="credit-card-outline"
+                  onPress={async () => {
+                    try {
+                      await acceptPendingSms(db, m, { to_account_id: c.id });
+                      toast(`Card bill paid · ${c.name}`);
+                    } catch (e) {
+                      toast((e as Error).message, 'error');
+                    }
+                  }}
+                />
+              ))}
+            </ChipRow>
+          </View>
+        ) : tab === 'pending' && d.needsAccount ? <T v="small">Several accounts match. Tap Edit and choose the right account.</T> : null}
         {tab === 'pending' && d.currency ? (
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, padding: 10, borderRadius: 12, backgroundColor: withAlpha(t.warning, 0.12) }}>
             <Icon name="currency-usd" size={16} color={t.warning} />
@@ -410,7 +431,10 @@ export default function SmsScreen() {
             <Button title="Ignore" icon="close" small variant="danger" style={{ flex: 1 }} onPress={() => setSmsStatus(db, m.id, 'ignored')} />
           </View>
         ) : m.txn_id ? (
-          <Button title="Open transaction" small variant="ghost" onPress={() => router.push({ pathname: '/transaction/[id]', params: { id: m.txn_id! } })} />
+          <View style={{ flexDirection: 'row', gap: 8 }}>
+            <Button title="Open transaction" small variant="ghost" style={{ flex: 1 }} onPress={() => router.push({ pathname: '/transaction/[id]', params: { id: m.txn_id! } })} />
+            <Button title="Move to…" icon="swap-horizontal" small variant="secondary" style={{ flex: 1 }} onPress={() => router.push({ pathname: '/move', params: { txn: m.txn_id! } })} />
+          </View>
         ) : null}
       </Card>
     );

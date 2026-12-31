@@ -87,7 +87,7 @@ begin
     values (device.id,clock_timestamp(),heartbeat)
     on conflict(device_id) do update set seen_at=excluded.seen_at,presence_id=excluded.presence_id;
   return jsonb_build_object('id',device.id,'status',device.status,'admin',administrator,
-    'city',device.city,'presence_id',heartbeat);
+    'city',device.city,'presence_id',heartbeat,'first_login_at',device.created_at);
 end $$;
 
 -- A delayed background request must never end a newer foreground check-in.

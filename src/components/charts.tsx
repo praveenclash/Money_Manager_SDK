@@ -85,8 +85,9 @@ export function DonutChart({ data, title = 'Total', maxLegend = 6, onSlicePress 
 }
 
 /** Gradient area lines: income vs expense trend. */
-export function TrendChart({ points, height = 190, showIncome = true, labels = ['Expense', 'Income'] }: { points: { label: string; income: number; expense: number }[]; height?: number; showIncome?: boolean; labels?: readonly [string, string] }) {
+export function TrendChart({ points, height = 190, showIncome = true, labels = ['Expense', 'Income'], lineColor }: { points: { label: string; income: number; expense: number }[]; height?: number; showIncome?: boolean; labels?: readonly [string, string]; lineColor?: string }) {
   const t = useTheme();
+  const primaryLine = lineColor ?? t.expense;
   const [width, onLayout] = useLayoutWidth();
   const { compact } = useMoney();
   if (!points.some((p) => p.expense > 0 || (showIncome && p.income > 0))) return <NoChartData height={height} text="No data for this period yet" />;
@@ -109,16 +110,16 @@ export function TrendChart({ points, height = 190, showIncome = true, labels = [
         endSpacing={8}
         maxValue={max * 1.15}
         noOfSections={4}
-        color1={t.expense}
+        color1={primaryLine}
         color2={t.income}
         thickness={3}
-        startFillColor1={t.expense}
-        endFillColor1={t.expense}
+        startFillColor1={primaryLine}
+        endFillColor1={primaryLine}
         startFillColor2={t.income}
         endFillColor2={t.income}
         startOpacity={0.35}
         endOpacity={0.02}
-        dataPointsColor1={t.expense}
+        dataPointsColor1={primaryLine}
         dataPointsColor2={t.income}
         dataPointsRadius={3.5}
         rulesColor={t.chartGrid}
@@ -142,7 +143,7 @@ export function TrendChart({ points, height = 190, showIncome = true, labels = [
           pointerLabelComponent: (items: { value: number }[], _s: unknown, index: number) => (
             <View style={{ backgroundColor: t.card, borderRadius: 10, padding: 8, borderWidth: 1, borderColor: t.border, gap: 2 }}>
               <Text style={{ color: t.textMuted, fontSize: 11 }}>{points[index]?.label}</Text>
-              <Text style={{ color: t.expense, fontSize: 12, fontWeight: '700' }}>{labels[0]} {compact(points[index]?.expense ?? items[0]?.value ?? 0)}</Text>
+              <Text style={{ color: primaryLine, fontSize: 12, fontWeight: '700' }}>{labels[0]} {compact(points[index]?.expense ?? items[0]?.value ?? 0)}</Text>
               {showIncome ? <Text style={{ color: t.income, fontSize: 12, fontWeight: '700' }}>{labels[1]} {compact(points[index]?.income ?? items[1]?.value ?? 0)}</Text> : null}
             </View>
           ),
@@ -150,7 +151,7 @@ export function TrendChart({ points, height = 190, showIncome = true, labels = [
       />
       ) : null}
       <View style={{ flexDirection: 'row', gap: 16, justifyContent: 'center', marginTop: 8 }}>
-        <Legend color={t.expense} label={labels[0]} />
+        <Legend color={primaryLine} label={labels[0]} />
         {showIncome ? <Legend color={t.income} label={labels[1]} /> : null}
       </View>
     </View>

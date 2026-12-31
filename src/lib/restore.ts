@@ -3,12 +3,14 @@ import { importAll, listLendings, listRecurring } from '@/db/repo';
 import { useSettings } from '@/store/settings';
 import { cancelAllNotifications, scheduleDailyReminder, syncLendReminder } from './notify';
 import { syncBillReminder } from './recurring';
+import { restoreBorrowAlerts } from '@/db/extra';
 
 export async function restoreBackup(db: SQLiteDatabase, backup: Parameters<typeof importAll>[1]) {
   await importAll(db, backup);
   await useSettings.getState().load(db);
   // Only cancel the old device's alarms after the replacement transaction commits.
   await cancelAllNotifications();
+  await restoreBorrowAlerts(db);
   const settings = useSettings.getState();
   if (settings.dailyReminder) {
     const id = await scheduleDailyReminder(settings.reminderHour).catch(() => null);

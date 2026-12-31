@@ -1,9 +1,10 @@
 import React, { useState } from 'react';
-import { useLocalSearchParams } from 'expo-router';
+import { router, useLocalSearchParams } from 'expo-router';
 import { Alert, Pressable, View } from 'react-native';
 import { useSQLiteContext } from 'expo-sqlite';
 import dayjs from 'dayjs';
 import { Text } from '@/components/AppText';
+import { SmsNamesButton } from '@/components/SmsNames';
 import { useTheme, withAlpha, type Theme } from '@/theme';
 import { useSettings } from '@/store/settings';
 import { useDbQuery, useNow } from '@/hooks/useDbQuery';
@@ -29,12 +30,15 @@ import { cancelNotification, syncLendReminder as syncReminder } from '@/lib/noti
 import { applyBankRepayments } from '@/lib/smsImport';
 import { Button, Card, Chip, ChipRow, EmptyState, HeroCard, Icon, IconCircle, Input, Screen, Sheet, T, toast } from '@/components/ui';
 import { DateTimeField, useMoney } from '@/components/finance';
+import { receiveFromPerson } from '@/db/move';
 import { Calculator } from '@/components/Calculator';
 import { defaultLendRemind as defaultRemind, LendRemindFields } from '@/components/LendRemindFields';
 
 /** account_id undefined = not picked yet: the first account. */
 type Draft = { id?: string; person: string; amount: string; account_id?: string | null; note: string; lent_on: number; remind: boolean; remind_at: number };
 type Receive = { lending: Lending; amount: string; account_id: string | null };
+/** "Got money from Anna" for all their reminders at once. */
+type Lump = { person: string; due: number; count: number; amount: string; account_id: string | null };
 
 const isPast = (ms: number) => ms <= Date.now();
 
@@ -48,6 +52,9 @@ export default function Lent() {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [calc, setCalc] = useState(false);
   const [receive, setReceive] = useState<Receive | null>(null);
+  const [lump, setLump] = useState<Lump | null>(null);
+  // people whose many reminders are listed one by one (opened)
+  const [openPeople, setOpenPeople] = useState<string[]>([]);
   const [showDone, setShowDone] = useState(false);
   // money reminders whose timeline is open
   const [shown, setShown] = useState<string[]>([]);
@@ -110,6 +117,21 @@ export default function Lent() {
   const open = data.items.filter((l) => !l.settled_at);
   const done = data.items.filter((l) => l.settled_at);
   const totalDue = open.reduce((s, l) => s + (l.amount - l.returned), 0);
+  // one card per person: a card given to Anna makes one reminder per spend, shown together under Anna
+  const groups = [...open.reduce((m, l) => m.set(l.person.trim().toLowerCase(), [...(m.get(l.person.trim().toLowerCase()) ?? []), l]), new Map<string, Lending[]>()).values()];
+  const saveLump = async () => {
+    if (!lump) return;
+    const amount = evalAmount(lump.amount) ?? 0;
+    if (!lump.account_id) return toast('Choose the account the money came into', 'error');
+    try {
+      await receiveFromPerson(db, lump.person, amount, lump.account_id, Date.now());
+      const left = Math.round((lump.due - amount) * 100) / 100;
+      toast(left > 0.005 ? `Got ${fmt(amount)} from ${lump.person} · ${fmt(left)} still due` : `${lump.person} paid back in full 🎉`);
+      setLump(null);
+    } catch (e) {
+      toast((e as Error).message, 'error');
+    }
+  };
   const dueNow = open.filter((l) => l.remind_at != null && l.remind_at <= now).length;
   const accName = (id: string | null) => data.accounts.find((a) => a.id === id)?.name;
 
@@ -118,6 +140,10 @@ export default function Lent() {
   const bankOut = draft?.id ? data.rows.find((r) => r.lending_id === draft.id && r.account_id && !r.to_account_id && r.sms_hash) : undefined;
 
   const edit = (l: Lending) => {
+    if (l.split_id) {
+      router.push('/splits');
+      return;
+    }
     setCalc(false);
     setDraft({ id: l.id, person: l.person, amount: String(l.amount), account_id: l.account_id, note: l.note ?? '', lent_on: l.lent_on, remind: l.remind_at != null, remind_at: l.remind_at ?? defaultRemind() });
   };
@@ -125,7 +151,10 @@ export default function Lent() {
   const { entry } = useLocalSearchParams<{ entry?: string }>();
   const [opened, setOpened] = useState<string>();
   const selected = entry && entry !== opened ? data.items.find(row => row.id === entry) : null;
-  if (selected) {
+  React.useEffect(() => {
+    if (selected?.split_id) router.replace('/splits');
+  }, [selected?.split_id]);
+  if (selected && !selected.split_id) {
     setOpened(selected.id);
     edit(selected);
   }
@@ -265,13 +294,18 @@ export default function Lent() {
 
   return (
     <Screen>
+      <ChipRow>
+        <Chip label="I lent" icon="arrow-top-right" selected />
+        <Chip label="I borrowed" icon="arrow-bottom-left" onPress={() => router.push('/borrow')} />
+        <Chip label="Friends" icon="account-group-outline" onPress={() => router.push('/splits')} />
+      </ChipRow>
       <HeroCard>
         <Text style={{ color: 'rgba(255,255,255,0.8)' }}>Money to collect</Text>
         <Text style={{ color: '#fff', fontSize: 28, fontWeight: '800' }} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.5}>
           {fmt(totalDue)}
         </Text>
         <Text style={{ color: 'rgba(255,255,255,0.85)', fontSize: 12 }}>
-          {open.length ? `${open.length} ${open.length === 1 ? 'person' : 'people'}${dueNow ? ` · ${dueNow} reminder${dueNow === 1 ? '' : 's'} due` : ''}` : 'Nobody owes you money'}
+          {open.length ? `${groups.length} ${groups.length === 1 ? 'person' : 'people'}${dueNow ? ` · ${dueNow} reminder${dueNow === 1 ? '' : 's'} due` : ''}` : 'Nobody owes you money'}
         </Text>
       </HeroCard>
 
@@ -289,7 +323,7 @@ export default function Lent() {
       </T>
 
       {open.length === 0 ? <EmptyState icon="hand-coin-outline" title="No money reminders" subtitle="Gave money to a friend? Note it here and get a reminder to collect it." /> : null}
-      {open.map((l) => renderOpen(l))}
+      {groups.map((g) => (g.length === 1 ? renderOpen(g[0]) : renderPerson(g)))}
 
       {done.length ? (
         <Card style={{ gap: 4 }}>
@@ -312,8 +346,8 @@ export default function Lent() {
                       <Icon name={shown.includes(l.id) ? 'chevron-up' : 'chevron-down'} size={18} color={t.textMuted} />
                     </Pressable>
                     <Button title="Undo" small variant="secondary" onPress={() => undo(l)} />
-                    <Pressable onPress={() => remove(l)} hitSlop={8} accessibilityLabel={`Delete ${l.person}`}>
-                      <Icon name="delete-outline" color={t.textMuted} />
+                    <Pressable onPress={() => l.split_id ? router.push('/splits') : remove(l)} hitSlop={8} accessibilityLabel={l.split_id ? 'View split' : `Delete ${l.person}`}>
+                      <Icon name={l.split_id ? 'account-group-outline' : 'delete-outline'} color={t.textMuted} />
                     </Pressable>
                   </View>
                   {shown.includes(l.id) ? <Timeline l={l} rows={data.rows} accName={accName} fmt={fmt} t={t} onNotThis={(r) => unlink(l, r)} /> : null}
@@ -335,6 +369,7 @@ export default function Lent() {
         {draft ? (
           <>
             <Input label="Given to" icon="account-outline" value={draft.person} onChangeText={(v) => setDraft({ ...draft, person: v })} placeholder="Friend's name" autoFocus={!draft.id} />
+            <SmsNamesButton person={draft.person} />
             <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 8 }}>
               <View style={{ flex: 1, minWidth: 0 }}>
                 <Input label="Amount" icon="cash" value={draft.amount} onChangeText={(v) => setDraft({ ...draft, amount: v })} keyboardType="numbers-and-punctuation" placeholder="e.g. 2000" />
@@ -393,6 +428,27 @@ export default function Lent() {
         ) : null}
       </Sheet>
 
+      {/* Got money from one person for all their reminders */}
+      <Sheet visible={!!lump} onClose={() => setLump(null)} title={lump ? `Got money from ${lump.person}` : undefined}>
+        {lump ? (
+          <>
+            <T v="small">{lump.person} owes {fmt(lump.due)} on {lump.count} reminders. It clears the oldest first.</T>
+            <Input label="Amount got back" icon="cash" value={lump.amount} onChangeText={(v) => setLump({ ...lump, amount: v })} keyboardType="numbers-and-punctuation" />
+            <ChipRow>
+              <Chip label="Full amount" icon="check-all" selected={evalAmount(lump.amount) === lump.due} onPress={() => setLump({ ...lump, amount: String(lump.due) })} />
+            </ChipRow>
+            <T v="small">Into</T>
+            <ChipRow>
+              {data.accounts.map((a) => (
+                <Chip key={a.id} label={a.name} icon={a.icon} color={a.color} selected={lump.account_id === a.id} onPress={() => setLump({ ...lump, account_id: a.id })} />
+              ))}
+            </ChipRow>
+            <T v="tiny">Paid into their card instead? Pick that card.</T>
+            <Button title="Save" icon="check" variant="gradient" onPress={saveLump} />
+          </>
+        ) : null}
+      </Sheet>
+
       {/* Got money back */}
       <Sheet visible={!!receive} onClose={() => setReceive(null)} title="Got money back">
         {receive ? (
@@ -424,6 +480,44 @@ export default function Lent() {
       </Sheet>
     </Screen>
   );
+
+  /** One person with several reminders (e.g. every spend on the card given to them): total, then the list on tap. */
+  function renderPerson(g: Lending[]) {
+    const person = g[0].person.trim();
+    const key = person.toLowerCase();
+    const due = Math.round(g.reduce((n, l) => n + Math.round((l.amount - l.returned) * 100), 0)) / 100;
+    const oldest = Math.min(...g.map((l) => l.lent_on));
+    const late = g.filter((l) => l.remind_at != null && l.remind_at <= now).length;
+    const opened = openPeople.includes(key);
+    return (
+      <View key={'p:' + key} style={{ gap: 8 }}>
+        <Card style={{ gap: 10 }}>
+          <Pressable onPress={() => setOpenPeople(opened ? openPeople.filter((x) => x !== key) : [...openPeople, key])} style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }} accessibilityLabel={`${person}: ${g.length} reminders`}>
+            <IconCircle icon="account-cash-outline" color={t.primary} />
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <T v="label" numberOfLines={1}>{person}</T>
+              <T v="tiny" numberOfLines={1}>
+                {g.length} reminders since {dayjs(oldest).format('D MMM')}{late ? ` · ${late} due` : ''}
+              </T>
+            </View>
+            <T v="label">{fmt(due)}</T>
+            <Icon name={opened ? 'chevron-up' : 'chevron-down'} size={18} color={t.textMuted} />
+          </Pressable>
+          <View style={{ flexDirection: 'row', gap: 8 }}>
+            <Button
+              title="Got money"
+              icon="hand-coin"
+              small
+              style={{ flex: 1 }}
+              onPress={() => setLump({ person, due, count: g.length, amount: String(due), account_id: data.accounts.find((a) => a.type !== 'card')?.id ?? null })}
+            />
+            <Button title={opened ? 'Hide list' : `See all ${g.length}`} small variant="secondary" style={{ flex: 1 }} onPress={() => setOpenPeople(opened ? openPeople.filter((x) => x !== key) : [...openPeople, key])} />
+          </View>
+        </Card>
+        {opened ? g.map((l) => renderOpen(l)) : null}
+      </View>
+    );
+  }
 
   function renderOpen(l: Lending) {
     const due = l.amount - l.returned;
@@ -493,7 +587,7 @@ export default function Lent() {
           ))}
         <View style={{ flexDirection: 'row', gap: 8 }}>
           <Button title="Got it back" icon="hand-coin" small style={{ flex: 1 }} onPress={() => setReceive({ lending: l, amount: String(due), account_id: isPocketLoan(l.id) ? null : l.account_id ?? data.accounts[0]?.id ?? null })} />
-          <Button title="Edit" icon="pencil-outline" small variant="secondary" style={{ flex: 1 }} onPress={() => edit(l)} />
+          <Button title={l.split_id ? 'Split' : 'Edit'} icon={l.split_id ? 'account-group-outline' : 'pencil-outline'} small variant="secondary" style={{ flex: 1 }} onPress={() => edit(l)} />
         </View>
       </Card>
     );

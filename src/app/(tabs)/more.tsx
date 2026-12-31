@@ -18,6 +18,9 @@ export default function More() {
     { icon: 'shape', label: 'Categories', sub: 'Icons & colours', href: '/categories', color: '#7C3AED' },
     { icon: 'flag-checkered', label: 'Goals', sub: 'Save for things', href: '/goals', color: '#CA8A04' },
     { icon: 'hand-coin', label: 'Money reminders', sub: 'Lent money to collect', href: '/lent', color: '#0D9488' },
+    { icon: 'account-group-outline', label: 'Split with friends', sub: 'Shares & repayments', href: '/splits', color: '#087F8C' },
+    { icon: 'account-arrow-down-outline', label: 'Borrowed', sub: 'Loans to repay', href: '/borrow', color: '#D97706' },
+    { icon: 'piggy-bank-outline', label: 'Provident fund', sub: 'PF contributions', href: '/pf', color: '#0F766E' },
     { icon: 'wallet-giftcard', label: 'Pocket savings', sub: 'Money set aside', href: '/pocket', color: '#9333EA' },
   ];
   const tools: Tile[] = [

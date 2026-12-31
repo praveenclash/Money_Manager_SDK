@@ -11,6 +11,7 @@ import * as format from '../src/lib/format.ts';
 import { evalAmount } from '../src/lib/calc.ts';
 import { billRemindAt, isPocketLoan } from '../src/db/repo.ts';
 import * as recurring from '../src/lib/recurring.ts';
+import * as pf from '../src/lib/pf.ts';
 
 function render(screen, options = {}) {
   const views = [], alerts = [], routes = [], queries = [], deletes = [];
@@ -35,6 +36,8 @@ function render(screen, options = {}) {
       return { data: options.results?.[queries.length - 1] ?? options.data ?? initial };
     },
     deleteTxn: async (_, id) => { deletes.push(id); return null; }, syncBillReminder: async () => {},
+    // Loan.tsx helpers (the card itself stays a stub view)
+    useBillPay: () => async () => {}, emiReminderLine: () => null, lowerFirst: (x) => x, remindText: () => '1 day before at 9:00 AM',
   };
   const components = new Proxy(native, {
     get(target, name) {
@@ -63,7 +66,7 @@ function render(screen, options = {}) {
       return options.period && value?.kind === 'month' ? options.period : value;
     }),
   } : React;
-  const imports = { react, dayjs, '@/lib/format': format, '@/lib/recurring': recurring, '@/db/repo': options.repo ?? native };
+  const imports = { react, dayjs, '@/lib/format': format, '@/lib/recurring': recurring, '@/lib/pf': pf, '@/db/repo': options.repo ?? native };
   const load = path => {
     const file = new URL('../src/' + path + '.tsx', import.meta.url);
     const code = ts.transpileModule(readFileSync(file, 'utf8'), {
@@ -118,11 +121,12 @@ test('Admin separates per-installation activity from approvals and handles older
     { ...row, id: '98765432', status: 'approved', online: false, first_login_at: '2026-11-19T07:00:00' },
   ];
   const { html } = render('(tabs)/admin', { access, devices });
-  assert.match(html, /2 user installations · 1 online/);
-  assert.match(html, /Online.*PENDING.*First login · 12 Apr 2025, 8:00 AM.*Last check-in · 20 Nov 2026, 1:20 PM/);
-  assert.match(html, /Offline.*APPROVED.*First login · 19 Nov 2026/);
+  // summary tiles, then pending first: who, which phone, status, online / last seen, first login
+  assert.match(html, /Installations2Online now1Pending1Locked0/);
+  assert.match(html, /code 12345678PENDINGOnline nowLast seen 20 Nov 2026First login12 Apr 2025, 8:00 AM/);
+  assert.match(html, /code 98765432APPROVEDOffline.*First login19 Nov 2026/);
   const legacy = render('(tabs)/admin', { access, devices: [row] }).html;
-  assert.match(legacy, /Status unavailable.*First login · Unavailable/);
+  assert.match(legacy, /Status unavailable.*First loginUnavailable/);
   assert.doesNotMatch(legacy, /Invalid Date|Offline/);
   assert.equal(render('(tabs)/admin', { devices }).html, '');
 });
@@ -394,4 +398,50 @@ test('Chart components retain all twelve months, legend labels and hidden amount
   const bars = render('IncomeExpenseBars', options).views.find(v => v.name === 'BarChart');
   assert.deepEqual(bars.data.map(d => d.value), points.flatMap(p => [p.income, p.expense]));
   assert.doesNotMatch(bars.formatYLabel('12345'), /\d/);
+});
+
+test('Borrowed money lists what is left, each repayment with its account, and repay / delete actions', () => {
+  const now = dayjs('2026-12-30T12:00').valueOf();
+  const loans = [
+    { id: 'borrow-1', person: 'Anu', amount: 5000, returned: 2000, date: now - 20 * 864e5, account_id: 'b', note: 'rent', remind_at: null, notification_id: null,
+      payments: [{ id: 'repay-1', amount: 2000, date: now - 5 * 864e5, account_id: 'b' }] },
+    { id: 'borrow-2', person: 'Mani', amount: 1000, returned: 1000, date: now - 60 * 864e5, account_id: null, note: null, remind_at: null, notification_id: null, payments: [] },
+  ];
+  const { html, views } = render('borrow', { data: { loans, accs: [{ id: 'b', name: 'IOB', type: 'bank' }] } });
+  assert.match(html, /Anu.*into IOB.*rent/);
+  assert.match(html, /left of/);
+  assert.match(html, /Repaid .*2,000.*from IOB/);
+  assert.match(html, /Mani.*not in an account.*Repaid ✓/);
+  assert.equal(views.filter((v) => v.title === 'Repay').length, 1, 'only the open loan can be repaid');
+  assert.equal(views.filter((v) => v.title === 'Delete').length, 2);
+});
+
+test('Friends split shows the total, my share, who paid back and who still owes', () => {
+  const now = dayjs('2026-12-30T12:00').valueOf();
+  const splits = [{ id: 's', total: 900, own: { id: 's', amount: 300, merchant: 'Dinner', date: now, account_name: 'ICICI Card' },
+    friends: [{ id: 'l1', person: 'Ravi', amount: 300, returned: 300 }, { id: 'l2', person: 'Sasi', amount: 300, returned: 0 }] }];
+  const { html, views } = render('splits', { data: { splits, card: 'c' } });
+  assert.match(html, /Dinner.*ICICI Card/);
+  assert.match(html, /your share .*300/);
+  assert.match(html, /Ravi.*Paid .*300.*Sasi.*300.* due/);
+  assert.match(html, /still to collect/);
+  assert.ok(views.some((v) => v.title === 'Split a card purchase' && !v.disabled));
+  assert.ok(render('splits', { data: { splits: [], card: null } }).views.some((v) => v.title === 'Add a card first to split' && v.disabled));
+});
+
+test('PF screen: balance = opening + contributions + interest − withdrawals, entries by year', () => {
+  const d = (s) => dayjs(s).valueOf();
+  const rows = [
+    { id: 'pf-4', kind: 'withdrawal', amount: 5000, date: d('2026-11-01'), account_id: 'b', note: null },
+    { id: 'pf-3', kind: 'interest', amount: 8000, date: d('2026-03-31'), account_id: null, note: null },
+    { id: 'pf-2', kind: 'employer', amount: 1800, date: d('2025-12-31'), account_id: null, note: null },
+    { id: 'pf-1', kind: 'opening', amount: 100000, date: d('2025-04-01'), account_id: null, note: 'passbook' },
+  ];
+  const { html } = render('pf', { data: { rows, accs: [{ id: 'b', name: 'IOB', type: 'bank' }], smsIds: new Set(), now: d('2026-12-01') } });
+  assert.match(html, /PF balance.*1,04,800/);
+  // financial years (April–March) with their totals, this year's estimate, interest already credited (no prompt)
+  assert.match(html, /Taken outINR 5,000Interest estimate @ 8.25%INR 8,886.63Expected at 31 MarINR 1,13,686.63/);
+  assert.match(html, /Opening INR 1,09,800 · In INR 0 · Out INR 5,000 · Closing INR 1,04,800.*Opening INR 1,00,000 · In INR 1,800 · Interest INR 8,000 · Closing INR 1,09,800/);
+  assert.doesNotMatch(html, /interest not added/);
+  assert.match(html, /Withdrawal1 Nov 2026 · into IOB.*Interest31 Mar 2026.*Employer31 Dec 2025.*Opening balance1 Apr 2025 · passbook/);
 });

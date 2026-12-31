@@ -112,7 +112,7 @@ test('v17 manual Cash expense is repaired once on startup, including reports and
   await db.execAsync('PRAGMA user_version = 17');
   await migrateDb(db);
   await migrateDb(db);
-  assert.equal((await db.getFirstAsync('PRAGMA user_version')).user_version, 19);
+  assert.equal((await db.getFirstAsync('PRAGMA user_version')).user_version, 25);
   assert.deepEqual(await R.getTxn(db, id), { ...original, payment_mode: 'cash', cash_review_mode: 'upi' });
   assert.deepEqual(await R.listAccounts(db), balances);
   assert.equal(balances.find(a => a.id === cash).balance, 880);
@@ -941,7 +941,7 @@ test('F37 restart a v1 upgrade after a partial column addition', async () => {
   await db.execAsync('PRAGMA user_version=1; ALTER TABLE accounts ADD COLUMN sort INTEGER NOT NULL DEFAULT 0;');
   await migrateDb(db);
   await migrateDb(db);
-  assert.equal((await db.getFirstAsync('PRAGMA user_version')).user_version, 19);
+  assert.equal((await db.getFirstAsync('PRAGMA user_version')).user_version, 25);
 });
 
 test('F38 and F39 guard withdrawal and show full notification scope', async () => {
@@ -1053,4 +1053,656 @@ test('F25 Google Sheets, transaction CSV and the sample template use the same 13
     for (const row of sheets[name]) assert.equal(row.length, width, name);
   }
   assert.equal(sheets.Accounts.find(row => row[0] === 'Bank')[3], '0327');
+});
+
+test('GPay-style split: only the friend\'s exact share soon after is auto-linked; other money from them stays income', async () => {
+  const { saveFriendSplit, listSplits } = await import('../src/db/extra.ts');
+  const { fitsSplitShare, pickLending } = await import('../src/lib/lendMatch.ts');
+  const db = await fresh();
+  const bank = await account(db, 'IOB');
+  const card = await R.saveAccount(db, { name: 'ICICI Card', type: 'card', credit_limit: 50000 });
+  const day = (d) => dayjs(`2026-12-${d}T20:00`).valueOf();
+  // dinner ₹900 on the card, split equally with Ravi K and Sasi: each owes ₹300
+  await saveFriendSplit(db, { type: 'expense', amount: 900, account_id: card, date: day(10), merchant: 'Dinner' }, [{ person: 'Ravi K' }, { person: 'Sasi' }]);
+  const credit = (id, amount, d, who = 'RAVI K-ravik@ybl') => ({
+    id, address: 'JK-IOBCHN-S', date: day(d),
+    body: `Your a/c no. XXXXX27 is credited by Rs.${amount}.00 on 2026-12-${d} 20:00:00.000  from ${who}(UPI Ref no 6359949680${id.length}${d})- IOB`,
+  });
+  const share = async (name) => (await listSplits(db))[0].friends.find((f) => f.person === name);
+  const incomes = async () => (await R.listTxns(db)).filter((t) => t.type === 'income').map((t) => t.amount);
+
+  // Ravi sends ₹200 for something else (movie tickets): not his share → stays income, only a suggestion
+  await S.processSmsBatch(db, [credit('a', 200, 11)], { autoImport: true });
+  assert.deepEqual([(await share('Ravi K')).returned, await incomes()], [0, [200]]);
+  assert.ok((await R.repaymentCandidates(db)).some((c) => c.txn.amount === 200), 'offered as "Money back?"');
+  // Ravi pays exactly his share two days later → linked, not income
+  await S.processSmsBatch(db, [credit('b', 300, 12)], { autoImport: true });
+  assert.deepEqual([(await share('Ravi K')).returned, await incomes()], [300, [200]]);
+  // Sasi pays her ₹300 two months later: too late to be sure → income + suggestion
+  const late = { ...credit('c', 300, 12, 'SASI-sasi@okaxis'), date: dayjs('2027-02-20T10:00').valueOf(), body: credit('c', 300, 12, 'SASI-sasi@okaxis').body.replace('2026-12-12', '2027-02-20') };
+  assert.equal(fitsSplitShare({ id: 'x', person: 'Sasi', amount: 300, returned: 0, lent_on: day(10), split_id: 's' }, { amount: 300, date: late.date, text: 'SASI' }), false);
+  // a part payment counts only when the note says split
+  const l = { id: 'y', person: 'Sasi', amount: 300, returned: 0, lent_on: day(10), split_id: 's' };
+  assert.equal(fitsSplitShare(l, { amount: 100, date: day(11), text: 'from SASI' }), false);
+  assert.equal(fitsSplitShare(l, { amount: 100, date: day(11), text: 'from SASI UPI split dinner' }), true);
+  // the same friend also owes a normal reminder: the exact share amount goes to the split first
+  const normal = { id: 'n', person: 'Sasi', amount: 1000, returned: 0, lent_on: day(1), split_id: null };
+  assert.equal(pickLending([normal, l], { amount: 300, date: day(12), text: 'from SASI' })?.id, 'y');
+  assert.equal(pickLending([normal, l], { amount: 450, date: day(12), text: 'from SASI' })?.id, 'n');
+  // balances: card owes the full ₹900, IOB got 200 + 300, my spending is only my ₹300 share
+  const bal = Object.fromEntries((await R.listAccounts(db)).map((a) => [a.name, a.balance]));
+  assert.deepEqual([bal['ICICI Card'], bal.IOB], [-900, 500]);
+  const sum = await R.summary(db, day(1), day(31));
+  assert.equal(sum.expense, 300);
+  void bank;
+});
+
+test('New ledgers never count a bank SMS twice: borrow, repay, PF, split (both orders), add-on card', async () => {
+  const X = await import('../src/db/extra.ts');
+  const { saveCardUser } = await import('../src/db/cardUsers.ts');
+  const T = dayjs('2026-12-20T13:00').valueOf();
+  const setup = async () => {
+    const db = await fresh();
+    useSettings.setState({ smsEnabled: true, smsAutoImport: true, smsSenderMode: 'all', smsSenders: [], smsBlocked: [], smsAutoCreateAccounts: true, smsNotify: false });
+    const iob = await R.saveAccount(db, { name: 'IOB', type: 'bank', last4: '0327', opening_balance: 50000 });
+    const card = await R.saveAccount(db, { name: 'ICICI Card', type: 'card', last4: '5566', credit_limit: 50000 });
+    return { db, iob, card };
+  };
+  const credit = (amt, who) => ({ id: 'c' + amt + who, address: 'JK-IOBCHN-S', date: T + 3600e3, body: `Your a/c no. XXXXX27 is credited by Rs.${amt}.00 on 2026-12-20 14:00:00.000  from ${who}(UPI Ref no 63599496${String(amt).padStart(4, '0')})- IOB` });
+  const debit = (amt, who) => ({ id: 'd' + amt, address: 'JK-IOBCHN-S', date: T + 3600e3, body: `Your a/c XXXXX27 debited for payee ${who} for Rs. ${amt}.00 on 2026-12-20, ref 6000${String(amt).padStart(8, '0')}.-IOB` });
+  const spend = (amt, tail = '5566', id = 'k' + amt + tail, at = T + 600e3, shop = 'BARBEQUE NATION') => ({ id, address: 'AX-ICICIT-S', date: at, body: `INR ${amt}.00 spent using ICICI Bank Card XX${tail} on 20-Dec-26 on ${shop}. Avl Limit: INR 40,000.00.` });
+  const bal = async (db) => Object.fromEntries((await R.listAccounts(db)).map((a) => [a.name, a.balance]));
+  const count = async (db) => (await R.listTxns(db)).length;
+
+  // SMS first, then typed: the SMS entry becomes the loan / repayment / PF withdrawal
+  let s = await setup();
+  await S.processSmsBatch(s.db, [credit(5000, 'ANU-anu@okaxis')], { autoImport: true });
+  const loan = await X.saveBorrow(s.db, { person: 'Anu', amount: 5000, account_id: s.iob, date: T + 7200e3 });
+  await S.processSmsBatch(s.db, [debit(2000, 'ANU')], { autoImport: true });
+  await X.repayBorrow(s.db, loan, 2000, s.iob, T + 9000e3);
+  assert.deepEqual([await count(s.db), (await bal(s.db)).IOB], [2, 53000]);
+  // deleting that loan keeps the bank money as plain entries (no throw, balance still the bank's)
+  await X.deleteBorrow(s.db, loan);
+  assert.deepEqual([(await R.listTxns(s.db)).map((t) => t.type).sort(), (await bal(s.db)).IOB], [['expense', 'income'], 53000]);
+  assert.equal((await S.processSmsBatch(s.db, [credit(5000, 'ANU-anu@okaxis')])).duplicates, 1);
+
+  s = await setup();
+  await X.savePF(s.db, { kind: 'opening', amount: 100000, date: T - 30 * 864e5, account_id: null, note: null });
+  await S.processSmsBatch(s.db, [credit(5000, 'EPFO-epfo@sbi')], { autoImport: true });
+  await X.savePF(s.db, { kind: 'withdrawal', amount: 5000, date: T + 7200e3, account_id: s.iob, note: null });
+  assert.deepEqual([await count(s.db), (await bal(s.db)).IOB], [1, 55000]);
+  // a credit from someone else of the same amount is not taken for a loan from Anu
+  s = await setup();
+  await S.processSmsBatch(s.db, [credit(5000, 'KUMAR-k@okaxis')], { autoImport: true });
+  await X.saveBorrow(s.db, { person: 'Anu', amount: 5000, account_id: s.iob, date: T + 7200e3 });
+  assert.deepEqual([await count(s.db), (await bal(s.db)).IOB], [2, 60000]);
+  // "Add separately" keeps both even when the name matches
+  s = await setup();
+  await S.processSmsBatch(s.db, [credit(5000, 'ANU-anu@okaxis')], { autoImport: true });
+  await X.saveBorrow(s.db, { person: 'Anu', amount: 5000, account_id: s.iob, date: T + 7200e3 }, { separate: true });
+  assert.equal(await count(s.db), 2);
+
+  // split: typed then the card SMS of the full bill, and the other way round
+  for (const smsFirst of [false, true]) {
+    s = await setup();
+    if (smsFirst) await S.processSmsBatch(s.db, [spend(900)], { autoImport: true });
+    await X.saveFriendSplit(s.db, { type: 'expense', amount: 900, account_id: s.card, date: T + 1800e3, merchant: 'Barbeque' }, [{ person: 'Ravi' }, { person: 'Sasi' }]);
+    if (!smsFirst) await S.processSmsBatch(s.db, [spend(900)], { autoImport: true });
+    assert.deepEqual([await count(s.db), (await bal(s.db))['ICICI Card'], (await R.summary(s.db, T - 864e5, T + 864e5)).expense], [3, -900, 300]);
+  }
+  // another real ₹300 spend is not swallowed by a ₹300 share
+  await S.processSmsBatch(s.db, [spend(300, '5566', 'amz', T + 7200e3, 'AMAZON PAY')], { autoImport: true });
+  assert.deepEqual([await count(s.db), (await bal(s.db))['ICICI Card']], [4, -1200]);
+  // deleting a split whose bill came by SMS keeps the full bill as one expense
+  await X.deleteSplit(s.db, (await R.listTxns(s.db)).find((t) => t.split_id === t.id).id);
+  assert.deepEqual([(await R.listTxns(s.db)).map((t) => t.amount).sort(), (await bal(s.db))['ICICI Card']], [[300, 900], -1200]);
+
+  // add-on card: a spend from its digits lands on the main card, tagged with who used it
+  s = await setup();
+  const user = await saveCardUser(s.db, { account_id: s.card, nickname: 'Wife', person: 'Priya', last4: '7788' });
+  await S.processSmsBatch(s.db, [spend(450, '7788')], { autoImport: true });
+  const t = (await R.listTxns(s.db))[0];
+  assert.deepEqual([t.account_id, t.card_user_id, (await bal(s.db))['ICICI Card']], [s.card, user, -450]);
+});
+
+test('Card charges count everything that adds to the card debt (split shares, money lent from the card)', async () => {
+  const X = await import('../src/db/extra.ts');
+  const db = await fresh();
+  const card = await R.saveAccount(db, { name: 'Card', type: 'card', credit_limit: 50000 });
+  const bank = await account(db);
+  const at = dayjs('2026-12-20T20:00').valueOf();
+  await X.saveFriendSplit(db, { type: 'expense', amount: 900, account_id: card, date: at, merchant: 'Dinner' }, [{ person: 'Ravi' }, { person: 'Sasi' }]);
+  await R.saveTxn(db, { type: 'transfer', amount: 900, account_id: bank, to_account_id: card, date: at + 3600e3 });
+  const [w] = await activityTotals(db, [{ from: at - 864e5, to: at + 864e5 }]);
+  assert.deepEqual([w.purchases, w.repayments], [900, 900]);
+  assert.equal((await R.summary(db, at - 864e5, at + 864e5)).expense, 300);
+});
+
+test('Card purchase converted to EMI: spending once, principal billed monthly, interest + GST + fee as charges, foreclose / undo', async () => {
+  const E2 = await import('../src/lib/cardEmi.ts');
+  const db = await fresh();
+  const card = await R.saveAccount(db, { name: 'Card', type: 'card', credit_limit: 100000 });
+  await saveCardSettings(db, card, 7, 27, 100000, false);
+  const d = (s) => dayjs(s).valueOf();
+  const buy = await R.saveTxn(db, { type: 'expense', amount: 30000, account_id: card, date: d('2026-12-10T12:00'), merchant: 'Phone' });
+  const rows = E2.planRows({ principal: 30000, rate: 15, months: 6, first_due: dayjs('2027-01-07').endOf('day').valueOf(), gst: 1 });
+  assert.equal(Math.round(rows.reduce((n, r) => n + r.principal, 0) * 100) / 100, 30000);
+  const plan = await E2.convertToEmi(db, { txnId: buy, months: 6, rate: 15, fee: 199, gst: true, firstDue: dayjs('2027-01-07').endOf('day').valueOf() }, d('2026-12-12T10:00'));
+  const ledger = async (now) => (await loadCards(db, d(now)))[0];
+  const bal = async () => (await R.listAccounts(db)).find((a) => a.id === card).balance;
+  // before the first instalment: nothing of the ₹30,000 on a bill, all of it locked; the fee + GST is a charge
+  let l = await ledger('2026-12-20T10:00');
+  assert.deepEqual([l.emiLocked, l.unbilled, l.liability, l.available], [30000, 234.82, 30234.82, 69765.18]);
+  assert.equal(-(await bal()), 30234.82);
+  // spending: the purchase once (December) + fee; never the principal again
+  assert.equal((await R.summary(db, d('2026-12-01'), d('2027-01-01'))).expense, 30234.82);
+  // after the 7 Jan bill: instalment 1 principal + its interest (+GST) + the fee are on that bill
+  await E2.syncCardEmis(db, d('2027-01-10T10:00'));
+  await E2.syncCardEmis(db, d('2027-01-10T10:00'));
+  const r1 = rows[0];
+  l = await ledger('2027-01-10T10:00');
+  assert.deepEqual([l.payable, l.emiLocked], [Math.round((r1.principal + r1.interest + r1.gst + 234.82) * 100) / 100, Math.round((30000 - r1.principal) * 100) / 100]);
+  const owed = (await R.listTxns(db)).filter((t) => t.account_id === card && t.date <= d('2027-01-10T10:00')).reduce((n, t) => n + t.amount, 0);
+  assert.equal(Math.round(l.liability * 100) / 100, Math.round(owed * 100) / 100, 'what the card owes = its entries (purchase + fee + interest)');
+  assert.equal((await R.listTxns(db)).filter((t) => t.id.startsWith('cemi-')).length, 2, 'fee + one interest entry, not doubled');
+  assert.equal((await R.summary(db, d('2027-01-01'), d('2027-02-01'))).expense, Math.round((r1.interest + r1.gst) * 100) / 100);
+  // a deleted interest entry is not added back
+  const i1 = (await R.listTxns(db)).find((t) => t.id === `cemi-${plan}-1`);
+  await R.deleteTxn(db, i1.id);
+  await E2.syncCardEmis(db, d('2027-01-10T10:00'));
+  assert.equal((await R.listTxns(db)).some((t) => t.id === i1.id), false);
+  // the purchase on EMI keeps its amount / card
+  await assert.rejects(R.saveTxn(db, { ...(await R.getTxn(db, buy)), amount: 25000 }), /on EMI/);
+  // foreclose on 15 Feb: the rest of the principal is billed then; no interest after
+  await E2.forecloseCardEmi(db, plan, d('2027-02-15T10:00'));
+  await E2.syncCardEmis(db, d('2027-06-30T10:00'));
+  l = await ledger('2027-06-30T10:00');
+  assert.equal(l.emiLocked, 0);
+  assert.equal((await R.listTxns(db)).filter((t) => t.id.startsWith('cemi-') && !t.id.endsWith('-fee')).length, 1, 'only the Feb interest after the deleted Jan one');
+  // undo: the purchase is billed in full again, EMI entries go
+  await E2.deleteCardEmi(db, plan);
+  assert.deepEqual([(await R.listTxns(db)).length, -(await bal())], [1, 30000]);
+  // deleting a converted purchase takes its plan with it
+  const p2 = await E2.convertToEmi(db, { txnId: buy, months: 3, rate: 0, fee: 0, gst: false, firstDue: dayjs('2027-01-07').endOf('day').valueOf() }, d('2026-12-12T10:00'));
+  await R.deleteTxn(db, buy);
+  assert.deepEqual([(await E2.listCardEmis(db)).length, (await R.listTxns(db)).length], [0, 0]);
+  void p2;
+});
+
+test('Account groups: totals, Activity filter, delete keeps accounts, backup keeps groups and card EMIs', async () => {
+  const G = await import('../src/db/groups.ts');
+  const E2 = await import('../src/lib/cardEmi.ts');
+  const db = await fresh();
+  const iob = await R.saveAccount(db, { name: 'IOB', type: 'bank', opening_balance: 50000 });
+  const sbi = await R.saveAccount(db, { name: 'SBI', type: 'bank', opening_balance: 20000 });
+  const card = await R.saveAccount(db, { name: 'Card', type: 'card', credit_limit: 100000 });
+  const old = await R.saveAccount(db, { name: 'Old', type: 'bank', opening_balance: 999 });
+  const savings = await G.saveGroup(db, { name: 'Savings', color: '#16A34A' });
+  const daily = await G.saveGroup(db, { name: 'Daily', color: '#2563EB' });
+  await assert.rejects(G.saveGroup(db, { name: 'savings', color: '#000' }), /exists/);
+  await G.setAccountGroup(db, iob, savings);
+  await G.setAccountGroup(db, sbi, savings);
+  await G.setAccountGroup(db, card, daily);
+  await G.setAccountGroup(db, old, savings);
+  await R.setAccountArchived(db, old, true);
+  const at = dayjs('2026-12-20T12:00').valueOf();
+  await R.saveTxn(db, { type: 'expense', amount: 1500, account_id: card, date: at, merchant: 'Shop' });
+  await R.saveTxn(db, { type: 'expense', amount: 500, account_id: iob, date: at, merchant: 'EB' });
+  // editing an account keeps its group
+  await R.saveAccount(db, { ...(await R.listAccounts(db)).find((a) => a.id === sbi), name: 'SBI Savings' });
+  const totals = G.groupTotals(await R.listAccounts(db, true), await G.listGroups(db));
+  assert.deepEqual(totals.map((g) => [g.group?.name ?? 'none', g.total, g.accounts.length]), [['Savings', 69500, 2], ['Daily', -1500, 1], ['none', 0, 1]]);
+  assert.deepEqual((await R.listTxns(db, { groupId: daily })).map((t) => t.merchant), ['Shop']);
+  // backup → restore keeps groups, membership and card EMI plans
+  const plan = await E2.convertToEmi(db, { txnId: (await R.listTxns(db, { groupId: daily }))[0].id, months: 3, rate: 0, fee: 0, gst: false, firstDue: at + 20 * 864e5 }, at + 864e5);
+  const next = await fresh();
+  await restoreBackup(next, await R.exportAll(db));
+  assert.deepEqual([(await G.listGroups(next)).length, (await R.listAccounts(next)).find((a) => a.name === 'IOB')?.group_id, (await E2.listCardEmis(next))[0]?.id], [2, savings, plan]);
+  // deleting a group keeps its accounts (no group)
+  await G.deleteGroup(db, savings);
+  assert.deepEqual([(await R.listAccounts(db)).length, (await R.listAccounts(db)).filter((a) => a.group_id).length], [4, 1]);
+});
+
+test('Move an entry to another feature: balance unchanged, no duplicate, totals follow, SMS stays linked', async () => {
+  const M = await import('../src/db/move.ts');
+  const X = await import('../src/db/extra.ts');
+  const T = dayjs('2026-12-20T13:00').valueOf();
+  const setup = async () => {
+    const db = await fresh();
+    useSettings.setState({ smsEnabled: true, smsAutoImport: true, smsSenderMode: 'all', smsSenders: [], smsBlocked: [], smsAutoCreateAccounts: true, smsNotify: false });
+    const iob = await R.saveAccount(db, { name: 'IOB', type: 'bank', last4: '0327', opening_balance: 50000 });
+    const card = await R.saveAccount(db, { name: 'Card', type: 'card', last4: '5566', credit_limit: 50000 });
+    const cash = (await R.listAccounts(db)).find((a) => a.type === 'cash').id;
+    return { db, iob, card, cash };
+  };
+  const credit = (amt, who) => ({ id: 'mc' + amt + who, address: 'JK-IOBCHN-S', date: T, body: `Your a/c no. XXXXX27 is credited by Rs.${amt}.00 on 2026-12-20 13:00:00.000  from ${who}(UPI Ref no 63599496${String(amt).padStart(4, '0')})- IOB` });
+  const debit = (amt, who) => ({ id: 'md' + amt, address: 'JK-IOBCHN-S', date: T, body: `Your a/c XXXXX27 debited for payee ${who} for Rs. ${amt}.00 on 2026-12-20, ref 6000${String(amt).padStart(8, '0')}.-IOB` });
+  const bal = async (db) => Object.fromEntries((await R.listAccounts(db)).map((a) => [a.name, a.balance]));
+  const sum = async (db) => R.summary(db, T - 864e5, T + 864e5);
+  const only = async (db) => (await R.listTxns(db)).map((t) => t.type + ':' + t.amount);
+
+  // income from Amma by UPI → Pocket savings (kept in IOB's balance; no longer income)
+  let s = await setup();
+  await S.processSmsBatch(s.db, [credit(2000, 'AMMA-amma@okaxis')], { autoImport: true });
+  let t = (await R.listTxns(s.db))[0];
+  let before = await bal(s.db);
+  await M.moveToPocket(s.db, t.id, { person: 'Amma' });
+  assert.deepEqual([await bal(s.db), (await R.listTxns(s.db)).length, (await R.pocketSummary(s.db)).byPerson[0]?.person], [before, 1, 'Amma']);
+  assert.equal((await S.processSmsBatch(s.db, [credit(2000, 'AMMA-amma@okaxis')])).duplicates, 1, 're-scan adds nothing');
+
+  // typed cash expense → money lent to Ravi (not spending any more)
+  s = await setup();
+  const lentId = await R.saveTxn(s.db, { type: 'expense', amount: 500, account_id: s.cash, date: T, merchant: 'Ravi', payment_mode: 'cash' });
+  before = await bal(s.db);
+  await M.moveToLent(s.db, lentId, { person: 'Ravi' });
+  assert.deepEqual([await bal(s.db), (await sum(s.db)).expense, (await R.listLendings(s.db)).length, await only(s.db)], [before, 0, 1, ['transfer:500']]);
+
+  // card purchase → split with 2 friends (my share only is spending, card still owes all)
+  s = await setup();
+  const buy = await R.saveTxn(s.db, { type: 'expense', amount: 900, account_id: s.card, date: T, merchant: 'Dinner' });
+  await M.moveToSplit(s.db, buy, [{ person: 'Ravi' }, { person: 'Sasi' }]);
+  assert.deepEqual([(await bal(s.db)).Card, (await sum(s.db)).expense, (await R.listTxns(s.db)).length], [-900, 300, 3]);
+
+  // SMS credit → money I borrowed from Anu, then an SMS debit → its repayment
+  s = await setup();
+  await S.processSmsBatch(s.db, [credit(5000, 'ANU-anu@okaxis'), debit(2000, 'ANU')], { autoImport: true });
+  const [inc, out] = ['income', 'expense'].map((k) => null);
+  void inc; void out;
+  const rows = await R.listTxns(s.db);
+  before = await bal(s.db);
+  const loan = await M.moveToBorrow(s.db, rows.find((r) => r.type === 'income').id, { person: 'Anu' });
+  await M.moveToRepay(s.db, rows.find((r) => r.type === 'expense').id, loan);
+  const l = (await X.listBorrows(s.db))[0];
+  assert.deepEqual([await bal(s.db), (await sum(s.db)).income, (await sum(s.db)).expense, l.amount - l.returned, (await R.listTxns(s.db)).length], [before, 0, 0, 3000, 2]);
+  assert.equal((await S.processSmsBatch(s.db, [credit(5000, 'ANU-anu@okaxis'), debit(2000, 'ANU')])).duplicates, 2);
+
+  // income → money back for a reminder (Kumar paid back part)
+  s = await setup();
+  const rem = await R.saveLending(s.db, { person: 'Kumar', amount: 1000, account_id: s.iob, lent_on: T - 5 * 864e5 });
+  const got = await R.saveTxn(s.db, { type: 'income', amount: 400, account_id: s.iob, date: T, merchant: 'Kumar' });
+  before = await bal(s.db);
+  await M.moveToMoneyBack(s.db, got, rem);
+  assert.deepEqual([await bal(s.db), (await sum(s.db)).income, (await R.listLendings(s.db))[0].returned], [before, 0, 400]);
+
+  // expense from IOB → PF contribution (VPF)
+  s = await setup();
+  const vpf = await R.saveTxn(s.db, { type: 'expense', amount: 1800, account_id: s.iob, date: T, merchant: 'EPFO' });
+  before = await bal(s.db);
+  await M.moveToPF(s.db, vpf);
+  assert.deepEqual([await bal(s.db), (await sum(s.db)).expense, (await X.listPF(s.db))[0]?.kind, (await R.listTxns(s.db)).length], [before, 0, 'employee', 1]);
+
+  // what each kind of entry can move to; entries of a feature cannot move
+  const plain = { id: 'x', type: 'expense', account_id: 'a', lending_id: null, recurring_id: null, split_id: null };
+  assert.deepEqual(M.moveTargets(plain, 'bank', { openLoans: 1 }), ['lent', 'split', 'pocket', 'repay', 'pf']);
+  assert.deepEqual(M.moveTargets(plain, 'card'), ['lent', 'split', 'pocket', 'emi']);
+  assert.deepEqual(M.moveTargets({ ...plain, type: 'income' }, 'bank', { openReminders: 2 }), ['pocket', 'moneyBack', 'borrow', 'pf']);
+  assert.deepEqual(M.moveTargets({ ...plain, id: 'pocket-1' }, 'bank'), []);
+  assert.deepEqual(M.moveTargets(plain, 'card', { onEmi: true }), []);
+  await assert.rejects(M.moveToLent(s.db, (await R.listTxns(s.db))[0].id, { person: 'X' }), /cannot be moved/);
+});
+
+test('Undo a move: every feature gives the entry back as it was, blocked when money already came back', async () => {
+  const M = await import('../src/db/move.ts');
+  const X = await import('../src/db/extra.ts');
+  const E2 = await import('../src/lib/cardEmi.ts');
+  const T = dayjs('2026-12-20T13:00').valueOf();
+  const setup = async () => {
+    const db = await fresh();
+    useSettings.setState({ smsEnabled: true, smsAutoImport: true, smsSenderMode: 'all', smsSenders: [], smsBlocked: [], smsAutoCreateAccounts: true, smsNotify: false });
+    const iob = await R.saveAccount(db, { name: 'IOB', type: 'bank', last4: '0327', opening_balance: 50000 });
+    const card = await R.saveAccount(db, { name: 'Card', type: 'card', last4: '5566', credit_limit: 50000 });
+    const cash = (await R.listAccounts(db)).find((a) => a.type === 'cash').id;
+    const [food, bills] = (await R.listCategories(db, 'expense')).map((c) => c.id);
+    return { db, iob, card, cash, food, bills };
+  };
+  const credit = (amt, who) => ({ id: 'uc' + amt + who, address: 'JK-IOBCHN-S', date: T, body: `Your a/c no. XXXXX27 is credited by Rs.${amt}.00 on 2026-12-20 13:00:00.000  from ${who}(UPI Ref no 63599496${String(amt).padStart(4, '0')})- IOB` });
+  const debit = (amt, who) => ({ id: 'ud' + amt, address: 'JK-IOBCHN-S', date: T, body: `Your a/c XXXXX27 debited for payee ${who} for Rs. ${amt}.00 on 2026-12-20, ref 6000${String(amt).padStart(8, '0')}.-IOB` });
+  const bal = async (db) => Object.fromEntries((await R.listAccounts(db)).map((a) => [a.name, a.balance]));
+  const sum = async (db) => R.summary(db, T - 864e5, T + 864e5);
+  const linked = async (db, id) => (await db.getAllAsync('SELECT id FROM sms_messages WHERE txn_id = ?', [id])).length;
+
+  // SMS income → Pocket → undo: the same entry (id, category, SMS link) is income again; re-scan adds nothing
+  let s = await setup();
+  await S.processSmsBatch(s.db, [credit(2000, 'AMMA-amma@okaxis')], { autoImport: true });
+  const orig = (await R.listTxns(s.db))[0];
+  let before = await bal(s.db);
+  await M.moveToPocket(s.db, orig.id, { person: 'Amma' });
+  const pocketRow = (await R.listTxns(s.db))[0];
+  assert.deepEqual(await M.undoInfo(s.db, pocketRow.id), { kind: 'pocket', key: pocketRow.id, back: 'income', amount: 2000, moved: true });
+  assert.equal(await M.undoMove(s.db, pocketRow.id), orig.id);
+  let back = (await R.listTxns(s.db))[0];
+  assert.deepEqual([back.id, back.type, back.category_id, back.sms_hash, await linked(s.db, orig.id), (await R.listPocket(s.db)).length, (await sum(s.db)).income, await bal(s.db)],
+    [orig.id, 'income', orig.category_id, orig.sms_hash, 1, 0, 2000, before]);
+  assert.equal((await S.processSmsBatch(s.db, [credit(2000, 'AMMA-amma@okaxis')])).duplicates, 1, 're-scan after undo adds nothing');
+  assert.equal((await s.db.getAllAsync('SELECT * FROM txn_moves')).length, 0);
+  // the undone entry can move again
+  assert.ok(M.moveTargets(back, 'bank').includes('pocket'));
+
+  // typed expense with category + tags → money lent → undo: category, tags, note come back; no reminder left
+  s = await setup();
+  const typed = await R.saveTxn(s.db, { type: 'expense', amount: 500, account_id: s.cash, date: T, merchant: 'Ravi', note: 'Lunch', tags: 'friends', category_id: s.food, payment_mode: 'cash' });
+  before = await bal(s.db);
+  const lid = await M.moveToLent(s.db, typed, { person: 'Ravi' });
+  assert.equal((await sum(s.db)).expense, 0);
+  await M.undoMove(s.db, 'lend-' + lid);
+  back = await R.getTxn(s.db, typed);
+  assert.deepEqual([back?.type, back?.category_id, back?.tags, back?.note, back?.payment_mode, (await R.listLendings(s.db)).length, (await sum(s.db)).expense, await bal(s.db)],
+    [ 'expense', s.food, 'friends', 'Lunch', 'cash', 0, 500, before]);
+
+  // a reminder with money already back cannot be undone (undo the money back first)
+  s = await setup();
+  const lent2 = await R.saveTxn(s.db, { type: 'expense', amount: 800, account_id: s.iob, date: T, merchant: 'Kumar', category_id: s.food });
+  const lid2 = await M.moveToLent(s.db, lent2, { person: 'Kumar' });
+  await R.receiveLending(s.db, lid2, 300, s.iob, T + 3600e3);
+  assert.match((await M.undoInfo(s.db, 'lend-' + lid2)).blocked, /paid back/);
+  await assert.rejects(M.undoMove(s.db, 'lend-' + lid2), /paid back/);
+
+  // split → undo from a friend's row: one expense of the full bill, friends' shares gone
+  s = await setup();
+  const buy = await R.saveTxn(s.db, { type: 'expense', amount: 900, account_id: s.card, date: T, merchant: 'Dinner', category_id: s.food });
+  await M.moveToSplit(s.db, buy, [{ person: 'Ravi' }, { person: 'Sasi' }]);
+  const friendRow = (await R.listTxns(s.db)).find((r) => r.lending_id);
+  assert.equal((await M.undoInfo(s.db, friendRow.id)).amount, 900);
+  await M.undoMove(s.db, friendRow.id);
+  assert.deepEqual([(await R.listTxns(s.db)).map((r) => r.type + ':' + r.amount), (await R.listLendings(s.db)).length, (await bal(s.db)).Card, (await sum(s.db)).expense, (await R.getTxn(s.db, buy))?.category_id],
+    [['expense:900'], 0, -900, 900, s.food]);
+
+  // SMS loan + repayment: the loan waits for its repayment's undo; then both are plain again, SMS still linked
+  s = await setup();
+  await S.processSmsBatch(s.db, [credit(5000, 'ANU-anu@okaxis'), debit(2000, 'ANU')], { autoImport: true });
+  const rows = await R.listTxns(s.db);
+  before = await bal(s.db);
+  const loanId = await M.moveToBorrow(s.db, rows.find((r) => r.type === 'income').id, { person: 'Anu' });
+  const repayId = await M.moveToRepay(s.db, rows.find((r) => r.type === 'expense').id, loanId);
+  await assert.rejects(M.undoMove(s.db, loanId), /repayments/);
+  await M.undoMove(s.db, repayId);
+  let loanRow = (await X.listBorrows(s.db))[0];
+  assert.deepEqual([loanRow.amount - loanRow.returned, (await sum(s.db)).expense], [5000, 2000]);
+  await M.undoMove(s.db, loanId);
+  assert.deepEqual([(await X.listBorrows(s.db)).length, (await sum(s.db)).income, (await sum(s.db)).expense, await bal(s.db)], [0, 5000, 2000, before]);
+  assert.equal((await S.processSmsBatch(s.db, [credit(5000, 'ANU-anu@okaxis'), debit(2000, 'ANU')])).duplicates, 2);
+
+  // money back → undo: the reminder is due again, the income is back
+  s = await setup();
+  const rem = await R.saveLending(s.db, { person: 'Kumar', amount: 1000, account_id: s.iob, lent_on: T - 5 * 864e5 });
+  const got = await R.saveTxn(s.db, { type: 'income', amount: 400, account_id: s.iob, date: T, merchant: 'Kumar' });
+  before = await bal(s.db);
+  const backId = await M.moveToMoneyBack(s.db, got, rem);
+  await M.undoMove(s.db, backId);
+  assert.deepEqual([(await R.listLendings(s.db))[0].returned, (await sum(s.db)).income, await bal(s.db), !!(await R.getTxn(s.db, got))], [0, 400, before, true]);
+
+  // PF contribution → undo
+  s = await setup();
+  const vpf = await R.saveTxn(s.db, { type: 'expense', amount: 1800, account_id: s.iob, date: T, merchant: 'EPFO', category_id: s.bills });
+  const pfId = await M.moveToPF(s.db, vpf);
+  await M.undoMove(s.db, pfId);
+  assert.deepEqual([(await X.listPF(s.db)).length, (await sum(s.db)).expense, (await R.getTxn(s.db, vpf))?.category_id], [0, 1800, s.bills]);
+
+  // expense → Bill / EMI payment (only a due bill of that amount on that account) → undo: bill due again
+  s = await setup();
+  const due = T + 2 * 864e5;
+  const billId = await R.saveRecurring(s.db, { title: 'EB bill', amount: 750, type: 'expense', account_id: s.iob, next_date: due, frequency: 'monthly', category_id: s.bills });
+  await R.saveRecurring(s.db, { title: 'Other bank', amount: 750, type: 'expense', account_id: s.card, next_date: due, frequency: 'monthly' });
+  const eb = await R.saveTxn(s.db, { type: 'expense', amount: 750, account_id: s.iob, date: T, merchant: 'TNEB', category_id: s.food });
+  const ebRow = await R.getTxn(s.db, eb);
+  assert.deepEqual((await M.billsFor(s.db, ebRow)).map((b) => b.title), ['EB bill']);
+  const opts = M.moveOptions(ebRow, 'bank', { bills: 1 });
+  assert.deepEqual(opts.filter((o) => !o.ok).map((o) => o.target), ['cardPay', 'emi', 'repay']);
+  await M.moveToBill(s.db, eb, billId);
+  const paidBill = (await R.listRecurring(s.db)).find((b) => b.id === billId);
+  assert.deepEqual([(await R.getTxn(s.db, eb))?.recurring_id, (await R.getTxn(s.db, eb))?.category_id, dayjs(paidBill.next_date).month()], [billId, s.bills, dayjs(due).add(1, 'month').month()]);
+  assert.equal((await M.undoInfo(s.db, eb)).kind, 'bill');
+  await M.undoMove(s.db, eb);
+  const ebBack = await R.getTxn(s.db, eb);
+  assert.deepEqual([ebBack?.recurring_id, ebBack?.category_id, (await R.listRecurring(s.db)).find((b) => b.id === billId).next_date, (await sum(s.db)).expense], [null, s.food, due, 750]);
+  await assert.rejects(M.moveToBill(s.db, eb, 'nope'), /no longer matches/);
+
+  // card EMI → undo removes the plan; the purchase stays one expense
+  s = await setup();
+  const swipe = await R.saveTxn(s.db, { type: 'expense', amount: 9000, account_id: s.card, date: T, merchant: 'Phone' });
+  await E2.convertToEmi(s.db, { txnId: swipe, months: 3, rate: 0, fee: 0, gst: false, firstDue: T + 20 * 864e5 }, T + 864e5);
+  assert.equal((await M.undoInfo(s.db, swipe)).kind, 'cardEmi');
+  assert.equal(await M.undoMove(s.db, swipe), swipe);
+  assert.deepEqual([(await E2.listCardEmis(s.db)).length, (await sum(s.db)).expense], [0, 9000]);
+
+  // an entry made in the feature itself (no move saved) still comes back as a plain one with a default category
+  s = await setup();
+  const pid = await R.savePocket(s.db, { kind: 'in', amount: 300, person: 'Appa', date: T, account_id: s.iob });
+  const info = await M.undoInfo(s.db, 'pocket-' + pid);
+  assert.equal(info.moved, false);
+  const plainId = await M.undoMove(s.db, 'pocket-' + pid);
+  const plain = await R.getTxn(s.db, plainId);
+  assert.deepEqual([plain?.type, plain?.amount, plain?.account_id, plain?.merchant, (await R.listPocket(s.db)).length], ['income', 300, s.iob, 'Appa', 0]);
+  // a plain entry has nothing to undo
+  assert.equal(await M.undoInfo(s.db, plainId), null);
+  await assert.rejects(M.undoMove(s.db, plainId), /not in another feature/);
+
+  // moves survive a backup restore, so undo still works there
+  s = await setup();
+  const typed2 = await R.saveTxn(s.db, { type: 'expense', amount: 650, account_id: s.iob, date: T, merchant: 'Ravi', category_id: s.food, tags: 'trip' });
+  const lid3 = await M.moveToLent(s.db, typed2, { person: 'Ravi' });
+  const next = await fresh();
+  await restoreBackup(next, await R.exportAll(s.db));
+  await M.undoMove(next, 'lend-' + lid3);
+  assert.deepEqual([(await R.getTxn(next, typed2))?.tags, (await R.getTxn(next, typed2))?.category_id], ['trip', s.food]);
+});
+
+test('Move entries to another account and pick a group’s accounts', async () => {
+  const M = await import('../src/db/move.ts');
+  const G = await import('../src/db/groups.ts');
+  const T = dayjs('2026-12-20T13:00').valueOf();
+  const db = await fresh();
+  const iob = await R.saveAccount(db, { name: 'IOB', type: 'bank', last4: '0327', opening_balance: 10000 });
+  const sbi = await R.saveAccount(db, { name: 'SBI', type: 'bank', last4: '1111', opening_balance: 10000 });
+  const card = await R.saveAccount(db, { name: 'Card', type: 'card', last4: '5566', credit_limit: 50000 });
+  const cash = (await R.listAccounts(db)).find((a) => a.type === 'cash').id;
+  const spend = await R.saveTxn(db, { type: 'expense', amount: 1200, account_id: iob, date: T, merchant: 'Shop', payment_mode: 'upi' });
+  const salary = await R.saveTxn(db, { type: 'income', amount: 3000, account_id: iob, date: T, merchant: 'Office' });
+  const toCash = await R.saveTxn(db, { type: 'transfer', amount: 500, account_id: iob, to_account_id: cash, date: T });
+  const fromSbi = await R.saveTxn(db, { type: 'transfer', amount: 700, account_id: sbi, to_account_id: iob, date: T });
+  const split = await (await import('../src/db/extra.ts')).saveFriendSplit(db, { type: 'expense', amount: 600, account_id: iob, date: T, merchant: 'Dinner' }, [{ person: 'Ravi' }]);
+  const net = async () => (await R.listAccounts(db)).reduce((n, a) => n + a.balance, 0);
+  const before = await net();
+  const balIob = (await R.listAccounts(db)).find((a) => a.id === iob).balance;
+
+  await assert.rejects(M.moveTxnsToAccount(db, [spend], iob, iob), /different account/);
+  const r = await M.moveTxnsToAccount(db, [spend, salary, toCash, fromSbi, split], iob, cash);
+  // the transfer to Cash and the split stay (listed why); the rest moves; total money unchanged
+  assert.deepEqual([r.moved, r.skipped.map((x) => x.why).sort()], [3, ['split with friends', 'transfer to / from that account']]);
+  assert.deepEqual([(await R.getTxn(db, spend))?.account_id, (await R.getTxn(db, spend))?.payment_mode, (await R.getTxn(db, fromSbi))?.to_account_id], [cash, 'cash', cash]);
+  assert.equal(await net(), before);
+  assert.equal((await R.listAccounts(db)).find((a) => a.id === iob).balance, balIob + 1200 - 3000 - 700);
+  // to a card: the spend becomes a card spend
+  await M.moveTxnsToAccount(db, [spend], cash, card);
+  assert.equal((await R.getTxn(db, spend))?.payment_mode, 'card');
+
+  // a group's accounts picked at once: picked join (leaving another group), unpicked leave
+  const g1 = await G.saveGroup(db, { name: 'Banks', color: '#2563EB' });
+  const g2 = await G.saveGroup(db, { name: 'Daily', color: '#16A34A' });
+  await G.setGroupAccounts(db, g2, [cash, card]);
+  await G.setGroupAccounts(db, g1, [iob, sbi, card]);
+  const group = async (id) => (await R.listAccounts(db)).find((a) => a.id === id).group_id;
+  assert.deepEqual([await group(iob), await group(sbi), await group(card), await group(cash)], [g1, g1, g1, g2]);
+  await G.setGroupAccounts(db, g1, [sbi]);
+  assert.deepEqual([await group(iob), await group(sbi), await group(card)], [null, g1, null]);
+  await G.deleteGroup(db, g2);
+  await assert.rejects(G.setGroupAccounts(db, g2, [iob]), /no longer exists/);
+});
+
+test('PF: financial years, EPF interest, missing interest, projection, edits and the form path', async () => {
+  const P = await import('../src/lib/pf.ts');
+  const X = await import('../src/db/extra.ts');
+  const d = (s) => dayjs(s).valueOf();
+  assert.deepEqual([P.fyOf(d('2026-04-01T00:00')), P.fyOf(d('2026-03-31T23:00')), P.fyLabel(2026)], [2026, 2025, 'FY 2026-27']);
+  // 1 lakh before the year, nothing else: a full year at 8.25% = 8,250
+  const open = [{ kind: 'opening', amount: 100000, date: d('2025-03-10') }];
+  assert.equal(P.fyInterest(open, 2025, 8.25), 8250);
+  // + 1,000 every month (15th): interest on each month's closing balance
+  const monthly = [...open, ...Array.from({ length: 12 }, (_, i) => ({ kind: 'employee', amount: 1000, date: dayjs('2025-04-15').add(i, 'month').valueOf() }))];
+  assert.equal(P.fyInterest(monthly, 2025, 8.25), 8786.25);
+  // an interest entry in the year is not interest on itself; a withdrawal lowers it
+  assert.equal(P.fyInterest([...monthly, { kind: 'interest', amount: 9000, date: d('2026-03-31') }], 2025, 8.25), 8786.25);
+  assert.equal(P.fyInterest([...open, { kind: 'withdrawal', amount: 100000, date: d('2025-04-10') }], 2025, 8.25), 0);
+  const years = P.fySummaries([...monthly, { kind: 'interest', amount: 8786.25, date: d('2026-03-31') }, { kind: 'withdrawal', amount: 5000, date: d('2026-05-01') }]);
+  assert.deepEqual(years.map((y) => [y.label, y.opening, y.closing]), [['FY 2026-27', 120786.25, 115786.25], ['FY 2025-26', 100000, 120786.25], ['FY 2024-25', 0, 100000]]);
+  // finished years without interest are offered (credited in the next year up to September counts)
+  assert.deepEqual(P.missingInterest(monthly, 8.25, d('2026-12-01')).map((m) => [m.label, m.estimate]), [['FY 2024-25', 687.5], ['FY 2025-26', 8786.25]]);
+  assert.deepEqual(P.missingInterest([...monthly, { kind: 'interest', amount: 8786.25, date: d('2026-08-20') }], 8.25, d('2026-12-01')).map((m) => m.label), ['FY 2024-25']);
+  // projection: no interest, no hike = just the money put in; 12% on 1,000 a month for a year = 780 interest
+  assert.deepEqual([P.projectPF({ balance: 0, monthly: 1000, rate: 0, hike: 0, months: 24, startYear: 2026 }).corpus, P.projectPF({ balance: 0, monthly: 1000, rate: 12, hike: 0, months: 12, startYear: 2026 }).corpus], [24000, 12780]);
+  const hike = P.projectPF({ balance: 0, monthly: 1000, rate: 0, hike: 10, months: 24, startYear: 2026 });
+  assert.deepEqual([hike.corpus, hike.byYear.map((y) => y.balance)], [25200, [12000, 25200]]);
+  assert.deepEqual(P.monthlyIn(monthly, d('2026-03-20'), 3).map((m) => m.value), [1000, 1000, 1000]);
+  assert.equal(P.recentMonthly(monthly, d('2026-03-20')), 1000);
+
+  // edits: a typed VPF from IOB changes its movement too; a bank-SMS one keeps amount and date; no overdraw
+  const db = await fresh();
+  useSettings.setState({ smsEnabled: true, smsAutoImport: true, smsSenderMode: 'all', smsSenders: [], smsBlocked: [], smsAutoCreateAccounts: true, smsNotify: false });
+  const iob = await R.saveAccount(db, { name: 'IOB', type: 'bank', last4: '0327', opening_balance: 50000 });
+  const T = d('2026-12-10T10:00');
+  await X.savePF(db, { kind: 'opening', amount: 20000, date: T - 30 * 864e5, account_id: null, note: null });
+  const vpf = await X.savePF(db, { kind: 'employee', amount: 1800, date: T, account_id: iob, note: null });
+  await X.updatePF(db, vpf, { amount: 2500, date: T, note: 'VPF Dec' });
+  assert.deepEqual([(await R.getTxn(db, vpf))?.amount, (await R.listAccounts(db)).find((a) => a.id === iob).balance], [2500, 47500]);
+  await assert.rejects(X.savePF(db, { kind: 'withdrawal', amount: 30000, date: T, account_id: iob, note: null }), /overdraw/);
+  // the form's PF toggle with the bank SMS already read: "Use that entry" = one movement, not two
+  await S.processSmsBatch(db, [{ id: 'pfw', address: 'JK-IOBCHN-S', date: T + 3600e3, body: 'Your a/c no. XXXXX27 is credited by Rs.10000.00 on 2026-12-10 11:00:00.000  from EPFO-epfo@sbi(UPI Ref no 635994961234)- IOB' }], { autoImport: true });
+  const sms = (await R.listTxns(db)).find((x) => x.type === 'income');
+  const w = await X.savePF(db, { kind: 'withdrawal', amount: 10000, date: T + 3600e3, account_id: iob, note: null }, { fromTxnId: sms.id });
+  assert.deepEqual([(await R.listTxns(db)).filter((x) => x.amount === 10000).length, (await R.summary(db, T - 864e5, T + 864e5)).income, (await R.listAccounts(db)).find((a) => a.id === iob).balance], [1, 0, 57500]);
+  await assert.rejects(X.updatePF(db, w, { amount: 9000, date: T + 3600e3 }), /only the note/);
+  await X.updatePF(db, w, { amount: 10000, date: T + 3600e3, note: 'Medical advance' });
+  assert.equal(P.pfBalance(await X.listPF(db)), 12500);
+  // the opening balance must stay before the other entries
+  const opening = (await X.listPF(db)).find((e) => e.kind === 'opening');
+  await assert.rejects(X.updatePF(db, opening.id, { amount: 20000, date: T + 2 * 864e5 }), /before the other entries/);
+});
+
+test('Loan EMI SMS from the lender: notice is Upcoming, receipt marks the EMI once, bank debit stays the payment, old entries repaired', async () => {
+  const due = dayjs('2026-12-03T09:00').valueOf();
+  const notice = { id: 'lt1', address: 'VM-LNTFIN-S', date: dayjs('2026-11-30T10:00').valueOf(), body: 'Dear Customer, EMI debit of Rs.6112/- against your loan account T07073220426052556 will be processed on 03-DEC-2026. Ensure sufficient balance in your bank account XX0327 to avoid penal charges of 2% per month on overdue EMI and bounce charges as per schedule. Ignore if paid. L&T Finance' };
+  const bank = { id: 'lt2', address: 'JK-IOBCHN-S', date: dayjs('2026-12-03T07:00').valueOf(), body: 'Your a/c XXXXX27 debited for Rs. 6112.00 on 2026-12-03 towards ACH D- L AND T FINANCE LTD-T07073220426, ref 600099998888.-IOB' };
+  const receipt = { id: 'lt3', address: 'VM-LNTFIN-S', date: dayjs('2026-12-03T15:00').valueOf(), body: 'Dear Customer, we have received your EMI payment of Rs.6112/- towards loan account T07073220426052556 on 03-DEC-2026. Thank you. L&T Finance' };
+  assert.deepEqual([classifySms(notice.address, notice.body).status, classifySms(receipt.address, receipt.body).reason, classifySms(bank.address, bank.body).status], ['upcoming', 'loan-emi-received', 'txn']);
+  const setup = async () => {
+    const db = await fresh();
+    useSettings.setState({ smsEnabled: true, smsAutoImport: true, smsSenderMode: 'all', smsSenders: [], smsBlocked: [], smsAutoCreateAccounts: true, smsNotify: false });
+    const iob = await R.saveAccount(db, { name: 'IOB', type: 'bank', last4: '0327', opening_balance: 50000 });
+    const first = dayjs(due).subtract(3, 'month').valueOf();
+    const loan = await B.saveBill(db, { kind: 'emi', title: 'Bike loan', amount: 6112, account_id: iob, first_due: first, tenure_months: 24, paid_count: 3, next_date: B.emiNextDate(first, 3), loan_amount: 120000, sms_sender: 'LNTFIN', sms_ref: '052556' });
+    return { db, iob, loan };
+  };
+  const state = async (db, loan) => {
+    const b = (await R.listRecurring(db)).find((x) => x.id === loan);
+    const out = (await R.listTxns(db)).filter((t) => t.type === 'expense');
+    return [b.paid_count, out.length, out.filter((t) => t.recurring_id === loan).length, (await R.listAccounts(db)).find((a) => a.name === 'IOB').balance];
+  };
+  // notice → bank debit → receipt: one EMI, one expense, the notice is under the loan's name in Upcoming
+  let s = await setup();
+  const r1 = await S.processSmsBatch(s.db, [notice], { autoImport: true });
+  assert.deepEqual([r1.added, r1.upcoming, (await R.listTxns(s.db)).length], [0, 1, 0]);
+  assert.equal(JSON.parse((await R.listSms(s.db, ['upcoming']))[0].parsed).merchant, 'Bike loan');
+  await S.processSmsBatch(s.db, [bank], { autoImport: true });
+  await S.processSmsBatch(s.db, [receipt], { autoImport: true });
+  assert.deepEqual(await state(s.db, s.loan), [4, 1, 1, 50000 - 6112]);
+  assert.equal((await S.processSmsBatch(s.db, [notice, bank, receipt])).added, 0, 're-reading adds nothing');
+  assert.deepEqual(await state(s.db, s.loan), [4, 1, 1, 50000 - 6112]);
+  // receipt first, the bank debit later: still one EMI and one expense
+  s = await setup();
+  await S.processSmsBatch(s.db, [receipt], { autoImport: true });
+  assert.deepEqual(await state(s.db, s.loan), [4, 1, 1, 50000 - 6112]);
+  await S.processSmsBatch(s.db, [bank], { autoImport: true });
+  assert.deepEqual(await state(s.db, s.loan), [4, 1, 1, 50000 - 6112]);
+  // without a sender set: the receipt changes nothing, the notice is still not a spend
+  s = await setup();
+  await s.db.runAsync('UPDATE recurring SET sms_sender = NULL');
+  await S.processSmsBatch(s.db, [notice, receipt], { autoImport: true });
+  assert.deepEqual(await state(s.db, s.loan), [3, 0, 0, 50000]);
+  // an older build had added the notice and the receipt as entries: taken out once, the notice back in Upcoming
+  s = await setup();
+  for (const [m, type] of [[notice, 'expense'], [receipt, 'income']]) {
+    const tid = await R.saveTxn(s.db, { type, amount: 6112, account_id: s.iob, date: m.date, source: 'sms', sms_hash: m.id, merchant: 'L&T' });
+    await R.insertSms(s.db, { id: m.id, sms_id: m.id, address: m.address, body: m.body, date: m.date, status: 'imported', parsed: '{}', txn_id: tid });
+  }
+  assert.equal(await S.repairMisreadSms(s.db), 2);
+  assert.deepEqual([(await R.listTxns(s.db)).length, (await R.listSms(s.db, ['upcoming'])).length, (await R.listAccounts(s.db)).find((a) => a.name === 'IOB').balance], [0, 1, 50000]);
+  assert.equal(await S.repairMisreadSms(s.db), 0);
+});
+
+test('People & SMS names: aliases make money back match, SMS names listed, account numbers mapped', async () => {
+  const P = await import('../src/db/people.ts');
+  const T = dayjs('2026-12-20T13:00').valueOf();
+  const db = await fresh();
+  useSettings.setState({ smsEnabled: true, smsAutoImport: true, smsSenderMode: 'all', smsSenders: [], smsBlocked: [], smsAutoCreateAccounts: false, smsNotify: false });
+  const iob = await R.saveAccount(db, { name: 'IOB', type: 'bank', last4: '0327', opening_balance: 50000 });
+  await P.loadPersonAliases(db);
+  const sms = (id, amt, who, at, tail = '27') => ({ id, address: 'JK-IOBCHN-S', date: at, body: `Your a/c no. XXXXX${tail} is credited by Rs.${amt}.00 on 2026-12-20 13:00:00.000  from ${who}(UPI Ref no 6359949${id.length}${amt})- IOB` });
+  const rem = await R.saveLending(db, { person: 'Sasi', amount: 1000, account_id: iob, lent_on: T - 5 * 864e5 });
+  // the SMS name has no "Sasi" in it: without his SMS names it stays income
+  await S.processSmsBatch(db, [sms('a1', 400, 'ROMAN S-romansasi001@okicici', T)], { autoImport: true });
+  assert.equal((await R.listLendings(db))[0].returned, 0);
+  const names = await P.smsNames(db);
+  assert.ok(names.some((n) => n.income === 1 && n.expense === 0 && /ROMAN S/i.test(n.name) && n.count === 1));
+  // pick that SMS name for Sasi: the next payment from that UPI id is his money back
+  await P.savePersonAliases(db, 'Sasi', [names.find((n) => /ROMAN S/i.test(n.name)).name, 'romansasi001@okicici']);
+  await S.processSmsBatch(db, [sms('a2', 600, 'ROMAN S-romansasi001@okicici', T + 864e5)], { autoImport: true });
+  // the earlier ₹400 from the same UPI id is his money back too (old credits are matched again), and the new ₹600
+  assert.deepEqual([(await R.listLendings(db)).find((l) => l.id === rem).returned, (await R.listTxns(db)).filter((t) => t.type === 'income').length], [1000, 0]);
+  assert.equal((await P.smsNames(db)).find((n) => /ROMAN S/i.test(n.name)).person, 'Sasi');
+  // one SMS name belongs to one person: giving it to Kumar takes it from Sasi
+  await P.savePersonAliases(db, 'Kumar', ['romansasi001@okicici']);
+  assert.deepEqual((await P.listPeople(db)).map((p) => [p.name, p.aliases.length]), [['Kumar', 1], ['Sasi', 1]]);
+  await assert.rejects(P.savePersonAliases(db, '  ', ['x']), /name/);
+
+  // an account number the SMS use that no account has: not matched, then mapped to IOB
+  await S.processSmsBatch(db, [sms('b1', 250, 'AMMA-amma@okaxis', T, '11')], { autoImport: true });
+  let nums = await P.smsAccountNumbers(db);
+  assert.deepEqual(nums.map((n) => [n.tail, n.account?.name ?? null]), [['11', null], ['27', 'IOB']]);
+  await P.setAccountAlias(db, '11', iob);
+  nums = await P.smsAccountNumbers(db);
+  assert.deepEqual(nums.find((n) => n.tail === '11').account?.name, 'IOB');
+  const before = (await R.listAccounts(db)).find((a) => a.id === iob).balance;
+  await S.processSmsBatch(db, [sms('b2', 300, 'AMMA-amma@okaxis', T + 864e5, '11')], { autoImport: true });
+  assert.equal((await R.listAccounts(db)).find((a) => a.id === iob).balance, before + 300);
+  // deleting IOB into SBI moves its SMS number mapping
+  const sbi = await R.saveAccount(db, { name: 'SBI', type: 'bank' });
+  await R.deleteAccountWith(db, iob, { kind: 'move', to: sbi });
+  assert.equal((await P.smsAccountNumbers(db)).find((n) => n.tail === '11').account?.name, 'SBI');
+  // backup → restore keeps people and their SMS names
+  const next = await fresh();
+  await restoreBackup(next, await R.exportAll(db));
+  assert.deepEqual((await P.listPeople(next)).map((p) => p.name), ['Kumar', 'Sasi']);
+});
+
+test('Donut callout labels: beside their slice, never overlap, lines stay outside the ring, tiny slices only in the legend', async () => {
+  const { wheelLayout, LABEL_GAP } = await import('../src/lib/wheelLayout.ts');
+  const sets = [
+    [['Food', 4200], ['Rent', 8000], ['Travel', 900]],
+    [['Food & Dining', 5200], ['Rent', 8000], ['Shopping', 3100], ['Bills', 1900], ['Travel', 900], ['Health', 450], ['Fun', 120], ['More', 60]],
+    [['Rent', 15000], ['Tea', 40], ['Bus', 35], ['Snacks', 30], ['Parking', 20], ['Tips', 15]],
+    Array.from({ length: 8 }, (_, i) => [`C${i}`, 100]),
+  ];
+  for (const width of [320, 375, 412]) {
+    for (const rows of sets) {
+      const total = rows.reduce((n, r) => n + r[1], 0);
+      const { cx, cy, radius, height, side, arcs } = wheelLayout(rows.map(([label, value]) => ({ label, value, color: '#000' })), width);
+      assert.ok(side >= 48, 'room for labels');
+      for (const left of [true, false]) {
+        const ys = arcs.filter((a) => a.labelled && a.left === left).map((a) => a.y).sort((a, b) => a - b);
+        ys.forEach((y, i) => {
+          assert.ok(y >= LABEL_GAP / 2 - 0.01 && y <= height - LABEL_GAP / 2 + 0.01, 'label inside the chart');
+          if (i) assert.ok(y - ys[i - 1] >= LABEL_GAP - 0.01, 'labels do not overlap');
+        });
+      }
+      for (const a of arcs) {
+        assert.equal(a.labelled, rows.length <= 2 || a.value / total >= 0.03);
+        if (!a.labelled) continue;
+        const [edge, , elbow, end] = a.line;
+        assert.ok(Math.abs(Math.hypot(edge[0] - cx, edge[1] - cy) - (radius - 1)) < 0.01, 'line starts at its slice');
+        assert.ok(Math.hypot(elbow[0] - cx, elbow[1] - cy) > radius, 'elbow outside the ring');
+        assert.equal(end[1], a.y);
+        assert.ok(a.left ? end[0] <= side : end[0] >= width - side, 'line ends at the label');
+      }
+    }
+  }
 });

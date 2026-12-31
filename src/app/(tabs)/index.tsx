@@ -8,7 +8,7 @@ import dayjs from 'dayjs';
 import { useTheme, withAlpha } from '@/theme';
 import { useSettings } from '@/store/settings';
 import { useDbQuery, useNow } from '@/hooks/useDbQuery';
-import { categoryTotals, dailyTotals, lendingSummary, listAccounts, unreadNotificationCount, listBudgets, listRecurring, listSms, listTxns, pocketSummary, summary } from '@/db/repo';
+import { lendingSummary, listAccounts, unreadNotificationCount, listBudgets, listRecurring, listSms, listTxns, pocketSummary, summary } from '@/db/repo';
 import { spendingDaysLeft, monthPeriod, shiftPeriod, change, type Period } from '@/lib/format';
 import { installmentAmount } from '@/lib/emi';
 import { smsSupported } from '@/lib/smsImport';
@@ -18,8 +18,8 @@ import { TxnRow, useMoney } from '@/components/finance';
 import { PeriodPicker } from '@/components/PeriodPicker';
 import { MoneySplit } from '@/components/MoneySplit';
 import { CardSummary } from '@/components/CardSummary';
+import { GroupTotalsRow } from '@/components/AccountGroups';
 import { Avatar } from '@/components/Avatar';
-import { DonutChart, SpendBars } from '@/components/charts';
 import type { UpcomingInfo } from '@/lib/smsImport';
 
 // tap time, so the same account tile opens Activity filtered again
@@ -42,11 +42,9 @@ export default function Home() {
   const { data } = useDbQuery(
     async (db) => {
       const prev = shiftPeriod(period, -1, startDay);
-      const [sum, prevSum, cats, days, recent, accounts, budgets, bills, pending, upcoming, lent, unreadNotifs, pocket] = await Promise.all([
+      const [sum, prevSum, recent, accounts, budgets, bills, pending, upcoming, lent, unreadNotifs, pocket] = await Promise.all([
         summary(db, period.from, period.to),
         summary(db, prev.from, prev.to),
-        categoryTotals(db, period.from, period.to),
-        dailyTotals(db, period.from, period.to),
         listTxns(db, { limit: 6 }),
         listAccounts(db),
         listBudgets(db, budgetPeriod.from, budgetPeriod.to),
@@ -57,7 +55,7 @@ export default function Home() {
         unreadNotificationCount(db),
         pocketSummary(db),
       ]);
-      return { sum, prevSum, cats, days, recent, accounts, budgets, bills, pending: pending.length, upcoming, lent, unreadNotifs, pocket };
+      return { sum, prevSum, recent, accounts, budgets, bills, pending: pending.length, upcoming, lent, unreadNotifs, pocket };
     },
     [period.from, period.to, budgetPeriod.from, budgetPeriod.to],
     null,
@@ -67,15 +65,9 @@ export default function Home() {
   const income = data?.sum.income ?? 0;
   const expense = data?.sum.expense ?? 0;
   const overall = data?.budgets.find((b) => b.category_id == null);
-  const isCurrent = now >= period.from && now < period.to;
   const daysLeft = spendingDaysLeft(budgetPeriod.to, now);
-  const elapsedDays = Math.max(1, Math.min(dayjs(period.to).diff(dayjs(period.from), 'day'), dayjs().diff(dayjs(period.from), 'day') + 1));
   const dueSoon = (data?.bills ?? []).filter((b) => b.active && b.next_date < dayjs().add(10, 'day').valueOf()).slice(0, 3);
 
-  // daily bars: last 7 days of the period (or whole month if past)
-  const dayMap = new Map((data?.days ?? []).map((d) => [d.day, d.expense]));
-  const endDay = isCurrent ? dayjs() : dayjs(period.to).subtract(1, 'day');
-  const last7 = Array.from({ length: 7 }, (_, i) => endDay.subtract(6 - i, 'day')).map((d) => ({ label: d.format('dd'), value: dayMap.get(d.format('YYYY-MM-DD')) ?? 0 }));
 
   return (
     <View style={{ flex: 1, backgroundColor: t.bg }}>
@@ -177,6 +169,8 @@ export default function Home() {
             />
           ) : null}
 
+          {/* account groups (Savings, Family…) with their totals, when made */}
+          {data ? <GroupTotalsRow accounts={data.accounts} /> : null}
           {data?.accounts.some(a => a.type === 'card') ? <CardSummary /> : null}
           {smsSupported() ? null : (
             <Card style={{ flexDirection: 'row', gap: 12, alignItems: 'center' }} onPress={() => router.push('/sms')}>
@@ -237,20 +231,8 @@ export default function Home() {
             </Card>
           )}
 
-          {/* Spending donut */}
-          <Card style={{ gap: 12 }}>
-            <SectionTitle title="Where money went" action="Reports" onAction={() => router.push('/reports')} />
-            <DonutChart title="Spent" data={(data?.cats ?? []).map((c) => ({ label: c.name, value: c.total, color: c.color, icon: c.icon }))} maxLegend={5} />
-          </Card>
-
-          {/* Daily bars */}
-          <Card style={{ gap: 12 }}>
-            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-              <T v="h2">Last 7 days</T>
-              <T v="small">avg {fmt(expense / elapsedDays)}/day</T>
-            </View>
-            <SpendBars data={last7} height={130} />
-          </Card>
+          {/* charts (where money went, last 7 days, trends) are on Reports */}
+          <Button title="See charts & reports" icon="chart-donut" variant="secondary" small onPress={() => router.push('/reports')} />
 
           {/* Bills */}
           {dueSoon.length ? (

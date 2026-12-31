@@ -153,7 +153,7 @@ function findAmounts(body: string): { value: number; index: number }[] {
   return out;
 }
 
-function findTxnAmount(body: string): number | undefined {
+export function findTxnAmount(body: string): number | undefined {
   // the amount right before the verb wins: "auto pay … for Rs. 75000 … An initial amount of Rs. 2.00 has been debited"
   const direct = body.match(new RegExp(`${CUR}\\s*${AMT}\\s*(?:\\/-)?\\s*(?:has been|have been|was|is)\\s+(?:debited|credited)`, 'i'));
   if (direct && num(direct[1]) > 0) return num(direct[1]);
@@ -333,6 +333,9 @@ const IGNORE_RULES: [RegExp, string][] = [
   [/^(?!.*\b(?:has been|is|was) debited\b)(?=.*\bnot (?:been )?processed\b)/i, 'failed'],
   // the card issuer saying your card bill was paid: the bank debit SMS already has it, it is not income
   [/\b(?:re)?payment\b.{0,80}\b(?:received|credited)\b.{0,60}card|\breceived\b.{0,40}\bpayment\b.{0,40}\b(?:against|towards|for|on) (?:your|the)\b.{0,40}card/i, 'card-bill-paid'],
+  // the lender saying your EMI was received (L&T, Bajaj…): the bank's debit SMS has the money; a loan whose SMS
+  // sender is set marks that EMI paid from it (smsImport)
+  [/\b(?:received|receipt of)\b.{0,50}\b(?:emi|instal?ment|(?:loan )?(?:re)?payment)\b.{0,80}\bloan\b|\bthank(?:s| you) for (?:your|the) (?:emi|loan) payment\b|\b(?:emi|instal?ment)\b.{0,60}\bloan\b.{0,80}\b(?:has been|was|is) (?:received|realised|realized|paid)\b/i, 'loan-emi-received'],
   // PhonePe / GPay copies of a UPI payment: the bank's own SMS has it
   [/\bfrom your (?:linked )?bank (?:account|a\/c)\b/i, 'app-copy'],
   // outgoing NEFT copy for the sender ("…credited to the beneficiary account")
@@ -348,7 +351,8 @@ const IGNORE_RULES: [RegExp, string][] = [
 
 const PAST_DEBIT_RE =
   /\b(?:has been|have been|was|is) (?:successfully )?(?:debited|deducted|paid)\b|(?<![a-z])(?:debited|deducted) (?:with|for|by|from|towards)\b|\bsuccessfully (?:paid|debited)\b|\bprocessed successfully\b/i;
-const UPCOMING_RE =/\b(will be (?:debited|deducted|charged|auto[- ]?debited)|autopay alert|is due on|due date|payment due|scheduled for|mandate.*(?:will|scheduled)|upcoming)\b/i;
+// "EMI debit of Rs.6112 … will be processed on 03-JAN … Ensure sufficient balance … Ignore if paid" (L&T) is a notice, not money moved
+const UPCOMING_RE =/\b(will be (?:debited|deducted|charged|auto[- ]?debited|processed|presented)|autopay alert|is due on|due date|payment due|scheduled for|mandate.*(?:will|scheduled)|upcoming|(?:ensure|maintain|keep) (?:a )?sufficient (?:bal|balance|funds)|ignore if (?:already )?paid)\b/i;
 
 // (?<![a-z]) instead of \b before the verb: "Rs.1100credited" (Federal) has no space
 const DEBIT_RES = [
@@ -384,16 +388,18 @@ export function classifySms(address: string, body: string, opts: { trusted?: boo
 
   // "Rs 139 has been debited … next debit scheduled for 24 Jan": the money already went, it is not just an alert
   const past = text.search(PAST_DEBIT_RE);
-  const will = text.search(/\bwill be (?:debited|deducted|charged|auto[- ]?debited)\b/i);
+  const will = text.search(/\bwill be (?:debited|deducted|charged|auto[- ]?debited|processed|presented)\b/i);
   const alreadyDebited = past >= 0 && (will < 0 || past < will);
   if (UPCOMING_RE.test(text) && !alreadyDebited) {
     const amount = findTxnAmount(text);
     if (!amount) return { status: 'ignore', reason: 'upcoming-no-amount' };
-    const payee = text.match(/(?:towards|for|to)\s+([A-Za-z][A-Za-z0-9 &.'_-]{1,30}?)(?=\s+(?:on|from|via|using|for|mandate|umn|ref)\b|\s*[.,]|$)/i);
+    const payee = text.match(/(?:towards|for|to)\s+([A-Za-z][A-Za-z0-9 &.'_-]{1,30}?)(?=\s+(?:on|from|via|using|for|will|is|mandate|umn|ref)\b|\s*[.,]|$)/i);
+    // "…to avoid penal charges" is not a payee; a loan notice without one is that loan's EMI
+    const named = payee && !/\b(?:avoid|penal|charges?|bounce|balance|overdue|loan)\b/i.test(payee[1]) ? cleanMerchant(payee[1]) : undefined;
     return {
       status: 'upcoming',
       amount,
-      merchant: cleanMerchant(payee?.[1]),
+      merchant: named ?? (/\bloan\b/i.test(text) ? (bank ? `${bank} loan EMI` : 'Loan EMI') : undefined),
       accountTail: findAccountTail(text),
       bank,
       dueDate: findBodyDate(text),

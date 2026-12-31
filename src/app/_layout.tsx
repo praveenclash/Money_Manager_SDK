@@ -34,8 +34,10 @@ import {
 } from '@/lib/notify';
 import { addNotification, markNotificationRead } from '@/db/repo';
 import { processDueRecurring, refreshOverdueReminders } from '@/lib/recurring';
+import { syncCardEmis } from '@/lib/cardEmi';
+import { loadPersonAliases } from '@/db/people';
 import { sweepAttachments } from '@/lib/attachments';
-import { processSmsBatch, scanInbox, senderKey, useSmsPermission } from '@/lib/smsImport';
+import { processSmsBatch, repairMisreadSms, scanInbox, senderKey, useSmsPermission } from '@/lib/smsImport';
 import { formatMoney } from '@/lib/format';
 import { DeviceGate, useAccess, WhenVerified } from '@/components/DeviceGate';
 import { googleRestore, hasDriveAccess } from '@/lib/google';
@@ -196,6 +198,14 @@ function Bootstrap() {
           <Stack.Screen name="sheets" options={{ title: 'Google Sheets' }} />
           <Stack.Screen name="goals" options={{ title: 'Savings goals' }} />
           <Stack.Screen name="lent" options={{ title: 'Money reminders' }} />
+          <Stack.Screen name="borrow" options={{ title: 'Money borrowed' }} />
+          <Stack.Screen name="splits" options={{ title: 'Split with friends' }} />
+          <Stack.Screen name="pf" options={{ title: 'Provident fund' }} />
+          <Stack.Screen name="card-emi" options={{ title: 'Convert to EMI' }} />
+          <Stack.Screen name="move" options={{ title: 'Move to…' }} />
+          <Stack.Screen name="account-move" options={{ title: 'Move to another account' }} />
+          <Stack.Screen name="loan" options={{ title: 'Loan details' }} />
+          <Stack.Screen name="people" options={{ title: 'People & SMS names' }} />
           <Stack.Screen name="notifications" options={{ title: 'Notifications' }} />
         </Stack.Protected>
       </Stack>
@@ -310,9 +320,18 @@ function AppServices() {
 
   const sync = useCallback(async () => {
     try {
+      await loadPersonAliases(db).catch(() => {});
+      // once: entries an older build added from loan notices ("EMI … will be processed on…") / lender receipts
+      if ((useSettings.getState().smsRepair ?? 0) < 1) {
+        const fixed = await repairMisreadSms(db).catch(() => 0);
+        await useSettings.getState().set(db, 'smsRepair', 1);
+        if (fixed) await addNotification(db, { kind: 'sms', title: `${fixed} loan EMI notice${fixed > 1 ? 's' : ''} taken out of Activity`, body: 'They said an EMI will be debited (or the lender got it); the bank debit SMS is the payment. See SMS → Upcoming.', url: '/sms?tab=upcoming' });
+      }
       const bills = await processDueRecurring(db);
       // EMIs / bills past their date and not marked paid: keep the daily reminders going
       await refreshOverdueReminders(db).catch(() => 0);
+      // card purchases on EMI: their interest / fee entries that fell due
+      await syncCardEmis(db).catch(() => 0);
       // reminders an older card build set and nothing updates now
       await cancelOldCardReminders(db).catch(() => 0);
       if (bills) {

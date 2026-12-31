@@ -41,6 +41,14 @@ export type Settings = {
   smsHistoryDays: number;
   /** "lendingId:txnId" incomes the user said are not money back for that money reminder (no suggestion again). */
   lendSkipped: string[];
+  /** Provident fund: EPF interest rate % a year, UAN shown on the PF screen, birth year / retirement age / yearly hike for the projection. */
+  pfRate: number;
+  pfUan: string;
+  pfBirthYear: number;
+  pfRetireAge: number;
+  pfHike: number;
+  /** one-time SMS repairs already run (1 = loan notices taken out of Activity) */
+  smsRepair: number;
   /** all = any bank SMS we recognise; only = just the sender IDs in smsSenders. */
   smsSenderMode: 'all' | 'only';
   smsSenders: SmsSenderRule[];
@@ -123,6 +131,12 @@ const DEFAULTS: Omit<Settings, 'loaded'> = {
   smsLastScan: 0,
   smsHistoryDays: 60,
   lendSkipped: [],
+  pfRate: 8.25,
+  pfUan: '',
+  pfBirthYear: 0,
+  pfRetireAge: 58,
+  pfHike: 5,
+  smsRepair: 0,
   smsSenderMode: 'all',
   smsSenders: [],
   smsBlocked: [],

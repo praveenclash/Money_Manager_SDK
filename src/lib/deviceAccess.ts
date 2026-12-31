@@ -8,7 +8,7 @@ import { googleIdentityToken, type GoogleUser } from './google';
 import { clearOfflineApproval, readApproval, rememberApproval } from './offlineApproval';
 
 export type Status = 'pending' | 'approved' | 'locked';
-export type Device = { id: string; status: Status; admin: boolean; city: string | null };
+export type Device = { id: string; status: Status; admin: boolean; city: string | null; first_login_at?: string };
 export type Entry = Omit<Device, 'admin'> & {
   email: string; platform: string; last_seen: string; city_at: string | null;
   first_login_at?: string; online?: boolean;

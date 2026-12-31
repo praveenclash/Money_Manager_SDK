@@ -1,14 +1,16 @@
 import React, { useState } from 'react';
-import { Pressable, StyleSheet, View } from 'react-native';
+import { Alert, Pressable, StyleSheet, View } from 'react-native';
+import { useSQLiteContext } from 'expo-sqlite';
 import { LinearGradient } from 'expo-linear-gradient';
 import Svg, { Circle } from 'react-native-svg';
 import dayjs from 'dayjs';
 import { Text } from '@/components/AppText';
 import { useTheme, withAlpha } from '@/theme';
-import type { BillPayment } from '@/db/repo';
+import { billRemindAt, findBillTwins, type BillPayment } from '@/db/repo';
+import { markRecurringPaid } from '@/lib/recurring';
 import type { Recurring } from '@/db/types';
-import { installmentAmount, emiFor, emiSchedule, loanInfo, loanStatus, tenureText, type LoanState } from '@/lib/emi';
-import { Button, Card, Icon, ProgressBar, T } from '@/components/ui';
+import { installmentAmount, installmentNumber, emiFor, emiSchedule, loanInfo, loanStatus, tenureText, type LoanState } from '@/lib/emi';
+import { Button, Card, Icon, ProgressBar, T, toast } from '@/components/ui';
 import { useMoney } from '@/components/finance';
 
 type LoanBill = Recurring & { category_icon?: string | null };
@@ -28,7 +30,8 @@ function loanFigures(bill: Recurring, now: number) {
 /**
  * A loan EMI as a bank app shows it: a coloured loan card (status, EMI, next EMI, paid / total ring), the three
  * numbers that matter (principal left, paid so far, ends), the actions, and one "Loan details" section with the rest.
- * Tapping the card opens / closes the details; the pencil (or "Edit loan") edits it.
+ * Tapping the card opens / closes the details (or opens the loan's own page: `onOpen`); the pencil edits it.
+ * `detailsOpen`: the loan page, details always shown.
  */
 export function EmiCard({
   bill,
@@ -37,6 +40,8 @@ export function EmiCard({
   onEdit,
   onPay,
   onSchedule,
+  onOpen,
+  detailsOpen,
 }: {
   bill: LoanBill;
   now: number;
@@ -44,11 +49,15 @@ export function EmiCard({
   reminder: string | null;
   onEdit: () => void;
   onPay: () => void;
-  onSchedule: () => void;
+  onSchedule?: () => void;
+  /** card tap opens the loan page (instead of showing the details here) */
+  onOpen?: () => void;
+  detailsOpen?: boolean;
 }) {
   const t = useTheme();
   const { fmt } = useMoney();
-  const [details, setDetails] = useState(false);
+  const [toggled, setDetails] = useState(false);
+  const details = detailsOpen || (!onOpen && toggled);
   const { s, info, overdueAmount } = loanFigures(bill, now);
   const colors: readonly [string, string, ...string[]] =
     s.state === 'closed' ? ['#065F46', '#059669', '#34D399'] : s.state === 'overdue' ? ['#7F1D1D', '#DC2626', '#F87171'] : s.state === 'paused' ? ['#334155', '#475569', '#94A3B8'] : t.gradient;
@@ -67,7 +76,7 @@ export function EmiCard({
   const statedEmi = bill.loan_amount && bill.interest_rate != null ? emiFor(bill.loan_amount, bill.interest_rate, s.months) : 0;
 
   return (
-    <Card padded={false} onPress={() => setDetails(!details)}>
+    <Card padded={false} onPress={detailsOpen ? undefined : onOpen ?? (() => setDetails(!toggled))}>
       <LinearGradient colors={colors} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={{ padding: 16, gap: 14, borderTopLeftRadius: 24, borderTopRightRadius: 24, overflow: 'hidden' }}>
         <LinearGradient pointerEvents="none" colors={['rgba(255,255,255,0.22)', 'rgba(255,255,255,0)']} start={{ x: 0, y: 0 }} end={{ x: 0, y: 0.8 }} style={StyleSheet.absoluteFill} />
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
@@ -141,17 +150,17 @@ export function EmiCard({
 
         <View style={{ flexDirection: 'row', gap: 8 }}>
           {bill.active && s.nextN ? <Button title={`Mark EMI ${s.nextN} paid`} icon="check" small style={{ flex: 1 }} onPress={onPay} /> : null}
-          <Button title="Schedule" icon="format-list-numbered" small variant="secondary" style={{ flex: 1 }} onPress={onSchedule} />
+          {onSchedule ? <Button title="Schedule" icon="format-list-numbered" small variant="secondary" style={{ flex: 1 }} onPress={onSchedule} /> : null}
         </View>
 
-        {/* the whole card toggles this */}
-        <View
+        {/* the whole card toggles this (or opens the loan page) */}
+        {detailsOpen ? null : <View
           accessibilityLabel={details ? 'Hide loan details' : 'Loan details'}
           style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingTop: 10, borderTopWidth: StyleSheet.hairlineWidth * 2, borderTopColor: t.border }}
         >
-          <T v="label">Loan details</T>
-          <Icon name={details ? 'chevron-up' : 'chevron-down'} color={t.textMuted} />
-        </View>
+          <T v="label">{onOpen ? 'Loan details, schedule & edit' : 'Loan details'}</T>
+          <Icon name={onOpen ? 'chevron-right' : details ? 'chevron-up' : 'chevron-down'} color={t.textMuted} />
+        </View>}
 
         {details ? (
           <View style={{ gap: 12 }}>
@@ -188,12 +197,60 @@ export function EmiCard({
                 At the {bill.interest_rate}% you entered the EMI would be {fmt(statedEmi)}. Your EMI {fmt(bill.amount)} works out to {info.rate}% a year (insurance or fees in it), so the numbers follow the EMI you pay.
               </T>
             ) : null}
-            <Button title="Edit loan" icon="pencil-outline" small variant="ghost" onPress={onEdit} />
+            {detailsOpen ? null : <Button title="Edit loan" icon="pencil-outline" small variant="ghost" onPress={onEdit} />}
           </View>
         ) : null}
       </View>
     </Card>
   );
+}
+
+export const timeText = (minute: number) => dayjs().startOf('day').add(minute, 'minute').format('h:mm A');
+export const lowerFirst = (s: string) => s.charAt(0).toLowerCase() + s.slice(1);
+export const remindText = (daysBefore: number, minute: number) => `${daysBefore === 0 ? 'On the due date' : `${daysBefore} day${daysBefore > 1 ? 's' : ''} before`} at ${timeText(minute)}`;
+
+/** EMI card reminder line. After the due date a reminder comes every day at that time until it is marked paid. */
+export function emiReminderLine(b: Recurring, now: number) {
+  const at = billRemindAt(b.next_date, b.remind_days_before, b.remind_minute);
+  const when = lowerFirst(remindText(b.remind_days_before, b.remind_minute ?? 540));
+  const daily = timeText(b.remind_minute ?? 540);
+  if (at > now) return `${when} · next ${dayjs(at).format('ddd, D MMM · h:mm A')}`;
+  if (b.auto_add) return 'Auto-add on the due date · check Activity for the payment';
+  return dayjs(b.next_date).isBefore(now, 'day')
+    ? `EMI ${installmentNumber(b)} overdue · every day at ${daily} until it is marked paid`
+    : `${when} · not paid by the due date: every day at ${daily} from ${dayjs(b.next_date).add(1, 'day').format('D MMM')}`;
+}
+
+/** Mark a bill / EMI paid; when its bank SMS entry is already in Activity, offer that instead of adding the money twice. */
+export function useBillPay() {
+  const db = useSQLiteContext();
+  const { fmt } = useMoney();
+  const pay = async (b: Recurring, checked = false, fromTxnId?: string): Promise<void> => {
+    if (!checked) {
+      const twin = (await findBillTwins(db, { ...b, amount: installmentAmount(b) }))[0];
+      if (twin) {
+        Alert.alert(
+          'Already added from SMS?',
+          `A bank SMS already added ${fmt(twin.amount)}${twin.merchant ? ` · ${twin.merchant}` : ''} on ${dayjs(twin.date).format('D MMM, h:mm A')}. Is that this ${b.kind === 'emi' ? 'EMI' : 'bill'}?`,
+          [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Add new', onPress: () => pay(b, true) },
+            { text: 'Use that entry', onPress: () => pay(b, true, twin.id) },
+          ],
+        );
+        return;
+      }
+    }
+    try {
+      const r = await markRecurringPaid(db, b, undefined, { fromTxnId });
+      if (!r.changed) return toast('This bill has already changed. Check its schedule.', 'info');
+      if (r.closed) return toast(`${b.title}: last EMI paid · loan closed 🎉`);
+      toast(`${b.title} paid · next ${dayjs(r.next).format('D MMM')}`);
+    } catch (error) {
+      toast((error as Error).message, 'error');
+    }
+  };
+  return pay;
 }
 
 /** Summary line under "Loans & EMIs": EMIs a month and what is still to pay on all open loans. */

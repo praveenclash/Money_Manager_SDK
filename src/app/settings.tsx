@@ -131,6 +131,7 @@ export default function Settings() {
         <SectionTitle title="Payment settings" />
         <Row icon="bank-outline" title="Loans & EMIs" subtitle="Edit a loan to change its account, auto-add or reminders" onPress={() => router.push({ pathname: '/bills', params: { section: 'loans' } })} />
         <Row icon="credit-card-outline" title="Credit cards" subtitle="Credit limits, statement dates and due alerts" onPress={() => router.push('/credit-cards')} />
+        <Row icon="account-multiple-check-outline" title="People & SMS names" subtitle="Who is who in bank SMS · account numbers" onPress={() => router.push('/people')} />
         <Row icon="calendar-clock" title="Bills & subscriptions" subtitle="Recurring dates and reminders" onPress={() => router.push({ pathname: '/bills', params: { section: 'bills' } })} />
       </Card>
 
@@ -199,7 +200,7 @@ export default function Settings() {
         onPress={() =>
           Alert.alert(
             'Reset the app?',
-            `All local data is deleted, including Pocket savings, ${stats.files} receipt files (share separately before resetting), transactions, accounts, categories, budgets, bills, goals, money reminders, SMS history and settings. You are signed out and the app starts fresh, like a new install.\n\nBank SMS on the phone now (last 60 days) are read again on the next sync.\n\nThis cannot be undone. Take a backup first!`,
+            `All local data is deleted, including Pocket savings, PF, borrowed money, splits, ${stats.files} receipt files (share separately before resetting), transactions, accounts, categories, budgets, bills, goals, money reminders, SMS history and settings. You are signed out and the app starts fresh, like a new install.\n\nBank SMS on the phone now (last 60 days) are read again on the next sync.\n\nThis cannot be undone. Take a backup first!`,
             [
               { text: 'Cancel', style: 'cancel' },
               { text: 'View receipts', onPress: () => router.push('/receipts') },

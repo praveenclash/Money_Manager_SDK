@@ -10,7 +10,7 @@ import { bindApprovedOwner } from '@/db/localOwner';
 import { useTheme } from '@/theme';
 import { Button, Card, T } from './ui';
 
-type Access = { device: Device; offline: boolean; session: ReturnType<typeof deviceSession>; refresh: (city?: string) => void };
+type Access = { device: Device; offline: boolean; checkedAt?: number; firstLoginAt?: number; session: ReturnType<typeof deviceSession>; refresh: (city?: string) => void };
 const Context = createContext<Access | null>(null);
 export const useAccess = () => useContext(Context);
 const Verified = createContext(false);
@@ -65,12 +65,18 @@ export function DeviceGate({ user, children, onBlocked }: {
     let revision = 0;
     let timer: ReturnType<typeof setTimeout>;
     let deadline: ReturnType<typeof setTimeout>;
+    // The last answer was "approved": later checks run quietly behind the app (no full-screen "Verifying device"),
+    // and a slow or failed network does not lock the user out. Only the server saying it is not approved (or
+    // refusing the Google login) does.
+    let trusted = false;
+    const DENIED = /Approval denied|Google verification failed/;
     function invalidate() {
       revision++;
       clearTimeout(timer);
       clearTimeout(deadline);
     }
     function deny() {
+      trusted = false;
       invalidate();
       session?.close();
       session = undefined;
@@ -80,14 +86,26 @@ export function DeviceGate({ user, children, onBlocked }: {
       if (active) timer = setTimeout(() => check(), 15000);
     }
     let offline = false;
+    let checkedAt: number | undefined;
+    let firstLoginAt: number | undefined;
     let bound = false;
     const disconnected = (state: Network.NetworkState) => state.isConnected === false || state.isInternetReachable === false;
+    /** A passing network problem while approved: keep the app open and ask again soon. */
+    function keep(current: number) {
+      if (revision !== current) return;
+      invalidate();
+      if (active) timer = setTimeout(() => check(), 15000);
+    }
     async function check(city?: string, cover = false, state?: Network.NetworkState) {
       if (stopped || !active) return;
       invalidate();
       const current = revision;
-      if (cover) setChecking(true);
-      deadline = setTimeout(() => { if (revision === current) deny(); }, 12000);
+      if (cover && !trusted) setChecking(true);
+      deadline = setTimeout(() => {
+        if (revision !== current) return;
+        if (trusted) keep(current);
+        else deny();
+      }, 12000);
       try {
         const networkState = state ?? await Network.getNetworkStateAsync();
         if (revision !== current) return;
@@ -103,6 +121,7 @@ export function DeviceGate({ user, children, onBlocked }: {
         const device = offline ? await api.offline() : await api.check((status) => {
           if (stopped || !active || api !== session) return;
           if (status !== 'approved') {
+            trusted = false;
             setChecking(true);
             onBlocked();
           }
@@ -120,11 +139,21 @@ export function DeviceGate({ user, children, onBlocked }: {
           }
         }
         clearTimeout(deadline);
-        setAccess({ device, offline, session: api, refresh: (value) => check(value) });
+        if (!offline) {
+          checkedAt = Date.now();
+          const first = Date.parse(device.first_login_at ?? '');
+          if (Number.isFinite(first)) firstLoginAt = first;
+        }
+        trusted = device.status === 'approved';
+        setAccess({ device, offline, checkedAt, firstLoginAt, session: api, refresh: (value) => check(value) });
         setChecking(false);
         if (device.status !== 'approved') onBlocked();
         timer = setTimeout(() => check(), 25000);
-      } catch { if (revision === current) deny(); }
+      } catch (e) {
+        if (revision !== current) return;
+        if (trusted && !DENIED.test(String((e as Error)?.message ?? ''))) keep(current);
+        else deny();
+      }
     }
     retry.current = () => check(undefined, true);
     const app = AppState.addEventListener('change', (state) => {
@@ -132,7 +161,6 @@ export function DeviceGate({ user, children, onBlocked }: {
         active = false;
         invalidate();
         session?.pause();
-        setChecking(true);
       } else if (state === 'active' && !active) {
         active = true;
         check(undefined, true);
@@ -142,7 +170,22 @@ export function DeviceGate({ user, children, onBlocked }: {
       if (!active || stopped) return;
       if (disconnected(state) !== offline) void check(undefined, true, state);
     });
-    check();
+    // Approved before with this account on this phone: open the app at once; the server check runs behind it and
+    // locks the app if the admin has locked it (a lock also clears this saved approval).
+    void (async () => {
+      try {
+        const api = (session ??= deviceSession(db, user));
+        const saved = await api.offline();
+        if (saved && !stopped && !trusted && revision === 0) {
+          trusted = true;
+          setAccess({ device: saved, offline: false, checkedAt, firstLoginAt, session: api, refresh: (value) => check(value) });
+          setChecking(false);
+        }
+      } catch {
+        // nothing saved: wait for the server as before
+      }
+      check();
+    })();
     return () => {
       stopped = true;
       invalidate();

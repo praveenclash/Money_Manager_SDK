@@ -5,15 +5,16 @@ import { useSQLiteContext } from 'expo-sqlite';
 import dayjs from 'dayjs';
 import { useTheme } from '@/theme';
 import { useDbQuery, useNow } from '@/hooks/useDbQuery';
-import { billRemindAt, deleteRecurring, findBillTwins, listAccounts, listBillPayments, listCategories, listRecurring, type BillPayment } from '@/db/repo';
+import { billRemindAt, deleteRecurring, listAccounts, listBillPayments, listCategories, listRecurring, type BillPayment } from '@/db/repo';
 import type { Frequency, Recurring } from '@/db/types';
-import { installmentAmount, emiNextDate, FREQUENCIES, markRecurringPaid, saveBill, skipRecurring } from '@/lib/recurring';
-import { installmentNumber, finalAdjustment, MAX_EMI_MONTHS, emiFor, emisDueBy, loanInfo, rateForEmi } from '@/lib/emi';
+import { installmentAmount, emiNextDate, FREQUENCIES, saveBill, skipRecurring } from '@/lib/recurring';
+import { finalAdjustment, MAX_EMI_MONTHS, emiFor, emisDueBy, loanInfo, rateForEmi } from '@/lib/emi';
 import { evalAmount } from '@/lib/calc';
 import { cancelNotification } from '@/lib/notify';
+import { senderKey } from '@/lib/senders';
 import { Button, Card, Chip, ChipRow, EmptyState, IconCircle, Input, Screen, SectionTitle, Segmented, Sheet, SwitchRow, T, toast } from '@/components/ui';
 import { CategoryGrid, DateTimeField, useMoney } from '@/components/finance';
-import { EmiCard, EmiSchedule, loansSummary } from '@/components/Loan';
+import { EmiCard, EmiSchedule, emiReminderLine, loansSummary, lowerFirst, remindText, useBillPay } from '@/components/Loan';
 
 type Draft = {
   id?: string;
@@ -42,6 +43,9 @@ type Draft = {
   /** the day it was bought / the loan was taken */
   bought_on: number;
   down_payment: string;
+  /** the lender's SMS sender ID and loan number digits */
+  sms_sender: string;
+  sms_ref: string;
 };
 
 const num = (s: string) => {
@@ -51,9 +55,6 @@ const num = (s: string) => {
 const whole = (s: string) => /^\d*$/.test(s.trim()) && Number.isSafeInteger(Number(s));
 const int = (s: string) => whole(s) ? Number(s) : 0;
 const minuteOf = (ms: number) => dayjs(ms).hour() * 60 + dayjs(ms).minute();
-const timeText = (minute: number) => dayjs().startOf('day').add(minute, 'minute').format('h:mm A');
-const lowerFirst = (s: string) => s.charAt(0).toLowerCase() + s.slice(1);
-const remindText = (daysBefore: number, minute: number) => `${daysBefore === 0 ? 'On the due date' : `${daysBefore} day${daysBefore > 1 ? 's' : ''} before`} at ${timeText(minute)}`;
 
 /** The EMI the form will save: typed, else worked out from loan amount, rate and tenure. */
 function draftEmi(d: Draft) {
@@ -76,13 +77,19 @@ export default function Bills() {
   const { data } = useDbQuery(
     async (db) => {
       const [bills, cats, accs] = await Promise.all([listRecurring(db), listCategories(db), listAccounts(db)]);
-      return { bills, cats, accs };
+      // senders whose SMS talk about a loan / EMI (L&T, Bajaj…): offered as the lender's sender ID
+      const loanSenders = await db.getAllAsync<{ address: string }>(
+        "SELECT address, MAX(date) d FROM sms_messages WHERE body <> '' AND (body LIKE '%loan%' OR body LIKE '%EMI%') GROUP BY address ORDER BY d DESC LIMIT 12",
+      );
+      return { bills, cats, accs, loanSenders: [...new Set(loanSenders.map((x) => senderKey(x.address)).filter(Boolean))] };
     },
     [],
     null,
   );
 
-  const { section, emiCard } = useLocalSearchParams<{ section?: string; emiCard?: string }>();
+  // edit: opened from a loan's own page (Edit) — saving / deleting goes back there
+  const { section, emiCard, edit } = useLocalSearchParams<{ section?: string; emiCard?: string; edit?: string }>();
+  const pay = useBillPay();
   const loansOnly = section === 'loans' || !!emiCard;
   const billsOnly = !loansOnly && section === 'bills';
   const all = (data?.bills ?? []).filter(b => loansOnly ? b.kind === 'emi' : !billsOnly || b.kind !== 'emi');
@@ -117,6 +124,8 @@ export default function Bills() {
             // not saved yet (EMI added before): about a month before the first EMI
             bought_on: b.bought_on ?? dayjs(first).subtract(1, 'month').valueOf(),
             down_payment: b.down_payment ? String(b.down_payment) : '',
+            sms_sender: b.sms_sender ?? '',
+            sms_ref: b.sms_ref ?? '',
           }
         : {
             kind: k,
@@ -140,6 +149,8 @@ export default function Bills() {
             paid_count: '',
             bought_on: dayjs().startOf('day').hour(9).valueOf(),
             down_payment: '',
+            sms_sender: '',
+            sms_ref: '',
           },
     );
   };
@@ -149,6 +160,17 @@ export default function Bills() {
     setOpenedCard(emiCard);
     open(undefined, 'emi', emiCard);
   }
+  const [openedEdit, setOpenedEdit] = useState<string>();
+  const toEdit = edit && edit !== openedEdit ? data?.bills.find((b) => b.id === edit) : undefined;
+  if (edit && toEdit) {
+    setOpenedEdit(edit);
+    open(toEdit);
+  }
+  /** the editor closed: from a loan page, back to it */
+  const closeEditor = () => {
+    setDraft(null);
+    if (edit && router.canGoBack()) router.back();
+  };
 
   const showSaved = async (id: string, closed: boolean) => {
     const saved = (await listRecurring(db)).find(b => b.id === id);
@@ -209,13 +231,15 @@ export default function Bills() {
         interest_rate: rate,
         bought_on: draft.bought_on,
         down_payment: num(draft.down_payment) || null,
+        sms_sender: draft.sms_sender,
+        sms_ref: draft.sms_ref,
         remind_days_before: draft.remind_days_before,
         remind_minute: draft.remind_minute,
         auto_add: draft.auto_add ? 1 : 0,
         active: draft.active && !done ? 1 : 0,
         notification_id: draft.notification_id,
       });
-      setDraft(null);
+      closeEditor();
       return showSaved(id, done);
     }
     const amount = num(draft.amount);
@@ -236,47 +260,8 @@ export default function Bills() {
       active: draft.active ? 1 : 0,
       notification_id: draft.notification_id,
     }, draft.originalDue);
-    setDraft(null);
+    closeEditor();
     await showSaved(id, false);
-  };
-
-  /** Mark paid; when its bank SMS entry is already in Activity, use that instead of adding the money twice. */
-  const pay = async (b: Recurring, checked = false, fromTxnId?: string) => {
-    if (!checked) {
-      const twin = (await findBillTwins(db, { ...b, amount: installmentAmount(b) }))[0];
-      if (twin) {
-        Alert.alert(
-          'Already added from SMS?',
-          `A bank SMS already added ${fmt(twin.amount)}${twin.merchant ? ` · ${twin.merchant}` : ''} on ${dayjs(twin.date).format('D MMM, h:mm A')}. Is that this ${b.kind === 'emi' ? 'EMI' : 'bill'}?`,
-          [
-            { text: 'Cancel', style: 'cancel' },
-            { text: 'Add new', onPress: () => pay(b, true) },
-            { text: 'Use that entry', onPress: () => pay(b, true, twin.id) },
-          ],
-        );
-        return;
-      }
-    }
-    try {
-      const r = await markRecurringPaid(db, b, undefined, { fromTxnId });
-      if (!r.changed) return toast('This bill has already changed. Check its schedule.', 'info');
-      if (r.closed) return toast(`${b.title}: last EMI paid · loan closed 🎉`);
-      toast(`${b.title} paid · next ${dayjs(r.next).format('D MMM')}`);
-    } catch (error) {
-      toast((error as Error).message, 'error');
-    }
-  };
-
-  /** EMI card reminder line. After the due date a reminder comes every day at that time until it is marked paid. */
-  const emiReminderLine = (b: Recurring) => {
-    const at = billRemindAt(b.next_date, b.remind_days_before, b.remind_minute);
-    const when = lowerFirst(remindText(b.remind_days_before, b.remind_minute ?? 540));
-    const daily = timeText(b.remind_minute ?? 540);
-    if (at > now) return `${when} · next ${dayjs(at).format('ddd, D MMM · h:mm A')}`;
-    if (b.auto_add) return 'Auto-add on the due date · check Activity for the payment';
-    return dayjs(b.next_date).isBefore(now, 'day')
-      ? `EMI ${installmentNumber(b)} overdue · every day at ${daily} until it is marked paid`
-      : `${when} · not paid by the due date: every day at ${daily} from ${dayjs(b.next_date).add(1, 'day').format('D MMM')}`;
   };
 
   const dueLine = (b: Recurring) => {
@@ -350,10 +335,11 @@ export default function Bills() {
           key={b.id}
           bill={b}
           now={now}
-          reminder={b.active ? emiReminderLine(b) : null}
+          reminder={b.active ? emiReminderLine(b, now) : null}
           onEdit={() => open(b)}
           onPay={() => pay(b)}
           onSchedule={() => setScheduleId(b.id)}
+          onOpen={() => router.push({ pathname: '/loan', params: { id: b.id } })}
         />
       ))}
 
@@ -454,6 +440,19 @@ export default function Bills() {
                     </View>
                   </Card>
                 ) : null}
+                <View style={{ gap: 6 }}>
+                  <T v="label">Lender SMS (optional)</T>
+                  <T v="tiny">L&T, Bajaj… send “EMI will be processed on…” and “EMI received”. Set their sender so the notice shows under this loan (not as a spend) and “received” marks the EMI paid. The bank debit SMS stays the payment.</T>
+                  <Input label="SMS sender ID" icon="message-text-outline" value={d.sms_sender} onChangeText={(v) => setDraft({ ...d, sms_sender: v.toUpperCase() })} autoCapitalize="characters" placeholder="e.g. LNTFIN" />
+                  {data.loanSenders?.length ? (
+                    <ChipRow>
+                      {data.loanSenders.map((k) => (
+                        <Chip key={k} label={k} icon={d.sms_sender === k ? 'check' : 'message-outline'} selected={d.sms_sender === k} onPress={() => setDraft({ ...d, sms_sender: d.sms_sender === k ? '' : k })} />
+                      ))}
+                    </ChipRow>
+                  ) : null}
+                  <Input label="Loan number (last digits, if you have 2 loans there)" icon="pound" value={d.sms_ref} onChangeText={(v) => setDraft({ ...d, sms_ref: v })} autoCapitalize="characters" placeholder="e.g. 052556" />
+                </View>
               </>
             ) : (
               <>
@@ -522,6 +521,8 @@ export default function Bills() {
                         await cancelNotification(d.notification_id);
                         await deleteRecurring(db, d.id!);
                         setDraft(null);
+                        // from a loan page: that loan is gone, so back to the list there
+                        if (edit && router.canGoBack()) router.back();
                       },
                     },
                   ])

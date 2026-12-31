@@ -22,10 +22,13 @@ import {
   recategorizeMerchant,
   saveCategory,
   saveLending,
+  savePocket,
+  pocketSummary,
   saveTxn,
   upsertRule,
   type Payee,
 } from '@/db/repo';
+import { saveBorrow, saveFriendSplit, savePF } from '@/db/extra';
 import { acceptPendingSms, readPending, type SmsDraft } from '@/lib/smsImport';
 import type { SmsMessage, Attachment, PaymentMode, Transaction, TxnType } from '@/db/types';
 import { attachmentUri, openFile, pickFiles, pickPhotos, removeAttachment, saveAttachments, takePhoto, type PickedFile } from '@/lib/attachments';
@@ -40,11 +43,17 @@ import { CategoryGrid, DateTimeField, useMoney } from './finance';
 import { CalculatorSheet } from './Calculator';
 import { PayeeField } from './PayeeField';
 import { defaultLendRemind, LendRemindFields } from './LendRemindFields';
+import { CardPurchaseFields, type SplitDraft } from './CardPurchaseFields';
+import { afterAdd, moveTargets, owned } from '@/db/move';
+import { SmsNamesButton } from './SmsNames';
 
 /** Outside the component: reading the clock is only done on Save. */
 const isPast = (ms: number) => ms <= Date.now();
 
-export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?: string; initialType?: TxnType; pendingId?: string; fromCard?: string }) {
+export function TransactionForm({ id, initialType, pendingId, fromCard, fromAccount, startLoan, startSplit }: {
+  id?: string; initialType?: TxnType; pendingId?: string; fromCard?: string; fromAccount?: string;
+  startLoan?: boolean; startSplit?: boolean;
+}) {
   const t = useTheme();
   const db = useSQLiteContext();
   const { currency, fmt } = useMoney();
@@ -56,7 +65,8 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
   const [amountText, setAmountText] = useState('');
   const [calcOpen, setCalcOpen] = useState(false);
   const [categorySel, setCategoryId] = useState<string | null>(null);
-  const [accountSel, setAccountId] = useState<string | null>(fromCard ?? null);
+  const sourceShortcut = fromCard ?? fromAccount;
+  const [accountSel, setAccountId] = useState<string | null>(sourceShortcut ?? null);
   const [toAccountId, setToAccountId] = useState<string | null>(null);
   const [date, setDate] = useState(() => Date.now());
   const [merchant, setMerchant] = useState('');
@@ -65,14 +75,21 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
   const [chosenMode, setMode] = useState<PaymentMode | null>(null);
   const [remember, setRemember] = useState(true);
   const [smsBody, setSmsBody] = useState<string | null>(null);
-  // Money reminder: an expense that is money lent to someone (saved on Money reminders, not as an expense)
-  const [lend, setLend] = useState(false);
+  // Only one ledger owns the entry. A loan, a pocket movement and a normal expense are mutually exclusive.
+  const [special, setSpecial] = useState<'loan' | 'pocket' | 'pf' | null>(startLoan ? 'loan' : null);
+  const [inBalance, setInBalance] = useState(false);
+  const [cardUser, setCardUser] = useState<string | null>(null);
+  const [coupon, setCoupon] = useState<string | null>(null);
+  const [couponName, setCouponName] = useState('');
+  const [split, setSplit] = useState<SplitDraft | null>(startSplit ? { mode: 'equal', friends: [{ person: '', amount: '' }] } : null);
   const [remind, setRemind] = useState(true);
   const [remindAt, setRemindAt] = useState(defaultLendRemind);
   const [noteOnly, setNoteOnly] = useState(false);
   const [saving, setSaving] = useState(false);
   // set synchronously: a fast double tap on Save must not add the entry twice
   const busy = useRef(false);
+  // the EMI chip: after this purchase is saved, open "Convert to EMI" for it
+  const emiAfter = useRef(false);
   // Leave the form. Opened from a link / after a reload there is nothing to go back to: go Home
   // instead of staying on a filled form (where Save again would add a duplicate).
   const close = () => (router.canGoBack() ? router.back() : router.replace('/'));
@@ -91,6 +108,9 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
   const [pendingFiles, setPendingFiles] = useState<PickedFile[]>([]);
   const [removedFiles, setRemovedFiles] = useState<string[]>([]);
   const [viewer, setViewer] = useState<AttachmentTile | null>(null);
+  const { data: pocket } = useDbQuery(db => special === 'pocket' ? pocketSummary(db) : Promise.resolve(null), [special], null);
+  // this purchase is already on EMI (card_emis)
+  const { data: onEmi } = useDbQuery((db) => (id ? db.getFirstAsync<{ id: string }>('SELECT id FROM card_emis WHERE txn_id = ?', [id]) : Promise.resolve(null)), [id], null);
   const tiles: AttachmentTile[] = [
     ...savedFiles.filter((a) => !removedFiles.includes(a.id)).map((a) => ({ key: a.id, name: a.name, kind: a.kind, uri: attachmentUri(a), size: a.size })),
     ...pendingFiles.map((f) => ({ key: f.key, name: f.name, kind: f.kind, uri: f.uri, size: f.size })),
@@ -159,6 +179,9 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
         else router.replace('/');
         return;
       }
+      if (x.split_id) return router.replace('/splits');
+      if (x.id.startsWith('borrow-') || x.id.startsWith('repay-')) return router.replace('/borrow');
+      if (x.id.startsWith('pf-')) return router.replace('/pf');
       // Money-reminder rows are edited on the Money reminders screen, which keeps the reminder in step.
       if (x.lending_id) {
         router.replace({ pathname: '/lent', params: { entry: x.lending_id } });
@@ -171,7 +194,10 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
       }
       setOriginal(x);
       setType(x.type);
-      setAmountText(String(x.amount));
+      setAmountText(String(Math.round((x.amount + (x.coupon_discount ?? 0)) * 100) / 100));
+      setCoupon(x.coupon_discount ? String(x.coupon_discount) : null);
+      setCouponName(x.coupon_name ?? '');
+      setCardUser(x.card_user_id ?? null);
       setCategoryId(x.category_id);
       setAccountId(x.account_id);
       setToAccountId(x.to_account_id);
@@ -190,11 +216,15 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
 
   // Derived selections: a new transaction defaults to the first account, and a
   // category that does not fit the chosen type (expense ↔ income) is dropped.
-  const accountId = accountSel ?? (id || pendingId ? null : (data?.accs[0]?.id ?? null));
+  const borrowing = special === 'loan' && type === 'income';
+  const availableAccounts = borrowing ? data?.accs.filter(a => a.type !== 'card') : data?.accs;
+  const accountId = borrowing && !availableAccounts?.some(a => a.id === accountSel)
+    ? availableAccounts?.[0]?.id ?? null
+    : accountSel ?? (id || pendingId ? null : (availableAccounts?.[0]?.id ?? null));
   const from = data?.accs.find(a => a.id === accountId);
   const to = data?.accs.find(a => a.id === toAccountId);
   const mode = paymentForAccount(from?.type, chosenMode);
-  const bankTransfer = type === 'transfer' && from?.type === 'card' && fromCard === accountId;
+  const bankTransfer = initialType === 'transfer' && type === 'transfer' && from?.type === 'card' && fromCard === accountId;
   const destinations = data?.accs.filter(a => a.id !== accountId && (!bankTransfer || a.type === 'bank')) ?? [];
   const cats = useMemo(() => (data?.cats ?? []).filter((c) => c.type === (type === 'income' ? 'income' : 'expense')), [data, type]);
   const categoryId = categorySel && cats.some((c) => c.id === categorySel) ? categorySel : null;
@@ -236,7 +266,19 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
     toast(`Added ${name} to ${parent.name}`);
   };
 
-  const amount = evalAmount(amountText);
+  const canLend = !pendingId && !original?.recurring_id && !original?.coupon_discount && type === 'expense' && (!id || original?.type === 'expense');
+  const canBorrow = !id && !pendingId && type === 'income';
+  const loanMode = special === 'loan' && (canLend || canBorrow);
+  const pocketMode = special === 'pocket' && !id && !pendingId && type !== 'transfer';
+  // provident fund: a contribution paid from an account (VPF) / a PF withdrawal into one
+  const pfMode = special === 'pf' && !id && !pendingId && type !== 'transfer';
+  const specialMode = loanMode || pocketMode || pfMode;
+  const isPurchase = !specialMode && !pendingId && !original?.recurring_id && (!original?.sms_hash || !!original.coupon_discount || !!original.card_user_id) &&
+    type === 'expense' && from?.type === 'card';
+  const friends = isPurchase && !id ? split : null;
+  const discount = isPurchase && coupon !== null ? evalAmount(coupon) : 0;
+  const gross = evalAmount(amountText);
+  const amount = gross == null ? null : Math.round((gross - (discount ?? 0)) * 100) / 100;
   const isExpr = /[+\-*/x]/i.test(amountText.replace(/^-/, ''));
   // merchant / payer names used before for this type (Swiggy, Raju Tea Stall…), most used first
   const payees = useMemo(() => (data?.payees ?? []).filter((p) => p.type === type), [data, type]);
@@ -244,7 +286,7 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
   const pickPayee = (p: Payee) => {
     setMerchant(p.name);
     if (p.category_id && cats.some((c) => c.id === p.category_id)) setCategoryId(p.category_id);
-    if (!id && !pendingId && !accountSel) {
+    if (!id && !pendingId && !accountSel && !isPurchase) {
       if (p.account_id && data?.accs.some((a) => a.id === p.account_id)) setAccountId(p.account_id);
       setMode(p.payment_mode);
     }
@@ -252,12 +294,33 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
 
   const categoryChangedForMerchant = !!original && !!merchant.trim() && original.category_id !== categoryId && type === 'expense';
 
-  // a new expense, or an expense already in Activity (e.g. the bank SMS of a UPI payment to a friend)
-  const canLend = !pendingId && !original?.recurring_id && type === 'expense' && (!id || original?.type === 'expense');
-  const lendMode = lend && canLend;
   // "Just a note": lent before using the app, so no balance changes (new entries only)
-  const lendAccount = lendMode && noteOnly && !id ? null : accountId;
+  const lendAccount = loanMode && noteOnly && !id ? null : accountId;
   const accName = (aid: string | null) => data?.accs.find((a) => a.id === aid)?.name;
+  const resetCard = () => {
+    setCardUser(null);
+    setCoupon(null);
+    setCouponName('');
+    setSplit(null);
+  };
+  const selectMode = (kind: 'loan' | 'pocket' | 'pf' | null) => {
+    if (kind && pendingFiles.length) return toast('Remove the pending attachments before changing the entry type.', 'error');
+    setSpecial(kind);
+    setNoteOnly(false);
+    setInBalance(false);
+  };
+  const changeType = (next: TxnType) => {
+    if (next === type) return;
+    setType(next);
+    if (next === 'transfer' || id) selectMode(null);
+    resetCard();
+  };
+  // the bank turned this swipe into EMI: save the purchase, then set up its EMI (spending stays this one entry)
+  const startEmi = () => {
+    if (!from) return;
+    emiAfter.current = true;
+    void save(false);
+  };
 
   // Take the lock synchronously, before the first SMS lookup. Alert actions re-enter it.
   const withSaveLock = async (work: () => Promise<void>) => {
@@ -325,15 +388,72 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
       } else close();
     });
 
-  const save = (another = false, checked = false): Promise<void> => {
-    if (lendMode) return saveLend(another);
+  // checked = the user already answered "is it that bank SMS entry?"; fromTxnId = they chose that entry
+  const save = (another = false, checked = false, fromTxnId?: string): Promise<void> => {
+    if (loanMode && type === 'expense') return saveLend(another);
     return withSaveLock(async () => {
+      if (isPurchase && coupon !== null && (!discount || discount <= 0 || discount >= (gross ?? 0))) {
+        return toast('Enter a positive discount below the purchase price.', 'error');
+      }
       if (!amount || amount <= 0) return toast('Enter a valid amount', 'error');
       if (pendingId && (!pending || !data?.accs.some(a => a.id === accountId))) return toast('Choose an account', 'error');
-      if (fromCard && !from) return toast('Choose an active source account', 'error');
+      if (sourceShortcut && !from) return toast('Choose an active source account', 'error');
+      if (specialMode) {
+        const person = merchant.trim();
+        if (loanMode) {
+          if (!person) return toast('Who did you borrow from?', 'error');
+          if (remind && (isPast(remindAt) || remindAt <= date)) return toast('Choose a future reminder after you received the money.', 'error');
+        }
+        const postAccount = loanMode ? lendAccount : pfMode ? accountId : inBalance ? accountId : null;
+        if ((loanMode && !noteOnly || pocketMode && inBalance || pfMode) && !from) return toast('Choose an account', 'error');
+        if (postAccount && from?.type === 'card' && (loanMode || pfMode)) return toast(pfMode ? 'PF money moves through a bank, wallet or cash.' : 'Choose the account that received the money.', 'error');
+        if (!checked && postAccount && from?.type !== 'cash') {
+          const twin = (await findSmsTwins(db, { type, amount, date })).find(row => row.account_id === postAccount);
+          if (twin) {
+            Alert.alert('Already recorded?', `An SMS recorded ${fmt(amount)} on ${dayjs(twin.date).format('D MMM')}. Only add a separate entry if this was another payment.`, [
+              { text: 'Cancel', style: 'cancel' },
+              // money borrowed: that bank credit is the loan (not a second entry)
+              ...(loanMode || pfMode ? [{ text: 'Use that entry', onPress: () => save(another, true, twin.id) }] : [{ text: 'Open entry', onPress: () => router.replace({ pathname: '/transaction/[id]', params: { id: twin.id } }) }]),
+              { text: 'Add separately', onPress: () => save(another, true) },
+            ]);
+            return;
+          }
+        }
+        if (loanMode) {
+          await saveBorrow(db, { person, amount, account_id: postAccount, date, note, remind_at: remind ? remindAt : null }, fromTxnId ? { fromTxnId } : checked ? { separate: true } : {});
+          toast(`Borrowed ${fmt(amount)} from ${person}`);
+        } else if (pfMode) {
+          // the bank SMS of this money (read already) becomes the PF entry, not a second one
+          await savePF(db, { kind: type === 'income' ? 'withdrawal' : 'employee', amount, date, account_id: postAccount, note }, fromTxnId ? { fromTxnId } : checked ? { separate: true } : {});
+          toast(type === 'income' ? `PF withdrawal ${fmt(amount)} into ${from?.name}` : `PF contribution ${fmt(amount)} from ${from?.name}`);
+        } else {
+          await savePocket(db, { kind: type === 'income' ? 'in' : 'out', person, amount, date, account_id: postAccount, note });
+          if (postAccount) checkBudgetAlerts(db).catch(() => {});
+          toast(postAccount ? `Saved in Pocket and ${from?.name}` : 'Saved in Pocket only');
+        }
+        buzz.success();
+        if (!another) return close();
+        setAmountText('');
+        setMerchant('');
+        setNote('');
+        setTags('');
+        return;
+      }
       if (bankTransfer && to?.type !== 'bank') return toast('Choose a bank account', 'error');
       if (type !== 'transfer' && !categoryId) return toast('Pick a category', 'error');
       if (type === 'transfer' && (!accountId || !toAccountId || accountId === toAccountId)) return toast('Pick two different accounts', 'error');
+      const shares = friends?.friends.map(f => ({
+        person: f.person.trim(),
+        amount: friends.mode === 'custom' ? evalAmount(f.amount) ?? 0 : undefined,
+      }));
+      if (shares) {
+        if (shares.some(f => !f.person)) return toast('Enter a name for every friend.', 'error');
+        if (new Set(shares.map(f => f.person.toLowerCase())).size !== shares.length) return toast('Use a different name for each friend.', 'error');
+        if (shares.some(f => f.amount !== undefined && f.amount <= 0)) return toast('Enter each friend’s share.', 'error');
+        if (shares.reduce((paise, f) => paise + (f.amount ? Math.round(f.amount * 100) : 1), 0) >= Math.round(amount * 100)) {
+          return toast('Leave a positive share for everyone, including yourself.', 'error');
+        }
+      }
       // A transfer between your own accounts whose bank SMS already added it as an expense / income: make those
       // entries this transfer, or the money is counted twice.
       if (!id && !pendingId && !checked && type === 'transfer' && accountId && toAccountId) {
@@ -371,7 +491,10 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
             `A bank SMS already added ${fmt(amount)}${twin.merchant ? ` · ${twin.merchant}` : ''} on ${dayjs(twin.date).format('D MMM, h:mm A')}. Add this one too?`,
             [
               { text: 'Cancel', style: 'cancel' },
-              { text: 'Open that entry', onPress: () => router.replace({ pathname: '/transaction/[id]', params: { id: twin.id } }) },
+              // a purchase to split: the card SMS of the full bill becomes it (only on the same account)
+              friends && twin.account_id === accountId
+                ? { text: 'Split that entry', onPress: () => save(another, true, twin.id) }
+                : { text: 'Open that entry', onPress: () => router.replace({ pathname: '/transaction/[id]', params: { id: twin.id } }) },
               { text: 'Add anyway', onPress: () => save(another, true) },
             ],
           );
@@ -390,17 +513,22 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
         note,
         tags,
         payment_mode: type === 'transfer' ? transferMode(from?.type) : mode,
+        card_user_id: isPurchase ? cardUser : null,
+        coupon_discount: isPurchase && discount ? discount : null,
+        coupon_name: isPurchase && discount ? couponName.trim() || null : null,
         source: original?.source ?? 'manual',
         sms_hash: original?.sms_hash ?? null,
       };
       const txnId = pending
         ? (await acceptPendingSms(db, pending, values, { addNew: true })).id
-        : await saveTxn(db, values);
+        : shares ? await saveFriendSplit(db, values, shares, fromTxnId ? { fromTxnId } : checked ? { separate: true } : {}) : await saveTxn(db, values);
       try {
         await commitFiles(txnId);
       } catch (e) {
         toast(`Saved, but a bill could not be kept: ${(e as Error).message}`, 'error');
       }
+      // a card given to someone (or an add-on cardholder who pays you back): their spend is money they owe you
+      const routed = !id && !pending && !shares && !emiAfter.current && type === 'expense' ? await afterAdd(db, txnId) : null;
       if (type !== 'transfer' && merchant.trim() && categoryId && (remember || categoryChangedForMerchant)) {
         if (remember) {
           await upsertRule(db, merchant, categoryId);
@@ -412,12 +540,17 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
       }
       buzz.success();
       checkBudgetAlerts(db).catch(() => {});
-      toast(id ? 'Saved' : `${type === 'income' ? 'Income' : type === 'transfer' ? 'Transfer' : 'Expense'} of ${fmt(amount)} added`);
+      toast(id ? 'Saved' : routed?.kind === 'lent' ? `Added · ${routed.person} owes you ${fmt(amount)} (Money reminders)` : shares ? `Split ${fmt(amount)} · View group in Friends` :
+        `${type === 'income' ? 'Income' : type === 'transfer' ? 'Transfer' : 'Expense'} of ${fmt(amount)} added`);
       if (another) {
         setAmountText('');
         setMerchant('');
         setNote('');
         setTags('');
+        resetCard();
+      } else if (emiAfter.current && !shares && type === 'expense') {
+        emiAfter.current = false;
+        router.replace({ pathname: '/card-emi', params: { txn: txnId } });
       } else close();
     });
   };
@@ -441,15 +574,15 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
   if (!loaded || !data) return <Screen>{null}</Screen>;
 
   // Keep the shortcut's card visible on narrow screens, even after switching sources.
-  const shortcut = fromCard && data.accs.find(a => a.id === fromCard);
-  const sources = shortcut ? [shortcut, ...data.accs.filter(a => a.id !== fromCard)] : data.accs;
+  const shortcut = sourceShortcut && data.accs.find(a => a.id === sourceShortcut);
+  const sources = shortcut ? [shortcut, ...data.accs.filter(a => a.id !== sourceShortcut)] : data.accs;
   const typeColor = type === 'income' ? t.income : type === 'transfer' ? t.transfer : t.expense;
 
   return (
     <Screen>
       <Segmented
         value={type}
-        onChange={setType}
+        onChange={changeType}
         options={[
           { key: 'expense', label: 'Expense', color: t.expense },
           { key: 'income', label: 'Income', color: t.income },
@@ -458,6 +591,7 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
       />
 
       <Card style={{ alignItems: 'center', gap: 4 }}>
+        {isPurchase && coupon !== null && <T v="small">Price before discount</T>}
         <View style={{ flexDirection: 'row', alignItems: 'center' }}>
           <T v="hero" color={typeColor}>
             {currency}
@@ -473,7 +607,7 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
             style={{ fontSize: 40, fontWeight: '800', color: typeColor, minWidth: 80, textAlign: 'center', paddingVertical: 4 }}
           />
         </View>
-        {isExpr ? <T v="small">= {amount != null ? fmt(amount, { decimals: true }) : 'invalid'}</T> : <T v="tiny">Tip: type 120+45 to add up</T>}
+        {isExpr ? <T v="small">= {gross != null ? fmt(gross, { decimals: true }) : 'invalid'}</T> : <T v="tiny">Tip: type 120+45 to add up</T>}
         <ChipRow>
           <Chip label="Calculator" icon="calculator-variant" onPress={() => setCalcOpen(true)} />
           {['+', '-', '*', '/'].map((op) => (
@@ -485,20 +619,57 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
         </ChipRow>
       </Card>
       <CalculatorSheet visible={calcOpen} initial={amountText} onClose={() => setCalcOpen(false)} onUse={(v) => setAmountText(String(v))} />
+      {/* this money belongs to another feature (pocket, loan, reminder, bill / EMI, PF…): move it there, counted once; moved by mistake: undo */}
+      {id && original && !id.startsWith('cemi-') && (owned(original) || moveTargets(original, from?.type ?? null, { onEmi: !!onEmi }).length) ? (
+        <Button
+          title={owned(original) ? 'In another feature · Undo move' : 'Move to Pocket / Loan / Reminder / Bill / EMI…'}
+          icon={owned(original) ? 'undo-variant' : 'swap-horizontal'}
+          variant="secondary"
+          onPress={() => router.push({ pathname: '/move', params: { txn: id } })}
+        />
+      ) : null}
 
-      {canLend ? (
-        <Card style={{ gap: 10 }}>
-          <SwitchRow
+      {canLend || canBorrow ? (
+        <Card style={{ gap: 4 }}>
+          {!pocketMode && !pfMode && <SwitchRow
             icon="hand-coin-outline"
             title="Money reminder"
-            subtitle={lend ? (id ? 'This entry moves to Money reminders' : 'Lent to someone · get it back later') : 'Gave this to a friend? Get a reminder to collect it'}
-            value={lend}
-            onChange={setLend}
-          />
-          {lend ? (
-            <>
-              <Input label="Given to" icon="account-outline" value={merchant} onChangeText={setMerchant} placeholder="Friend's name" />
+            subtitle={id ? 'Move this expense to Money reminders' : canBorrow ? 'Track a loan to repay' : 'Track money to collect'}
+            value={loanMode}
+            onChange={on => selectMode(on ? 'loan' : null)}
+          />}
+          {!loanMode && !pfMode && !id && <SwitchRow
+            icon="wallet-giftcard"
+            title="Pocket money"
+            value={pocketMode}
+            onChange={on => selectMode(on ? 'pocket' : null)}
+          />}
+          {!loanMode && !pocketMode && !id && !pendingId && <SwitchRow
+            icon="piggy-bank-outline"
+            title="Provident fund"
+            subtitle={type === 'income' ? 'Money taken out of PF' : 'PF / VPF paid from this account'}
+            value={pfMode}
+            onChange={on => selectMode(on ? 'pf' : null)}
+          />}
+          {pfMode && (
+            <View style={{ gap: 10 }}>
+              <Segmented value={type} onChange={changeType}
+                options={[{ key: 'expense', label: 'My contribution' }, { key: 'income', label: 'PF withdrawal' }]} />
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                <T v="small" style={{ flex: 1 }}>{type === 'income' ? 'Not income: PF balance goes down, this account goes up.' : 'Not spending: it moves into your PF balance.'}</T>
+                <Button title="PF" icon="arrow-top-right" variant="ghost" small onPress={() => router.push('/pf')} />
+              </View>
+              <T v="tiny">Employer share, interest and the opening balance are added in Provident fund.</T>
+            </View>
+          )}
+          {loanMode && (
+            <View style={{ gap: 10 }}>
+              {!id && <Segmented value={canBorrow ? 'income' : 'expense'} onChange={changeType}
+                options={[{ key: 'expense', label: 'I lent' }, { key: 'income', label: 'I borrowed' }]} />}
+              <Input label={canBorrow ? 'Borrowed from' : 'Given to'} icon="account-outline" value={merchant} onChangeText={setMerchant} placeholder="Person’s name" />
+              <SmsNamesButton person={merchant} />
               <LendRemindFields
+                repay={canBorrow}
                 remind={remind}
                 remindAt={remindAt}
                 onChange={(on, at) => {
@@ -508,15 +679,30 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
               />
               <T v="tiny">
                 {lendAccount
-                  ? `Not an expense: ${accName(lendAccount) ?? 'the account'} balance goes down now and back up when you get it back.`
-                  : 'Balances are not changed (e.g. you lent it before using this app).'}
+                  ? canBorrow
+                    ? 'Repayments reduce the loan balance. This loan stays out of income.'
+                    : 'Repayments reduce the amount to collect. This loan stays out of expenses.'
+                  : 'Only a reminder will be saved. Your balances stay the same.'}
               </T>
-            </>
-          ) : null}
+            </View>
+          )}
+          {pocketMode && (
+            <View style={{ gap: 10 }}>
+              <Segmented value={type} onChange={changeType}
+                options={[{ key: 'income', label: 'Add money' }, { key: 'expense', label: 'Take out' }]} />
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                <T v="small" style={{ flex: 1 }}>Kept aside · {pocket ? fmt(pocket.total) : '…'}</T>
+                <Button title="Pocket" icon="arrow-top-right" variant="ghost" small onPress={() => router.push('/pocket')} />
+              </View>
+              <Input label={type === 'income' ? 'From' : 'Given to'} icon="account-outline" value={merchant} onChangeText={setMerchant} placeholder="Optional" />
+              <SwitchRow title="Use main balance" value={inBalance} onChange={setInBalance}
+                subtitle={inBalance ? `Records one ${type}. Money kept aside stays the same.` : 'Pocket only. Main balance stays the same.'} />
+            </View>
+          )}
         </Card>
       ) : null}
 
-      {type !== 'transfer' && !lendMode ? (
+      {type !== 'transfer' && !specialMode ? (
         <Card style={{ gap: 10 }}>
           <T v="h2">Category</T>
           <CategoryGrid key={type} categories={mainCats} value={gridValue} onChange={setCategoryId} />
@@ -559,10 +745,10 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
         </Card>
       ) : null}
 
-      <Card style={{ gap: 10 }}>
-        <T v="h2">{type === 'transfer' ? 'From account' : lendMode ? 'Money went out of' : 'Account'}</T>
+      {(!pocketMode || inBalance) && <Card style={{ gap: 10 }}>
+        <T v="h2">{type === 'transfer' ? 'From account' : loanMode ? canBorrow ? 'Received into' : 'Money went out of' : 'Account'}</T>
         <ChipRow>
-          {sources.map((a) => (
+          {sources.filter(a => ((!loanMode || !canBorrow) && !pfMode) || a.type !== 'card').map((a) => (
             <Chip
               key={a.id}
               label={a.name}
@@ -572,6 +758,7 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
               onPress={() => {
                 if (accountId !== a.id) {
                   setMode(null);
+                  resetCard();
                   if (a.id === toAccountId || a.id === fromCard) setToAccountId(null);
                 }
                 setAccountId(a.id);
@@ -579,7 +766,7 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
               }}
             />
           ))}
-          {lendMode && !id ? <Chip label="Just a note" icon="note-text-outline" selected={!lendAccount} onPress={() => setNoteOnly(true)} /> : null}
+          {loanMode && !id ? <Chip label="Just a note" icon="note-text-outline" selected={!lendAccount} onPress={() => setNoteOnly(true)} /> : null}
           <Chip label="New" icon="plus" onPress={() => router.push('/accounts')} />
         </ChipRow>
         {type === 'transfer' ? (
@@ -595,7 +782,7 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
               <T v="small">From credit card · {from.name}{to ? ' → ' + to.name : ''}. This increases card debt and your bank balance. It counts as a transfer.</T>
             )}
           </>
-        ) : lendMode ? null : (
+        ) : specialMode ? null : (
           <>
             <T v="h2">{type === 'income' ? 'Received via' : 'Paid via'}</T>
             <ChipRow>
@@ -605,11 +792,23 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
             </ChipRow>
           </>
         )}
-      </Card>
+      </Card>}
+
+      {isPurchase && from && <CardPurchaseFields
+        card={from.id} holder={cardUser} setHolder={setCardUser}
+        coupon={coupon} setCoupon={setCoupon} couponName={couponName} setCouponName={setCouponName}
+        net={amount ?? 0} split={friends} setSplit={setSplit}
+        startEmi={startEmi} canSplit={!id}
+      />}
+      {/* a card purchase already saved (typed or from the bank SMS): convert it to EMI */}
+      {id && original?.type === 'expense' && from?.type === 'card' && !original.split_id && !original.recurring_id && !id.startsWith('cemi-') ? (
+        onEmi ? <T v="small">This purchase is on EMI · see it on the credit card screen.</T>
+          : <Button title="Convert to EMI" icon="calendar-clock" variant="secondary" onPress={() => router.push({ pathname: '/card-emi', params: { txn: id } })} />
+      ) : null}
 
       <Card style={{ gap: 12 }}>
         <DateTimeField value={date} onChange={setDate} />
-        {type !== 'transfer' && !lendMode ? (
+        {type !== 'transfer' && !specialMode ? (
           <>
             <PayeeField
               label={type === 'income' ? 'From (payer)' : 'Merchant / payee'}
@@ -624,8 +823,8 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
           </>
         ) : null}
         <Input label="Note" icon="note-text-outline" placeholder="Optional" value={note} onChangeText={setNote} multiline />
-        {!lendMode ? <Input label="Tags" icon="tag-outline" placeholder="trip, office (comma separated)" value={tags} onChangeText={setTags} /> : null}
-        {type !== 'transfer' && !lendMode && merchant.trim() ? (
+        {!specialMode ? <Input label="Tags" icon="tag-outline" placeholder="trip, office (comma separated)" value={tags} onChangeText={setTags} /> : null}
+        {type !== 'transfer' && !specialMode && merchant.trim() ? (
           <SwitchRow
             icon="brain"
             title="Remember category for this merchant"
@@ -636,7 +835,7 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
         ) : null}
       </Card>
 
-      {!lendMode ? (
+      {!specialMode ? (
         <Card style={{ gap: 10 }}>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
             <Icon name="paperclip" size={18} color={t.primary} />
@@ -659,7 +858,7 @@ export function TransactionForm({ id, initialType, pendingId, fromCard }: { id?:
         </Card>
       ) : null}
 
-      <Button title={id ? (lendMode ? 'Move to Money reminders' : 'Save changes') : 'Save'} icon="check" variant="gradient" loading={saving} onPress={() => save(false)} />
+      <Button title={id ? (loanMode ? 'Move to Money reminders' : 'Save changes') : loanMode ? 'Save loan' : pocketMode ? 'Save pocket entry' : pfMode ? 'Save PF entry' : friends ? 'Save split' : 'Save'} icon="check" variant="gradient" loading={saving} onPress={() => save(false)} />
       {!id && !pendingId ? <Button title="Save & add another" disabled={saving} variant="secondary" onPress={() => save(true)} /> : null}
       {id ? <Button title="Delete" icon="trash-can-outline" variant="danger" onPress={remove} /> : null}
       <Pressable onPress={close} style={{ alignItems: 'center', padding: 8 }}>

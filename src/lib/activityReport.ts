@@ -28,7 +28,9 @@ export async function activityTotals(db: SQLiteDatabase, windows: Window[]): Pro
   const from = Math.min(...windows.map(w => w.from));
   const to = Math.max(...windows.map(w => w.to));
   const rows = await db.getAllAsync<Movement>(
-    `SELECT t.date, t.amount, t.type='expense' AND a.type='card' AS purchase, t.type='income' AND a.type='card' AS credit,
+    // a charge = anything that adds to the card debt: purchases, and money sent out of the card (friends' split
+    // shares, money lent from the card, card → bank)
+    `SELECT t.date, t.amount, (t.type='expense' OR t.type='transfer') AND a.type='card' AS purchase, t.type='income' AND a.type='card' AS credit,
             t.type='transfer' AND dest.type='card' AND t.account_id IS NOT NULL AS repayment,
             r.id AS loan, t.recurring_due AS due, NULL AS pocket, 0 AS reminder
        FROM transactions t
@@ -36,7 +38,7 @@ export async function activityTotals(db: SQLiteDatabase, windows: Window[]): Pro
        LEFT JOIN accounts dest ON dest.id=t.to_account_id
        LEFT JOIN recurring r ON r.id=t.recurring_id AND r.kind='emi'
       WHERE t.date>=? AND t.date<? AND
-        ((t.type='expense' AND r.id IS NOT NULL) OR (a.type='card' AND t.type IN ('expense','income')) OR
+        ((t.type='expense' AND r.id IS NOT NULL) OR (a.type='card' AND t.type IN ('expense','income','transfer')) OR
          (t.type='transfer' AND dest.type='card' AND t.account_id IS NOT NULL))
      UNION ALL
      SELECT date, amount, 0, 0, 0, NULL, NULL, kind, id GLOB 'pl-*'

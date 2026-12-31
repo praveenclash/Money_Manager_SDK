@@ -14,12 +14,12 @@ const QUICK = [
 ] as const;
 
 /** "Remind me to collect" switch, quick picks (10 AM) and the exact date / time. Used by Money reminders and the add form. */
-export function LendRemindFields({ remind, remindAt, onChange }: { remind: boolean; remindAt: number; onChange: (remind: boolean, remindAt: number) => void }) {
+export function LendRemindFields({ remind, remindAt, onChange, repay = false }: { remind: boolean; remindAt: number; onChange: (remind: boolean, remindAt: number) => void; repay?: boolean }) {
   return (
     <>
       <SwitchRow
         icon="bell-ring-outline"
-        title="Remind me to collect"
+        title={repay ? 'Remind me to repay' : 'Remind me to collect'}
         subtitle={remind ? dayjs(remindAt).format('ddd, D MMM · h:mm A') : 'No reminder'}
         value={remind}
         onChange={(v) => onChange(v, remindAt)}

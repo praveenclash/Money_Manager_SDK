@@ -2,6 +2,8 @@ import dayjs from 'dayjs';
 import type { SQLiteDatabase } from 'expo-sqlite';
 import type { Account, Transaction } from '@/db/types';
 import { bumpData } from '@/store/dataVersion';
+import { billedPrincipal, lockedPrincipal, type CardEmiPlan } from './cardEmi';
+import { checkLimitOwner } from '@/db/cardUsers';
 
 export type CardEvent = {
   id: string;
@@ -15,6 +17,9 @@ export type CardEvent = {
 
 type Row = Pick<Transaction, 'id' | 'date' | 'type' | 'account_id' | 'to_account_id' | 'amount' | 'merchant' | 'note'> & {
   bank_destination?: string | null;
+  card_user_name?: string | null;
+  coupon_name?: string | null;
+  coupon_discount?: number | null;
 };
 export type Statement = {
   close: number;
@@ -60,9 +65,27 @@ export function dueAt(close: number, day: number) {
 }
 
 // Rebuild from the ledger so backdated entries, edits, deletions and restores all use the same allocation.
-export function cardLedger(card: Account, rows: Row[], events: CardEvent[], now: number) {
+/**
+ * The card bill from its entries. `plans` = purchases converted to EMI: such a purchase is not billed at once; its
+ * principal is billed instalment by instalment and the rest stays locked (it still uses the limit).
+ */
+export function cardLedger(card: Account, rows: Row[], events: CardEvent[], now: number, plans: CardEmiPlan[] = []) {
   const day = card.statement_day || 7;
-  const next = closingAt(now, day);
+  const start = card.cycle_start != null ? dayjs(card.cycle_start).startOf('day').valueOf() : null;
+  const end = card.cycle_end != null ? dayjs(card.cycle_end).endOf('day').valueOf() : null;
+  // Explicit first cycles can span two occurrences of the statement day. Later
+  // cycles resume the monthly cadence immediately after the chosen close.
+  const closeFor = (time: number) => {
+    if (start != null && end != null) {
+      if (time < start) return Math.min(closingAt(time, day), start - 1);
+      if (time <= end) return end;
+    }
+    return closingAt(time, day);
+  };
+  const next = closeFor(now);
+  const cycleStart = next === end && start != null ? start :
+    next === (start ?? 0) - 1 ? lastClosing(next - 1, day) + 1 :
+      dateIn(dayjs(next).subtract(1, 'month'), day).endOf('day').valueOf() + 1;
   const cycles = new Map<number, Statement>();
   const cycle = (close: number) => {
     let s = cycles.get(close);
@@ -73,7 +96,8 @@ export function cardLedger(card: Account, rows: Row[], events: CardEvent[], now:
     return s;
   };
   for (const e of events.filter(e => e.kind === 'statement')) {
-    const s = cycle(dateIn(dayjs(e.date), day).endOf('day').valueOf());
+    const regular = dateIn(dayjs(e.date), day).endOf('day').valueOf();
+    const s = cycle(start != null && end != null && e.date >= start && e.date <= end ? end : regular);
     s.reported = e;
     if (e.due) s.due = dayjs(e.due).endOf('day').valueOf();
   }
@@ -100,11 +124,15 @@ export function cardLedger(card: Account, rows: Row[], events: CardEvent[], now:
       .sort((a, b) => b.close - a.close)[0];
     const billed = prior?.reported ? Math.min(opening, cents(prior.reported.amount)) : 0;
     if (billed) add(prior, billed);
-    if (opening > billed) add(cycle(closingAt(opened, day)), opening - billed);
+    if (opening > billed) add(cycle(closeFor(opened)), opening - billed);
   }
+  const converted = new Set(plans.map(p => p.txn_id));
+  const instalments = plans.flatMap(p => billedPrincipal(p, now)).map(v => ({ id: v.id, date: v.date, type: 'expense', account_id: card.id, to_account_id: null,
+    amount: v.amount, merchant: null, note: 'EMI principal' }) as Row);
+  const charges = [...history.filter(r => !converted.has(r.id)), ...instalments].sort((a, b) => a.date - b.date);
   const groups = new Map<number, Row[]>();
-  for (const row of history) {
-    const close = closingAt(row.date, day);
+  for (const row of charges) {
+    const close = closeFor(row.date);
     cycle(close);
     if (!groups.has(close)) groups.set(close, []);
     groups.get(close)!.push(row);
@@ -144,6 +172,9 @@ export function cardLedger(card: Account, rows: Row[], events: CardEvent[], now:
       add(s, cents(s.reported.amount) - debt + credit);
     }
   }
+  // EMI principal not billed yet: owed and using the limit, but on no bill
+  const locked = plans.reduce((n, p) => n + cents(lockedPrincipal(p, now)), 0);
+  debt += locked;
   let overdue = 0, payable = 0, unbilled = 0;
   for (const s of ordered) {
     if (s.close >= now) unbilled += s.remaining;
@@ -161,8 +192,9 @@ export function cardLedger(card: Account, rows: Row[], events: CardEvent[], now:
     used.add(matches[0].id);
     return false;
   });
-  return { card, statements, history: history.reverse(), next, nextDue: cycles.get(next)?.due ?? dueAt(next, card.payment_day || 27), receipts, overdue: money(overdue), payable: money(payable),
-    unbilled: money(unbilled), liability: money(debt), advance: money(credit),
+  return { card, statements, history: history.reverse(), next, cycleStart, nextDue: cycles.get(next)?.due ?? dueAt(next, card.payment_day || 27), receipts, overdue: money(overdue), payable: money(payable),
+    sharedLimit: card.credit_limit ?? null, sharedUsed: money(debt), sharedNames: [] as string[],
+    unbilled: money(unbilled), liability: money(debt), advance: money(credit), emiLocked: money(locked),
     available: card.credit_limit ? money(cents(card.credit_limit) - debt + credit) : null };
 }
 
@@ -170,15 +202,36 @@ export type CardLedger = ReturnType<typeof cardLedger>;
 
 export async function loadCards(db: SQLiteDatabase, now = Date.now()) {
   const cards = await db.getAllAsync<Account>("SELECT * FROM accounts WHERE type='card' AND archived=0 ORDER BY sort, created_at");
-  return Promise.all(cards.map(async card => {
+  const ledgers = await Promise.all(cards.map(async card => {
     const rows = await db.getAllAsync<Row>(
-      `SELECT t.id,t.date,t.type,t.account_id,t.to_account_id,t.amount,t.merchant,t.note,b.name bank_destination
+      `SELECT t.id,t.date,t.type,t.account_id,t.to_account_id,t.amount,t.merchant,t.note,b.name bank_destination,
+       t.coupon_discount,t.coupon_name,(SELECT nickname || ' · ' || person FROM card_users WHERE id=t.card_user_id) card_user_name
        FROM transactions t LEFT JOIN accounts b ON t.type='transfer' AND b.id=t.to_account_id AND b.type='bank'
        WHERE (t.account_id=? OR (t.type='transfer' AND t.to_account_id=?)) AND t.date<=? ORDER BY t.date,t.created_at`,
       [card.id, card.id, now]);
     const events = await db.getAllAsync<CardEvent>('SELECT * FROM card_events WHERE account_id=? AND dismissed=0 ORDER BY date', [card.id]);
-    return cardLedger(card, rows, events, now);
+    const plans = await db.getAllAsync<CardEmiPlan>('SELECT * FROM card_emis WHERE account_id=?', [card.id]);
+    return cardLedger(card, rows, events, now, plans);
   }));
+  const groups = new Map<string, CardLedger[]>();
+  for (const ledger of ledgers) {
+    const id = ledger.card.shared_limit_id || ledger.card.id;
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id)!.push(ledger);
+  }
+  for (const [id, members] of groups) {
+    if (members.length < 2) continue;
+    const limit = members.find(l => l.card.id === id)?.card.credit_limit;
+    if (!limit) continue;
+    const used = members.reduce((n, m) => n + cents(m.liability), 0);
+    for (const m of members) {
+      m.sharedLimit = limit;
+      m.sharedUsed = money(used);
+      m.sharedNames = members.map(x => x.card.name);
+      m.available = money(cents(limit) - used + cents(m.advance));
+    }
+  }
+  return ledgers;
 }
 
 /** The latest statement close on or before `now` (the end of that statement day). */
@@ -209,6 +262,13 @@ export async function saveCardEvent(db: SQLiteDatabase, e: CardEvent) {
 export async function saveCardSettings(db: SQLiteDatabase, id: string, day: number, due: number, limit: number, alerts: boolean) {
   if (![day, due].every(n => Number.isInteger(n) && n >= 1 && n <= 31)) throw new Error('Choose days from 1 to 31');
   if (!Number.isFinite(limit) || limit < 0) throw new Error('Enter a valid credit limit');
+  const current = await db.getFirstAsync<Account>('SELECT * FROM accounts WHERE id=?', [id]);
+  if (current?.cycle_end != null && day !== dayjs(current.cycle_end).date()) throw new Error('Change the billing cycle in Accounts.');
+  if (current?.shared_limit_id && limit) throw new Error('Edit the limit on the primary card.');
+  if (!limit && !current?.shared_limit_id) {
+    if (current?.share_bank_limit) throw new Error('Turn off bank-wide sharing before clearing the limit.');
+    await checkLimitOwner(db, id);
+  }
   await db.runAsync("UPDATE accounts SET statement_day=?, payment_day=?, credit_limit=?, card_alerts=? WHERE id=? AND type='card'",
     [day, due, limit || null, alerts ? 1 : 0, id]);
   bumpData();

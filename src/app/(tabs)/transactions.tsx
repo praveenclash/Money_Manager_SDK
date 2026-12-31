@@ -8,13 +8,15 @@ import { useTheme } from '@/theme';
 import { useSettings } from '@/store/settings';
 import { useDbQuery } from '@/hooks/useDbQuery';
 import { deleteTxn, duplicateTxn, listAccounts, listCategories, listTxns, type TxnFilter } from '@/db/repo';
+import { listGroups, type AccountGroup } from '@/db/groups';
+import { moveTargets, owned } from '@/db/move';
 import type { TxnSource, TxnType, TxnView } from '@/db/types';
 import { dayLabel, monthPeriod, periodSlug } from '@/lib/format';
 import { exportTransactionsCsv } from '@/lib/csv';
 import { syncLendReminder } from '@/lib/notify';
 import { syncBillReminder } from '@/lib/recurring';
 import { Backdrop, Chip, ChipRow, contentColumn, EmptyState, TAB_BAR_SPACE, GradientHeader, HeaderIconButton, Icon, Input, Sheet, T, toast, Button } from '@/components/ui';
-import { CategoryGrid, TxnRow, useMoney } from '@/components/finance';
+import { CategoryGrid, managedTxnRoute, transactionTags, TxnRow, useMoney } from '@/components/finance';
 import { PeriodPicker } from '@/components/PeriodPicker';
 import { usePullRefresh } from '@/components/PullRefresh';
 import { closeOpenRow, SwipeRow } from '@/components/SwipeRow';
@@ -32,10 +34,13 @@ export default function Transactions() {
   const [range, setRange] = useState<Range>('month');
   const [type, setType] = useState<TxnType | 'all'>('all');
   const [source, setSource] = useState<TxnSource | undefined>();
+  const [tag, setTag] = useState<string | undefined>();
   const [categoryId, setCategoryId] = useState<string | undefined>();
   // Home's account tiles open this tab filtered to one account (at = tap time, so the same tile works again)
   const params = useLocalSearchParams<{ account?: string; at?: string }>();
   const [accountId, setAccountId] = useState<string | undefined>(params.account || undefined);
+  // entries of one account group
+  const [groupId, setGroupId] = useState<string | undefined>();
   const [search, setSearch] = useState('');
   const [openedAt, setOpenedAt] = useState(params.at);
   if (params.at !== openedAt) {
@@ -44,6 +49,7 @@ export default function Transactions() {
       setAccountId(params.account);
       setType('all');
       setSource(undefined);
+      setTag(undefined);
       setCategoryId(undefined);
       setSearch('');
     }
@@ -57,19 +63,29 @@ export default function Transactions() {
     to: range === 'month' ? period.to : undefined,
     type,
     source,
+    tag,
     categoryId,
     accountId,
+    groupId,
     search,
   };
 
   const { data } = useDbQuery(
     async (db) => {
-      const [rows, cats, accs] = await Promise.all([listTxns(db, filter), listCategories(db), listAccounts(db)]);
-      return { rows, cats, accs };
+      const [rows, cats, accs, groups] = await Promise.all([listTxns(db, filter), listCategories(db), listAccounts(db), listGroups(db)]);
+      return { rows, cats, accs, groups };
     },
     [JSON.stringify(filter)],
-    { rows: [] as TxnView[], cats: [], accs: [] },
+    { rows: [] as TxnView[], cats: [], accs: [], groups: [] as AccountGroup[] },
   );
+
+  // Only fetch the full tag index when someone opens Filters.
+  const { data: tags } = useDbQuery(async db => {
+    if (!filtersOpen) return [];
+    const rows = await db.getAllAsync<{ tags: string }>("SELECT DISTINCT tags FROM transactions WHERE tags IS NOT NULL AND tags <> ''");
+    return transactionTags(rows.map(x => x.tags).join(',')).sort((a, b) => a.localeCompare(b));
+  }, [filtersOpen], [] as string[]);
+  const [tagLimit, setTagLimit] = useState(12);
 
   const sections = useMemo(() => {
     const map = new Map<string, TxnView[]>();
@@ -96,19 +112,35 @@ export default function Transactions() {
     return { inc, exp };
   }, [data.rows]);
 
-  const activeFilters = [source, categoryId, accountId].filter(Boolean).length;
+  const activeFilters = [source, categoryId, accountId, groupId, tag].filter(Boolean).length;
 
   const q = filterQuery.trim().toLowerCase();
+  const shownTags = tags.filter(x => x.toLowerCase().includes(q.replace(/^#+/, '')));
   // The picked account stays visible even when the shared search only matches a category.
   const shownAccs = q ? data.accs.filter((a) => a.id === accountId || a.name.toLowerCase().includes(q)) : data.accs;
   const closeFilters = () => {
     setFiltersOpen(false);
     setFilterQuery('');
+    setTagLimit(12);
   };
 
-  const onLong = (x: TxnView) =>
+  const onLong = (x: TxnView) => {
+    const toMove = () => router.push({ pathname: '/move', params: { txn: x.id } });
+    // an entry of a feature (loan, PF, split, pocket, reminder, bill): open it there, or undo the move
+    if (owned(x) && !x.id.startsWith('cemi-')) {
+      return Alert.alert(x.merchant || x.category_name || 'Transaction', fmt(x.amount), [
+        { text: 'Open', onPress: () => edit(x) },
+        { text: 'Undo move…', onPress: toMove },
+        ...(Platform.OS === 'android' ? [] : [{ text: 'Cancel', style: 'cancel' as const }]),
+      ], { cancelable: true });
+    }
+    if (managedTxnRoute(x)) return edit(x);
+    // tapping a row edits it, so an entry that can belong to another feature offers Move here instead (Android: 3 buttons)
+    const movable = (moveTargets(x, data.accs.find((a) => a.id === x.account_id)?.type ?? null)?.length ?? 0) > 0;
     Alert.alert(x.merchant || x.category_name || 'Transaction', fmt(x.amount), [
-      { text: 'Edit', onPress: () => edit(x) },
+      movable
+        ? { text: 'Move to…', onPress: toMove }
+        : { text: 'Edit', onPress: () => edit(x) },
       ...(x.recurring_id || x.lending_id || x.id.startsWith('pocket-') ? [] : [{
         text: 'Duplicate',
         onPress: async () => {
@@ -119,11 +151,13 @@ export default function Transactions() {
       { text: 'Delete', style: 'destructive', onPress: () => confirmDelete(x) },
       ...(Platform.OS === 'android' ? [] : [{ text: 'Cancel', style: 'cancel' as const }]),
     ], { cancelable: true });
+  };
 
-  const edit = (x: TxnView) => router.push({ pathname: '/transaction/[id]', params: { id: x.id } });
+  const edit = (x: TxnView) => router.push(managedTxnRoute(x) ?? { pathname: '/transaction/[id]', params: { id: x.id } });
 
   /** Always asks first: a swipe alone never deletes. */
-  const confirmDelete = (x: TxnView) =>
+  const confirmDelete = (x: TxnView) => {
+    if (managedTxnRoute(x)) return edit(x);
     Alert.alert(
       'Delete this transaction?',
       `${x.merchant || x.category_name || 'Transaction'} · ${fmt(x.amount)}${x.sms_hash ? '\nThis bank SMS will not be imported again.' : ''}${
@@ -134,6 +168,7 @@ export default function Transactions() {
         { text: 'Delete', style: 'destructive', onPress: () => remove(x) },
       ],
     );
+  };
 
   const remove = async (x: TxnView) => {
     const bill = await deleteTxn(db, x.id);
@@ -161,6 +196,10 @@ export default function Transactions() {
   const onDeleteRow = useCallback((x: TxnView) => latest.current.confirmDelete(x), []);
   const onLongRow = useCallback((x: TxnView) => latest.current.onLong(x), []);
   const onOpenRow = useCallback(() => latest.current.onOpen(), []);
+  const onTag = useCallback((value: string) => {
+    setTag(current => current?.toLowerCase() === value.toLowerCase() ? undefined : value);
+    closeOpenRow();
+  }, []);
 
   const onExport = async () => {
     try {
@@ -207,8 +246,9 @@ export default function Transactions() {
       </GradientHeader>
 
       <View style={[contentColumn, { paddingHorizontal: 16, paddingTop: 12, gap: 10 }]}>
-        <Input icon="magnify" placeholder="Search merchant, note, category, amount" value={search} onChangeText={setSearch} returnKeyType="search" />
+        <Input icon="magnify" placeholder="Merchant, tag, category, note or amount" value={search} onChangeText={setSearch} returnKeyType="search" />
         <ChipRow>
+          {tag && <Chip label={`#${tag}`} icon="close" selected onPress={() => setTag(undefined)} />}
           {/* one account picked (Filters or a Home account tile): tap to clear */}
           {accountId ? (
             <Chip label={data.accs.find((a) => a.id === accountId)?.name ?? 'Account'} icon="close" color={data.accs.find((a) => a.id === accountId)?.color} selected onPress={() => setAccountId(undefined)} />
@@ -259,14 +299,23 @@ export default function Transactions() {
             </View>
           ) : undefined
         }
-        renderItem={({ item }) => <TxnItem item={item} t={t} onEdit={onEditRow} onDelete={onDeleteRow} onLong={onLongRow} onOpen={onOpenRow} />}
+        renderItem={({ item }) => <TxnItem item={item} t={t} onEdit={onEditRow} onDelete={onDeleteRow} onLong={onLongRow} onOpen={onOpenRow} onTag={onTag} />}
         ListEmptyComponent={
           <EmptyState icon="text-search" title="Nothing here" subtitle={search ? 'No match for your search.' : 'No transactions in this period.'} action="Add transaction" onAction={() => router.push('/transaction/new')} />
         }
       />
 
       <Sheet visible={filtersOpen} onClose={closeFilters} title="Filters">
-        <Input icon="magnify" placeholder="Search category or account" value={filterQuery} onChangeText={setFilterQuery} returnKeyType="search" />
+        <Input icon="magnify" placeholder="Search tags, categories or accounts" value={filterQuery} onChangeText={value => { setFilterQuery(value); setTagLimit(12); }} returnKeyType="search" />
+        {tags.length || tag ? <>
+          <T v="label">Tags</T>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+            {tag && <Chip label={`#${tag}`} icon="close" selected onPress={() => setTag(undefined)} />}
+            {shownTags.slice(0, tagLimit).filter(value => value.toLowerCase() !== tag?.toLowerCase()).map(value =>
+              <Chip key={value} label={`#${value}`} onPress={() => setTag(value)} />)}
+            {shownTags.length > tagLimit && <Chip label="More" onPress={() => setTagLimit(n => n + 12)} />}
+          </View>
+        </> : null}
         <T v="label">Category</T>
         {filtersOpen && <CategoryGrid key={q} categories={data.cats} value={categoryId ?? null}
           search={q} onChange={setCategoryId} onClear={() => setCategoryId(undefined)} />}
@@ -278,6 +327,15 @@ export default function Transactions() {
             <Chip key={a.id} label={a.name} icon={a.icon} color={a.color} selected={accountId === a.id} onPress={() => setAccountId(a.id)} />
           ))}
         </View>
+        {data.groups.length ? <>
+          <T v="label">Account group</T>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+            <Chip label="Any" selected={!groupId} onPress={() => setGroupId(undefined)} />
+            {data.groups.map((g) => (
+              <Chip key={g.id} label={g.name} color={g.color} selected={groupId === g.id} onPress={() => setGroupId(g.id)} />
+            ))}
+          </View>
+        </> : null}
         <T v="label">Source</T>
         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
           {([undefined, 'manual', 'sms', 'recurring'] as const).map((s) => (
@@ -293,6 +351,8 @@ export default function Transactions() {
               setFilterQuery('');
               setCategoryId(undefined);
               setAccountId(undefined);
+              setGroupId(undefined);
+              setTag(undefined);
               setSource(undefined);
               setType('all');
             }}
@@ -312,22 +372,24 @@ type ItemProps = {
   onDelete: (x: TxnView) => void;
   onLong: (x: TxnView) => void;
   onOpen: () => void;
+  onTag: (tag: string) => void;
 };
 
 /** One swipeable transaction; memo'd so only changed rows re-render. */
-const TxnItem = memo(function TxnItem({ item, t, onEdit, onDelete, onLong, onOpen }: ItemProps) {
+const TxnItem = memo(function TxnItem({ item, t, onEdit, onDelete, onLong, onOpen, onTag }: ItemProps) {
+  const managed = managedTxnRoute(item);
   return (
     <SwipeRow
       style={{ marginBottom: 8 }}
       onOpen={onOpen}
-      actions={[
+      actions={managed ? [{ key: 'open', label: 'Open', icon: 'open-in-new', color: t.primary, onPress: () => onEdit(item) }] : [
         { key: 'edit', label: 'Edit', icon: 'pencil-outline', color: t.primary, onPress: () => onEdit(item) },
         { key: 'delete', label: 'Delete', icon: 'trash-can-outline', color: t.expense, onPress: () => onDelete(item) },
       ]}
     >
       {(guard) => (
         <View style={{ backgroundColor: t.card, borderRadius: 18, paddingHorizontal: 12, borderWidth: StyleSheet.hairlineWidth * 2, borderColor: t.glassBorder }}>
-          <TxnRow t={item} onPress={guard(() => onEdit(item))} onLongPress={guard(() => onLong(item))} />
+          <TxnRow t={item} onPress={guard(() => onEdit(item))} onLongPress={guard(() => onLong(item))} onTag={value => guard(() => onTag(value))()} />
         </View>
       )}
     </SwipeRow>

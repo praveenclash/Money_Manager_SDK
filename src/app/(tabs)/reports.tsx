@@ -9,8 +9,9 @@ import { useDbQuery, useNow } from '@/hooks/useDbQuery';
 import { biggestExpenses, categoryTotals, dailyTotals, paymentModeTotals, summary, topMerchants, weekdayTotals } from '@/db/repo';
 import { trendPeriods, change, monthPeriod, paymentModeLabel, pct, periodSlug, shiftPeriod, PAYMENT_MODES } from '@/lib/format';
 import { exportMonthlyReportCsv, exportTransactionsCsv } from '@/lib/csv';
-import { Button, Card, Chip, ChipRow, GradientHeader, HeaderIconButton, Icon, Screen, SectionTitle, Segmented, T, toast } from '@/components/ui';
-import { DeltaPill, StatTile, TxnRow, useMoney } from '@/components/finance';
+import { Button, Card, Chip, ChipRow, GradientHeader, HeaderIconButton, Icon, Screen, SectionTitle, T, toast } from '@/components/ui';
+import { DeltaPill, managedTxnRoute, StatTile, TxnRow, useMoney } from '@/components/finance';
+import { CategoryStats } from '@/components/CategoryStats';
 import { PeriodPicker } from '@/components/PeriodPicker';
 import { ActivityReport } from '@/components/ActivityReport';
 import { DonutChart, IncomeExpenseBars, RankBars, SpendBars, SpendHeatmap, TrendChart } from '@/components/charts';
@@ -26,7 +27,6 @@ export default function Reports() {
   const startDay = useSettings((s) => s.monthStartDay);
   const [period, setPeriod] = useState(() => monthPeriod(dayjs(), startDay));
   const [trendMonths, setTrendMonths] = useState<6 | 12>(6);
-  const [donutType, setDonutType] = useState<'expense' | 'income'>('expense');
   const [dailyView, setDailyView] = useState<'bars' | 'calendar'>('bars');
   const compare = () => router.push({ pathname: '/compare', params: { b: String(period.from), end: String(period.to), kind: period.kind } });
 
@@ -68,6 +68,8 @@ export default function Reports() {
 
   // daily
   const dayMap = new Map((data?.days ?? []).map((d) => [d.day, d.expense]));
+  const lastDay = isCurrent ? dayjs(now) : dayjs(period.to).subtract(1, 'day');
+  const last7 = Array.from({ length: 7 }, (_, i) => lastDay.subtract(6 - i, 'day')).map((d) => ({ label: d.format('dd'), value: dayMap.get(d.format('YYYY-MM-DD')) ?? 0 }));
   const dailyBars = Array.from({ length: daysInPeriod }, (_, i) => dayjs(period.from).add(i, 'day')).map((d) => ({
     label: d.date() % 5 === 1 ? String(d.date()) : '',
     value: dayMap.get(d.format('YYYY-MM-DD')) ?? 0,
@@ -107,10 +109,7 @@ export default function Reports() {
       </GradientHeader>
 
       <View style={{ padding: 16, gap: 14 }}>
-        <View style={{ flexDirection: 'row', gap: 10 }}>
-          <StatTile label="Income" value={fmt(income)} icon="arrow-down-circle" color={t.income} hint={`vs ${fmt(data?.prevSum.income ?? 0)}`} />
-          <StatTile label="Expense" value={fmt(expense)} icon="arrow-up-circle" color={t.expense} hint={`vs ${fmt(data?.prevSum.expense ?? 0)}`} />
-        </View>
+        <CategoryStats period={period} startDay={startDay} data={data} />
         <View style={{ flexDirection: 'row', gap: 10 }}>
           <StatTile label="Savings rate" value={savingsRate == null ? '—' : `${savingsRate.toFixed(0)}%`} icon="piggy-bank" color={t.primary} hint={prevRate == null ? undefined : `last: ${prevRate.toFixed(0)}%`} />
           <StatTile label={isCurrent ? 'Projected spend' : 'Avg / day'} value={isCurrent ? fmt(projected) : fmt(avgDay)} icon="chart-timeline-variant" color={t.warning} hint={isCurrent ? `${fmt(avgDay)}/day so far` : undefined} />
@@ -153,26 +152,6 @@ export default function Reports() {
 
         <ActivityReport period={period} startDay={startDay} months={trendMonths} />
 
-        <Card style={{ gap: 12 }}>
-          <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-            <T v="h2">By category</T>
-          </View>
-          <Segmented
-            value={donutType}
-            onChange={setDonutType}
-            options={[
-              { key: 'expense', label: 'Expense', color: t.expense },
-              { key: 'income', label: 'Income', color: t.income },
-            ]}
-          />
-          <DonutChart
-            key={donutType + period.from + ':' + period.to}
-            title={donutType === 'expense' ? 'Spent' : 'Earned'}
-            data={(donutType === 'expense' ? (data?.cats ?? []) : (data?.incomeCats ?? [])).map((c) => ({ label: c.name, value: c.total, color: c.color, icon: c.icon }))}
-            maxLegend={7}
-          />
-        </Card>
-
         {movers.length ? (
           <Card style={{ gap: 10 }}>
             <SectionTitle title={`Change vs ${data?.prev.label ?? 'previous period'}`} action="Full compare" onAction={compare} />
@@ -189,6 +168,15 @@ export default function Reports() {
             ))}
           </Card>
         ) : null}
+
+        {/* moved from Home: the last 7 days of the period (or up to today) */}
+        <Card style={{ gap: 12 }}>
+          <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+            <T v="h2">Last 7 days</T>
+            <T v="small">avg {fmt(avgDay)}/day</T>
+          </View>
+          <SpendBars data={last7} height={130} />
+        </Card>
 
         <Card style={{ gap: 12 }}>
           <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -226,7 +214,7 @@ export default function Reports() {
           <Card style={{ gap: 2 }}>
             <T v="h2">Biggest expenses</T>
             {data.biggest.map((x) => (
-              <TxnRow key={x.id} t={x} onPress={() => router.push({ pathname: '/transaction/[id]', params: { id: x.id } })} />
+              <TxnRow key={x.id} t={x} onPress={() => router.push(managedTxnRoute(x) ?? { pathname: '/transaction/[id]', params: { id: x.id } })} />
             ))}
           </Card>
         ) : null}

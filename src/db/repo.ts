@@ -30,6 +30,7 @@ import type {
 import { roundMoney } from '@/lib/format';
 import { emiDueDate, installmentNumber, installmentAmount, MAX_EMI_MONTHS } from '@/lib/emi';
 import { write } from './write';
+import { cardDetails, checkLimitOwner, linkBankCards } from './cardUsers';
 import { backfillInstallments, repairCashPaymentModes, seedDefaults, seedSubcategories } from './schema';
 import { smsScanAfterRestore } from '@/lib/driveSync';
 import { personIn, pickLending } from '@/lib/lendMatch';
@@ -94,11 +95,16 @@ export async function saveAccount(db: SQLiteDatabase, a: AccountInput): Promise<
   if ([a.statement_day, a.payment_day].some(day => day != null && (!Number.isInteger(day) || day < 1 || day > 31))) {
     throw new Error('Choose billing days from 1 to 31');
   }
+  const save = async () => {
+  const extra = await cardDetails(db, id, a);
   await db.runAsync(
-    `INSERT INTO accounts (id, name, type, last4, bank, opening_balance, color, icon, archived, created_at, credit_limit, statement_day, payment_day)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `INSERT INTO accounts (id, name, type, last4, bank, opening_balance, color, icon, archived, created_at, credit_limit, statement_day, payment_day,
+        shared_limit_id,share_bank_limit,debit_last4,cycle_start,cycle_end)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
      ON CONFLICT(id) DO UPDATE SET name=excluded.name, type=excluded.type, last4=excluded.last4, bank=excluded.bank,
        opening_balance=excluded.opening_balance, color=excluded.color, icon=excluded.icon, archived=excluded.archived,
+       shared_limit_id=excluded.shared_limit_id,share_bank_limit=excluded.share_bank_limit,debit_last4=excluded.debit_last4,
+       cycle_start=excluded.cycle_start,cycle_end=excluded.cycle_end,
        credit_limit=CASE WHEN ? THEN excluded.credit_limit ELSE accounts.credit_limit END,
        statement_day=COALESCE(?,accounts.statement_day), payment_day=COALESCE(?,accounts.payment_day)`,
     [
@@ -112,10 +118,17 @@ export async function saveAccount(db: SQLiteDatabase, a: AccountInput): Promise<
       a.icon ?? 'bank',
       a.archived ?? 0,
       a.created_at ?? Date.now(),
-      a.credit_limit ?? null, a.statement_day ?? 7, a.payment_day ?? 27,
-      a.credit_limit !== undefined ? 1 : 0, a.statement_day ?? null, a.payment_day ?? null,
+      extra.owner ? null : a.credit_limit ?? null, extra.statement ?? 7, a.payment_day ?? 27,
+      extra.owner, extra.all, extra.debit, extra.start, extra.end,
+      extra.owner || a.credit_limit !== undefined ? 1 : 0, extra.statement ?? null, a.payment_day ?? null,
     ],
   );
+  if (extra.all && extra.bank) await linkBankCards(db, id, extra.bank);
+  if (a.used_by !== undefined || a.type !== 'card') await db.runAsync('UPDATE accounts SET used_by = ? WHERE id = ?', [a.type === 'card' ? a.used_by?.trim() || null : null, id]);
+  };
+  // Plain account creation may already run inside a CSV/SMS write.
+  if (a.share_bank_limit || a.shared_limit_id || a.id) await write(db, save);
+  else await save();
   bumpData();
   return id;
 }
@@ -140,6 +153,12 @@ export type DeleteMode = { kind: 'move'; to: string } | { kind: 'detach' } | { k
 export async function deleteAccountWith(db: SQLiteDatabase, id: string, mode: DeleteMode) {
   const affected = { bills: new Set<string>(), lendings: new Set<string>() };
   await write(db, async () => {
+    await checkLimitOwner(db, id);
+    if (await db.getFirstAsync(`SELECT 1 WHERE EXISTS(SELECT 1 FROM transactions WHERE (account_id=? OR to_account_id=?) AND split_id IS NOT NULL)
+      OR EXISTS(SELECT 1 FROM borrows WHERE account_id=?) OR EXISTS(SELECT 1 FROM borrow_payments WHERE account_id=?)
+      OR EXISTS(SELECT 1 FROM pf_entries WHERE account_id=?) OR EXISTS(SELECT 1 FROM card_emis WHERE account_id=?)`,[id,id,id,id,id,id])) throw new Error('This account has splits, loans, PF entries or card EMIs. Hide it to keep its history.');
+    await db.runAsync('UPDATE transactions SET card_user_id=NULL WHERE account_id=?',[id]);
+    await db.runAsync('DELETE FROM card_users WHERE account_id=?',[id]);
     if (mode.kind === 'move') {
       await db.runAsync('UPDATE transactions SET account_id = ? WHERE account_id = ?', [mode.to, id]);
       await db.runAsync('UPDATE transactions SET to_account_id = ? WHERE to_account_id = ?', [mode.to, id]);
@@ -162,6 +181,9 @@ export async function deleteAccountWith(db: SQLiteDatabase, id: string, mode: De
     // money reminders follow their lent-out row (moved / no account), or editing one later would point it at the
     // deleted account and the money would drop out of every balance
     await db.runAsync('UPDATE lendings SET account_id = ? WHERE account_id = ?', [mode.kind === 'move' ? mode.to : null, id]);
+    // its extra SMS account numbers follow it (or go)
+    if (mode.kind === 'move') await db.runAsync('UPDATE account_aliases SET account_id = ? WHERE account_id = ?', [mode.to, id]);
+    else await db.runAsync('DELETE FROM account_aliases WHERE account_id = ?', [id]);
     await db.runAsync('DELETE FROM accounts WHERE id = ?', [id]);
   });
   bumpData();
@@ -169,6 +191,7 @@ export async function deleteAccountWith(db: SQLiteDatabase, id: string, mode: De
 }
 
 export async function setAccountArchived(db: SQLiteDatabase, id: string, archived: boolean) {
+  if (archived) await checkLimitOwner(db,id);
   await db.runAsync('UPDATE accounts SET archived = ? WHERE id = ?', [archived ? 1 : 0, id]);
   bumpData();
 }
@@ -182,9 +205,10 @@ export async function saveOrder(db: SQLiteDatabase, table: 'accounts' | 'categor
 }
 
 export async function deleteAccount(db: SQLiteDatabase, id: string) {
+  await checkLimitOwner(db,id);
   const used = await db.getFirstAsync<{ n: number }>('SELECT COUNT(*) n FROM transactions WHERE account_id = ? OR to_account_id = ?', [id, id]);
   if (used && used.n > 0) await db.runAsync('UPDATE accounts SET archived = 1 WHERE id = ?', [id]);
-  else await db.runAsync('DELETE FROM accounts WHERE id = ?', [id]);
+  else await deleteAccountWith(db, id, { kind: 'detach' });
   bumpData();
 }
 
@@ -221,9 +245,14 @@ export async function setBalanceFromSms(db: SQLiteDatabase, id: string, on: bool
 
 /** "27" matches last4 "0327"; "0327" matches "27". */
 export async function accountTailMatches(db: SQLiteDatabase, tail: string) {
-  const rows = await db.getAllAsync<Account>("SELECT * FROM accounts WHERE archived = 0 AND last4 IS NOT NULL AND last4 != ''");
-  const exact = rows.filter(a => a.last4 === tail);
-  return exact.length ? exact : rows.filter(a => a.last4 && (a.last4.endsWith(tail) || tail.endsWith(a.last4)));
+  if (!tail) return [];
+  const rows = await db.getAllAsync<Account>('SELECT * FROM accounts WHERE archived = 0');
+  const users = await db.getAllAsync<{account_id:string;last4:string}>('SELECT account_id,last4 FROM card_users WHERE archived=0 AND last4 IS NOT NULL');
+  // extra account numbers the bank SMS use, mapped by hand (People & SMS names → Account numbers)
+  const extra = await db.getAllAsync<{account_id:string;tail:string}>('SELECT account_id, tail FROM account_aliases');
+  const tails = (a: Account) => [a.last4,a.debit_last4,...users.filter(u => u.account_id === a.id).map(u => u.last4),...extra.filter(x => x.account_id === a.id).map(x => x.tail)];
+  const exact = rows.filter(a => tails(a).includes(tail));
+  return exact.length ? exact : rows.filter(a => tails(a).some(n => n && (n.endsWith(tail) || tail.endsWith(n))));
 }
 
 export async function findAccountByTail(db: SQLiteDatabase, tail: string): Promise<Account | null> {
@@ -304,11 +333,15 @@ export async function findCategoryByName(db: SQLiteDatabase, name: string, type:
 /* ------------------------------------------------------------------ */
 
 export type TxnFilter = {
+  splitsOnly?: boolean;
+  tag?: string;
   from?: number;
   to?: number;
   type?: TxnType | 'all';
   categoryId?: string;
   accountId?: string;
+  /** entries of the accounts in this account group */
+  groupId?: string;
   source?: TxnSource;
   search?: string;
   minAmount?: number;
@@ -329,13 +362,19 @@ function whereFor(f: TxnFilter): { sql: string; params: SQLiteBindValue[] } {
   // a main category also matches its sub-categories (Fuel → Petrol, Diesel…)
   if (f.categoryId) add('(t.category_id = ? OR t.category_id IN (SELECT id FROM categories WHERE parent_id = ?))', f.categoryId, f.categoryId);
   if (f.accountId) add('(t.account_id = ? OR t.to_account_id = ?)', f.accountId, f.accountId);
+  if (f.groupId) add('(t.account_id IN (SELECT id FROM accounts WHERE group_id = ?) OR t.to_account_id IN (SELECT id FROM accounts WHERE group_id = ?))', f.groupId, f.groupId);
   if (f.source) add('t.source = ?', f.source);
+  if (f.splitsOnly) add('t.split_id=t.id');
+  const tag = f.tag?.trim().replace(/^#+/, '');
+  if (tag) add(`EXISTS (SELECT 1 FROM json_each('[' || replace(json_quote(COALESCE(t.tags,'')), ',', '","') || ']')
+    WHERE lower(ltrim(trim(value),'#')) = lower(?))`, tag);
   if (f.minAmount != null) add('t.amount >= ?', f.minAmount);
   if (f.maxAmount != null) add('t.amount <= ?', f.maxAmount);
   if (f.search?.trim()) {
     const q = `%${f.search.trim().toLowerCase()}%`;
     add(
-      `(lower(COALESCE(t.note,'')) LIKE ? OR lower(COALESCE(t.merchant,'')) LIKE ? OR lower(COALESCE(c.name,'')) LIKE ? OR CAST(t.amount AS TEXT) LIKE ?)`,
+      `(lower(COALESCE(t.note,'')) LIKE ? OR lower(COALESCE(t.merchant,'')) LIKE ? OR lower(COALESCE(c.name,'')) LIKE ? OR CAST(t.amount AS TEXT) LIKE ? OR lower(COALESCE(t.tags,'')) LIKE ?)`,
+      q,
       q,
       q,
       q,
@@ -350,6 +389,7 @@ export async function listTxns(db: SQLiteDatabase, f: TxnFilter = {}): Promise<T
   return db.getAllAsync<TxnView>(
     `SELECT t.*, c.name category_name, c.icon category_icon, c.color category_color,
             a.name account_name, ta.name to_account_name, a.type account_type, ta.type to_account_type,
+            (SELECT nickname || ' · ' || person FROM card_users WHERE id=t.card_user_id) card_user_name,
             (SELECT COUNT(*) FROM attachments x WHERE x.txn_id = t.id) files
      FROM transactions t
      LEFT JOIN categories c ON c.id = t.category_id
@@ -367,6 +407,10 @@ export async function getTxn(db: SQLiteDatabase, id: string) {
 }
 
 export type TxnInput = {
+  card_user_id?: string | null;
+  coupon_discount?: number | null;
+  coupon_name?: string | null;
+  split_id?: string | null;
   id?: string;
   type: TxnType;
   amount: number;
@@ -391,17 +435,26 @@ export async function saveTxn(db: SQLiteDatabase, t: TxnInput, opts: { silent?: 
   const id = t.id ?? randomUUID();
   if (t.id) {
     const prev = await getTxn(db, t.id);
+    if (prev && (prev.split_id || /^(borrow|repay|pf)-/.test(prev.id))) throw new Error('Manage this entry from its original screen.');
+    // a purchase on EMI: its plan follows its amount and card
+    if (prev && (prev.amount !== roundMoney(Math.abs(t.amount)) || prev.account_id !== (t.account_id ?? null) || prev.type !== t.type)
+      && await db.getFirstAsync('SELECT 1 FROM card_emis WHERE txn_id = ?', [t.id])) {
+      throw new Error('This purchase is on EMI. Undo the EMI on the card screen to change its amount or card.');
+    }
     if (prev?.recurring_id && (prev.type !== t.type ||
         (prev.amount !== roundMoney(Math.abs(t.amount)) && await db.getFirstAsync("SELECT 1 FROM recurring WHERE id=? AND kind='emi'", [prev.recurring_id])))) {
       throw new Error('Delete the linked payment and mark it paid again to change its amount or type.');
     }
   }
+  if (t.card_user_id && !await db.getFirstAsync('SELECT 1 FROM card_users WHERE id=? AND account_id=?',[t.card_user_id,t.account_id ?? null])) throw new Error('Select a user of this card.');
+  if (t.coupon_discount != null && (!Number.isFinite(t.coupon_discount) || t.coupon_discount < 0)) throw new Error('Check the discount.');
   await db.runAsync(
-    `INSERT INTO transactions (id, type, amount, category_id, account_id, to_account_id, date, note, merchant, payment_mode, source, sms_hash, tags, created_at, updated_at, recurring_id, recurring_due, cash_review_mode)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `INSERT INTO transactions (id, type, amount, category_id, account_id, to_account_id, date, note, merchant, payment_mode, source, sms_hash, tags, created_at, updated_at, recurring_id, recurring_due, cash_review_mode, card_user_id,coupon_discount,coupon_name,split_id)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
      ON CONFLICT(id) DO UPDATE SET type=excluded.type, amount=excluded.amount, category_id=excluded.category_id,
        account_id=excluded.account_id, to_account_id=excluded.to_account_id, date=excluded.date, note=excluded.note,
        merchant=excluded.merchant, payment_mode=excluded.payment_mode, tags=excluded.tags, updated_at=excluded.updated_at,
+       card_user_id=excluded.card_user_id,coupon_discount=excluded.coupon_discount,coupon_name=excluded.coupon_name,
        recurring_id=COALESCE(excluded.recurring_id, recurring_id), cash_review_mode=excluded.cash_review_mode`,
     [
       id,
@@ -422,6 +475,7 @@ export async function saveTxn(db: SQLiteDatabase, t: TxnInput, opts: { silent?: 
       t.recurring_id ?? null,
       t.recurring_due ?? null,
       t.cash_review_mode ?? null,
+      t.card_user_id || null,t.coupon_discount ?? null,t.coupon_name?.trim() || null,t.split_id ?? null,
     ],
   );
   if (!opts.silent) bumpData();
@@ -449,6 +503,9 @@ async function deleteLinkedRows(db: SQLiteDatabase, affected: { bills: Set<strin
 }
 
 async function removeRow(db: SQLiteDatabase, id: string) {
+  if (/^(borrow|repay|pf)-/.test(id) || await db.getFirstAsync('SELECT 1 FROM transactions WHERE id=? AND split_id IS NOT NULL',[id])) {
+    throw new Error('Manage this entry from its original screen.');
+  }
   const paying = await db.getFirstAsync<{ recurring_id: string; date: number; recurring_due: number | null }>('SELECT recurring_id, date, recurring_due FROM transactions WHERE id = ? AND recurring_id IS NOT NULL', [id]);
   // A money-reminder row: keep the reminder in step (lent-out row gone = just a note; money-back row gone = due again).
   const lend = await db.getFirstAsync<{ lending_id: string; amount: number; account_id: string | null }>(
@@ -460,12 +517,18 @@ async function removeRow(db: SQLiteDatabase, id: string) {
     else await db.runAsync('UPDATE lendings SET returned = MAX(0, returned - ?), settled_at = NULL WHERE id = ?', [lend.amount, lend.lending_id]);
   }
   await db.runAsync('DELETE FROM transactions WHERE id = ?', [id]);
+  // a card purchase converted to EMI: its plan and the EMI interest / fee entries go with it
+  const plan = await db.getFirstAsync<{ id: string }>('SELECT id FROM card_emis WHERE txn_id = ?', [id]);
+  if (plan) {
+    await db.runAsync("DELETE FROM transactions WHERE id LIKE 'cemi-' || ? || '-%'", [plan.id]);
+    await db.runAsync('DELETE FROM card_emis WHERE id = ?', [plan.id]);
+  }
   // a pocket-savings entry added to the main balance: the entry goes too
   if (id.startsWith('pocket-')) await db.runAsync('DELETE FROM pocket WHERE id = ?', [id.slice('pocket-'.length)]);
   // its bills / receipts (the files are removed by the next pruneAttachments sweep)
   await db.runAsync('DELETE FROM attachments WHERE txn_id = ?', [id]);
   // Rows from a Google Sheet / an auto-added bill: remember, so a later sync or bill run does not add them back.
-  if (id.startsWith('sheet-') || id.startsWith('rec-')) await db.runAsync('INSERT OR REPLACE INTO sync_tombstones (id, at) VALUES (?, ?)', [id, Date.now()]);
+  if (id.startsWith('sheet-') || id.startsWith('rec-') || id.startsWith('cemi-')) await db.runAsync('INSERT OR REPLACE INTO sync_tombstones (id, at) VALUES (?, ?)', [id, Date.now()]);
   // The SMS that created it should not be imported again on the next scan.
   await db.runAsync("UPDATE sms_messages SET status = 'dismissed', txn_id = NULL WHERE txn_id = ?", [id]);
   if (paying?.recurring_due != null) {
@@ -478,7 +541,7 @@ async function removeRow(db: SQLiteDatabase, id: string) {
  * The payment of a bill / EMI was deleted, so it is due again. EMI: one EMI fewer paid and the next EMI is the first
  * unpaid one (a closed loan opens again). Bill: back one period, when this was its latest payment.
  */
-async function unpayBill(db: SQLiteDatabase, billId: string, paidAt: number, due: number | null): Promise<string | null> {
+export async function unpayBill(db: SQLiteDatabase, billId: string, paidAt: number, due: number | null): Promise<string | null> {
   const r = await db.getFirstAsync<Recurring>('SELECT * FROM recurring WHERE id = ?', [billId]);
   if (!r) return null;
   if (r.kind === 'emi' && r.tenure_months) {
@@ -519,9 +582,11 @@ export async function findSmsMatches(
   m: { type: TxnType; amount: number; date: number; account_id?: string | null },
 ): Promise<Transaction[]> {
   const acc = m.account_id ?? null;
-  return db.getAllAsync<Transaction>(
+  const rows = await db.getAllAsync<Transaction>(
     `SELECT * FROM transactions
      WHERE sms_hash IS NULL AND source != 'sms' AND ABS(amount - ?) < 0.005
+       -- a split purchase's rows (my share, friends' shares) are matched only by the full bill, below
+       AND split_id IS NULL
        AND (type = ?
          OR (? = 'expense' AND type = 'transfer' AND lending_id IS NOT NULL AND account_id IS NOT NULL)
          OR (? = 'income' AND type = 'transfer' AND lending_id IS NOT NULL AND account_id IS NULL))
@@ -532,6 +597,15 @@ export async function findSmsMatches(
      ORDER BY ABS(date - ?) LIMIT 5`,
     [Math.abs(m.amount), m.type, m.type, m.type, m.date - SMS_MATCH_WINDOW_MS, m.date + SMS_MATCH_WINDOW_MS, acc, acc, acc, m.date],
   );
+  if (m.type !== 'expense' || !acc) return rows;
+  // a purchase split with friends: the bank / card SMS is the full bill (my share + their shares), on the same account
+  const splits = await db.getAllAsync<Transaction>(
+    `SELECT * FROM transactions t WHERE t.split_id = t.id AND t.sms_hash IS NULL AND t.account_id = ? AND t.date BETWEEN ? AND ?
+       AND ABS((SELECT SUM(x.amount) FROM transactions x WHERE x.split_id = t.id) - ?) < 0.005
+     ORDER BY ABS(t.date - ?) LIMIT 5`,
+    [acc, m.date - SMS_MATCH_WINDOW_MS, m.date + SMS_MATCH_WINDOW_MS, Math.abs(m.amount), m.date],
+  );
+  return [...rows, ...splits].slice(0, 5);
 }
 
 /**
@@ -577,7 +651,7 @@ export async function findSmsTwins(db: SQLiteDatabase, m: { type: TxnType; amoun
 export async function duplicateTxn(db: SQLiteDatabase, id: string) {
   const t = await getTxn(db, id);
   if (!t) return;
-  if (t.recurring_id || t.lending_id || t.id.startsWith('pocket-')) return;
+  if (t.recurring_id || t.lending_id || t.split_id || /^(borrow|repay|pf|pocket)-/.test(t.id)) return;
   await saveTxn(db, { ...t, id: undefined, date: Date.now(), source: 'manual', sms_hash: null, cash_review_mode: null });
 }
 
@@ -748,6 +822,10 @@ export async function saveRecurring(db: SQLiteDatabase, r: Partial<Recurring> & 
       r.down_payment ?? null,
     ],
   );
+  // the lender's SMS sender / loan number (undefined = keep)
+  if (r.sms_sender !== undefined || r.sms_ref !== undefined) {
+    await db.runAsync('UPDATE recurring SET sms_sender = ?, sms_ref = ? WHERE id = ?', [r.sms_sender?.trim().toUpperCase() || null, r.sms_ref?.replace(/[^0-9A-Za-z]/g, '').slice(-8) || null, id]);
+  }
   if (!silent) bumpData();
   return id;
 }
@@ -926,7 +1004,8 @@ export async function recategorizeMerchant(db: SQLiteDatabase, merchant: string,
 /* Backup / restore                                                     */
 /* ------------------------------------------------------------------ */
 
-const BACKUP_TABLES = ['accounts', 'categories', 'transactions', 'budgets', 'recurring', 'merchant_rules', 'goals', 'lendings', 'pocket', 'sync_tombstones', 'card_events', 'settings'] as const;
+const EXTRA_TABLES = ['card_users', 'borrows', 'borrow_payments', 'pf_entries', 'account_groups', 'card_emis', 'people', 'person_aliases', 'account_aliases', 'txn_moves'] as const;
+const BACKUP_TABLES = ['accounts', 'categories', 'transactions', 'budgets', 'recurring', 'merchant_rules', 'goals', 'lendings', 'pocket', 'sync_tombstones', 'card_events', ...EXTRA_TABLES, 'settings'] as const;
 
 /** Settings that belong to this phone / login, never taken from (or put in) a backup. */
 const DEVICE_SETTINGS = ['localOwnerId', 'authUser', 'authSkipped', 'driveLastBackup', 'driveSeenModified', 'driveAskedFor', 'smsLastScan', 'reminderNotificationId', 'appLock', 'sheetLastSync', 'sheetLastStatus', 'sheetLastOk'];
@@ -949,7 +1028,7 @@ async function validateBackup(db: SQLiteDatabase, data: Record<string, BackupRow
   const legacy = ['goals', 'lendings', 'pocket', 'sync_tombstones', 'sms_messages'];
   const ids = new Map<string, Set<string>>();
   for (const table of [...BACKUP_TABLES, 'sms_messages']) {
-    if (table === 'card_events' && !(table in data)) continue;
+    if ((table === 'card_events' || EXTRA_TABLES.some(t => t === table)) && !(table in data)) continue;
     if (version === 1 && legacy.includes(table) && !(table in data)) continue;
     const rows = data[table];
     if (!Array.isArray(rows)) throw new Error(`Missing backup table: ${table}`);
@@ -957,7 +1036,9 @@ async function validateBackup(db: SQLiteDatabase, data: Record<string, BackupRow
     const seen = new Set<string>();
     ids.set(table, seen);
     for (const row of rows) {
-      const key = row?.[table === 'settings' ? 'key' : 'id'];
+      // tables without an id: settings (key), SMS account numbers (tail), a person's SMS names (person + name)
+      const key = table === 'settings' ? row?.key : table === 'account_aliases' ? row?.tail
+        : table === 'person_aliases' ? (typeof row?.person_id === 'string' && typeof row?.alias === 'string' ? row.person_id + ' ' + row.alias : undefined) : row?.id;
       if (typeof key !== 'string' || !key.trim() || seen.has(key)) throw new Error(`Invalid or duplicate key in ${table}`);
       seen.add(key);
       for (const c of columns) {
@@ -975,13 +1056,15 @@ async function validateBackup(db: SQLiteDatabase, data: Record<string, BackupRow
       if (table === 'sms_messages' && row.parsed != null) JSON.parse(String(row.parsed));
     }
   }
-  const links: Record<string,string> = { account_id:'accounts', to_account_id:'accounts', category_id:'categories', parent_id:'categories', lending_id:'lendings', recurring_id:'recurring' };
+  const links: Record<string,string> = { account_id:'accounts', to_account_id:'accounts', category_id:'categories', parent_id:'categories', lending_id:'lendings', recurring_id:'recurring',
+    shared_limit_id:'accounts', card_user_id:'card_users', borrow_id:'borrows', split_id:'transactions', group_id:'account_groups', person_id:'people', txn_id:'transactions' };
   for (const table of BACKUP_TABLES) {
     for (const row of data[table] ?? []) {
       for (const [field,target] of Object.entries(links)) {
         if (row[field] != null && !ids.get(target)?.has(String(row[field]))) throw new Error(`Broken ${table}.${field} link`);
       }
       if (table === 'pocket' && row.account_id && !ids.get('transactions')?.has('pocket-' + row.id)) throw new Error('Missing pocket transaction');
+      if ((table === 'borrows' || table === 'borrow_payments' || table === 'pf_entries') && row.account_id && !ids.get('transactions')?.has(String(row.id))) throw new Error('Missing linked account movement');
     }
   }
 }
@@ -1048,7 +1131,7 @@ export async function wipeAll(db: SQLiteDatabase) {
     await db.execAsync('DELETE FROM pocket WHERE account_id IS NOT NULL');
     // Keep the savings history editable after its reminders are cleared.
     await db.execAsync("UPDATE pocket SET id = 'saved-' || id WHERE id GLOB 'pl-*'");
-    for (const t of ['transactions', 'attachments', 'budgets', 'recurring', 'sms_messages', 'merchant_rules', 'lendings', 'card_events', 'notifications']) await db.runAsync(`DELETE FROM ${t}`);
+    for (const t of ['transactions', 'attachments', 'budgets', 'recurring', 'sms_messages', 'merchant_rules', 'lendings', 'card_events', 'notifications', 'borrows','borrow_payments','pf_entries','card_emis','txn_moves']) await db.runAsync(`DELETE FROM ${t}`);
   });
   bumpData();
 }
@@ -1136,10 +1219,10 @@ export async function savePocket(db: SQLiteDatabase, p: PocketInput): Promise<st
       // in the main balance: an income (got) / expense (took out) on that account, shown in Activity and reports
       await db.runAsync(
         `INSERT INTO transactions (id, type, amount, category_id, account_id, to_account_id, date, note, merchant, payment_mode, source, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, 'cash', 'manual', ?, ?)
+         VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, CASE (SELECT type FROM accounts WHERE id=?) WHEN 'cash' THEN 'cash' WHEN 'card' THEN 'card' ELSE 'other' END, 'manual', ?, ?)
          ON CONFLICT(id) DO UPDATE SET type=excluded.type, amount=excluded.amount, category_id=CASE WHEN transactions.type=excluded.type THEN COALESCE(transactions.category_id, excluded.category_id) ELSE excluded.category_id END,
-           account_id=excluded.account_id, date=excluded.date, note=excluded.note, merchant=excluded.merchant, updated_at=excluded.updated_at`,
-        [txnId, p.kind === 'in' ? 'income' : 'expense', amount, cat?.id ?? null, account, p.date, note ?? 'Pocket savings', person, now, now],
+           account_id=excluded.account_id, payment_mode=excluded.payment_mode, date=excluded.date, note=excluded.note, merchant=excluded.merchant, updated_at=excluded.updated_at`,
+        [txnId, p.kind === 'in' ? 'income' : 'expense', amount, cat?.id ?? null, account, p.date, note ?? 'Pocket savings', person, account, now, now],
       );
     } else await db.runAsync('DELETE FROM transactions WHERE id = ?', [txnId]);
   });
@@ -1257,6 +1340,7 @@ export async function saveLending(db: SQLiteDatabase, l: LendingInput): Promise<
   if (isPocketLoan(id) && l.account_id) throw new Error('This loan came from Pocket.');
   const now = Date.now();
   const prev = l.id ? await getLending(db, l.id) : null;
+  if (prev?.split_id) throw new Error('Manage the original purchase in Split with friends.');
   const returned = prev?.returned ?? 0;
   const amount = Math.max(roundMoney(Math.abs(l.amount)), returned);
   const settled = returned >= amount - 0.005 && returned > 0;
@@ -1435,7 +1519,8 @@ export async function repaymentCandidates(db: SQLiteDatabase, skip: string[] = [
   for (const l of open) {
     for (const x of incomes) {
       if (skip.includes(`${l.id}:${x.id}`)) continue;
-      if (pickLending([l], { amount: x.amount, date: x.date, text: `${x.merchant ?? ''} ${x.note ?? ''} ${x.sms_body ?? ''}` })) {
+      // a suggestion you confirm: the plain rule, also for a split share (a part payment, a late one)
+      if (pickLending([l], { amount: x.amount, date: x.date, text: `${x.merchant ?? ''} ${x.note ?? ''} ${x.sms_body ?? ''}` }, { loose: true })) {
         out.push({ lending_id: l.id, txn: x });
       }
     }
@@ -1464,6 +1549,8 @@ export async function applySmsRepayments(db: SQLiteDatabase, skip: string[] = []
     if (used.has(c.txn.id)) continue;
     const l = await getLending(db, c.lending_id);
     if (!l || l.settled_at || c.txn.amount > l.amount - l.returned + 0.005) continue;
+    // moved by itself only when it is surely this one (a split share: its exact share, soon after the purchase)
+    if (!pickLending([l], { amount: c.txn.amount, date: c.txn.date, text: `${c.txn.merchant ?? ''} ${c.txn.note ?? ''} ${(c.txn as { sms_body?: string | null }).sms_body ?? ''}` })) continue;
     const r = await receiveLendingTxn(db, l.id, c.txn.amount, c.txn.account_id, c.txn.date, { fromTxnId: c.txn.id });
     used.add(c.txn.id);
     if (r.txnId) done.push({ id: r.txnId, lendingId: l.id, amount: c.txn.amount, person: l.person, left: r.left });
@@ -1587,6 +1674,7 @@ export async function pruneAttachments(db: SQLiteDatabase): Promise<Set<string>>
 
 /** Deletes the reminder and its transfer rows: balances go back to as if it never happened. */
 export async function deleteLending(db: SQLiteDatabase, id: string): Promise<{ kept: number; incomeIds: string[] }> {
+  if ((await getLending(db,id))?.split_id) throw new Error('Manage the original purchase in Split with friends.');
   // Entries from a bank SMS really moved money: they stay as a plain expense / income (else the balance stops
   // matching the bank). Entries typed by hand go, as if the reminder never happened.
   const bank = await db.getAllAsync<Transaction>('SELECT * FROM transactions WHERE lending_id = ? AND sms_hash IS NOT NULL', [id]);
@@ -1720,7 +1808,8 @@ export async function linkLendRowToSms(db: SQLiteDatabase, row: Transaction, sms
 /** Totals for the Home card: money still out with people, and how many reminders are due. */
 export async function lendingSummary(db: SQLiteDatabase, now = Date.now()) {
   const r = await db.getFirstAsync<{ due: number | null; people: number; overdue: number | null }>(
-    'SELECT SUM(amount - returned) due, COUNT(*) people, SUM(CASE WHEN remind_at IS NOT NULL AND remind_at <= ? THEN 1 ELSE 0 END) overdue FROM lendings WHERE settled_at IS NULL',
+    // people = different names (a card given to Anna makes one reminder per spend, still one person)
+    'SELECT SUM(amount - returned) due, COUNT(DISTINCT lower(trim(person))) people, SUM(CASE WHEN remind_at IS NOT NULL AND remind_at <= ? THEN 1 ELSE 0 END) overdue FROM lendings WHERE settled_at IS NULL',
     [now],
   );
   return { due: roundMoney(r?.due ?? 0), people: r?.people ?? 0, overdue: r?.overdue ?? 0 };
@@ -1736,7 +1825,7 @@ export async function lendingSummary(db: SQLiteDatabase, now = Date.now()) {
  */
 export async function resetAll(db: SQLiteDatabase) {
   await write(db, async () => {
-    for (const t of ['transactions', 'attachments', 'budgets', 'recurring', 'sms_messages', 'merchant_rules', 'goals', 'lendings', 'pocket', 'notifications', 'sync_tombstones', 'accounts', 'categories', 'settings'])
+    for (const t of ['transactions', 'attachments', 'budgets', 'recurring', 'sms_messages', 'merchant_rules', 'goals', 'lendings', 'pocket', 'notifications', 'sync_tombstones', ...EXTRA_TABLES, 'accounts', 'categories', 'settings'])
       await db.runAsync(`DELETE FROM ${t}`);
     await seedDefaults(db);
     await seedSubcategories(db);
