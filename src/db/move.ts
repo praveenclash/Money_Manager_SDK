@@ -265,8 +265,8 @@ export async function moneyBackFromPerson(db: SQLiteDatabase, id: string, person
  * Who the spends of this entry belong to when not you: an add-on cardholder who pays you back, else the person the
  * card is given to (Accounts → card → Used by). Null = your own money.
  */
-export async function cardSpender(db: SQLiteDatabase, t: Pick<Transaction, 'account_id' | 'card_user_id'>) {
-  if (!t.account_id) return null;
+export async function cardSpender(db: SQLiteDatabase, t: Pick<Transaction, 'account_id' | 'card_user_id' | 'card_self'>) {
+  if (!t.account_id || t.card_self) return null;
   if (t.card_user_id) {
     const u = await db.getFirstAsync<{ person: string; pays_back: number }>('SELECT person, pays_back FROM card_users WHERE id = ?', [t.card_user_id]);
     if (u?.pays_back && u.person.trim()) return u.person.trim();
@@ -287,9 +287,10 @@ export async function afterAdd(db: SQLiteDatabase, id: string, text = ''): Promi
   const t = await getTxn(db, id);
   if (!t || owned(t) || !t.account_id || (t.type !== 'income' && t.type !== 'expense')) return { id, kind: null };
   if (await db.getFirstAsync('SELECT 1 FROM sync_tombstones WHERE id = ?', ['keep-' + id])) return { id, kind: null };
+  if (await db.getFirstAsync('SELECT 1 FROM card_emis WHERE txn_id=?', [id])) return { id, kind: null };
   const person = await cardSpender(db, t);
   if (person && t.type === 'expense') {
-    const lid = await moveToLent(db, id, { person, note: t.merchant?.trim() || t.note });
+    const lid = await moveToLent(db, id, { person, note: t.note?.trim() || t.merchant?.trim() });
     return { id: 'lend-' + lid, kind: 'lent', person };
   }
   if (t.type === 'income') {

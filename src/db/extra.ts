@@ -243,6 +243,12 @@ export type PFEntry = Payment & {kind:PFKind;note:string|null};
 export function listPF(db: SQLiteDatabase) {
   return db.getAllAsync<PFEntry>('SELECT * FROM pf_entries ORDER BY date DESC,rowid DESC');
 }
+async function checkOpeningDate(db: SQLiteDatabase, date: number) {
+  const start = new Date(date).setHours(0, 0, 0, 0);
+  if (await db.getFirstAsync("SELECT 1 FROM pf_entries WHERE kind<>'opening' AND date<?", [start])) {
+    throw new Error('The opening balance must be on the same day as or before the other entries.');
+  }
+}
 export async function checkPF(db: SQLiteDatabase) {
   const rows = await listPF(db);
   let balance = 0;
@@ -259,6 +265,7 @@ export async function savePF(db: SQLiteDatabase,entry: Omit<PFEntry,'id'>,sms: S
   if (!['opening','employee','employer','interest','withdrawal'].includes(entry.kind)) throw new Error('Choose a PF entry type.');
   if (entry.account_id && !['employee','withdrawal'].includes(entry.kind)) throw new Error('Only contributions and withdrawals can move account money.');
   await write(db,async () => {
+    if (entry.kind === 'opening') await checkOpeningDate(db, entry.date);
     if (entry.kind === 'opening' && await db.getFirstAsync("SELECT 1 FROM pf_entries WHERE kind='opening'")) throw new Error('An opening balance already exists.');
     await db.runAsync('INSERT INTO pf_entries(id,kind,amount,date,account_id,note) VALUES (?,?,?,?,?,?)',
       [id,entry.kind,amount,entry.date,entry.account_id,entry.note?.trim() || null]);
@@ -290,7 +297,7 @@ export async function updatePF(db: SQLiteDatabase, id: string, v: { amount: numb
     if (!e) throw new Error('Entry no longer exists.');
     const move = e.account_id ? await db.getFirstAsync<{ sms_hash: string | null }>('SELECT sms_hash FROM transactions WHERE id=?', [id]) : null;
     if (move?.sms_hash && (Math.abs(amount - e.amount) > 0.005 || v.date !== e.date)) throw new Error('This entry is a bank SMS: only the note can change.');
-    if (e.kind === 'opening' && await db.getFirstAsync("SELECT 1 FROM pf_entries WHERE kind<>'opening' AND date<?", [v.date])) throw new Error('The opening balance must be dated before the other entries.');
+    if (e.kind === 'opening' && v.date !== e.date) await checkOpeningDate(db, v.date);
     await db.runAsync('UPDATE pf_entries SET amount=?, date=?, note=? WHERE id=?', [amount, v.date, v.note?.trim() || null, id]);
     if (move) await db.runAsync('UPDATE transactions SET amount=?, date=?, note=?, updated_at=? WHERE id=?', [amount, v.date, v.note?.trim() || null, Date.now(), id]);
     await checkPF(db);

@@ -125,7 +125,7 @@ export async function transactionTable(db: SQLiteDatabase, filter: TxnFilter = {
       t.to_account_name ?? '',
       t.merchant ?? '',
       t.note ?? '',
-      paymentModeLabel(t.payment_mode),
+      paymentModeLabel(t.lending_id && (t.account_type === 'cash' || t.to_account_type === 'cash') ? 'cash' : t.payment_mode),
       t.source,
       t.id,
       t.lending_id ? (t.id === 'lend-' + t.lending_id ? 'Lent' : 'Repaid') : '',

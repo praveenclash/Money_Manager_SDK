@@ -112,7 +112,7 @@ test('v17 manual Cash expense is repaired once on startup, including reports and
   await db.execAsync('PRAGMA user_version = 17');
   await migrateDb(db);
   await migrateDb(db);
-  assert.equal((await db.getFirstAsync('PRAGMA user_version')).user_version, 25);
+  assert.equal((await db.getFirstAsync('PRAGMA user_version')).user_version, 27);
   assert.deepEqual(await R.getTxn(db, id), { ...original, payment_mode: 'cash', cash_review_mode: 'upi' });
   assert.deepEqual(await R.listAccounts(db), balances);
   assert.equal(balances.find(a => a.id === cash).balance, 880);
@@ -941,7 +941,7 @@ test('F37 restart a v1 upgrade after a partial column addition', async () => {
   await db.execAsync('PRAGMA user_version=1; ALTER TABLE accounts ADD COLUMN sort INTEGER NOT NULL DEFAULT 0;');
   await migrateDb(db);
   await migrateDb(db);
-  assert.equal((await db.getFirstAsync('PRAGMA user_version')).user_version, 25);
+  assert.equal((await db.getFirstAsync('PRAGMA user_version')).user_version, 27);
 });
 
 test('F38 and F39 guard withdrawal and show full notification scope', async () => {
@@ -1705,4 +1705,153 @@ test('Donut callout labels: beside their slice, never overlap, lines stay outsid
       }
     }
   }
+});
+
+test('Account allocation survives spend, shortfall, group change and restore without moving money', async () => {
+  const db = await fresh();
+  const G = await import('../src/db/groups.ts');
+  const id = await R.saveAccount(db, { type: 'bank', name: 'Salary', opening_balance: 10000 });
+  const get = async (d = db) => (await R.listAccounts(d)).find(a => a.id === id);
+  const group = await G.saveGroup(db, { name: 'Home', color: '#2563EB' });
+  await G.setGroupAccounts(db, group, [id]);
+  await assert.rejects(G.reserveSavings(db, id, 10001, 10000));
+  await G.reserveSavings(db, id, 4000, 10000);
+  assert.deepEqual(G.allocation(await get()), { expenses: 6000, savings: 4000, shortfall: 0 });
+  assert.equal((await R.listTxns(db)).length, 0);
+  await R.saveTxn(db, { type: 'expense', amount: 500.25, account_id: id, date: now });
+  await assert.rejects(G.reserveSavings(db, id, 5000, 10000));
+  assert.equal(G.allocation(await get()).expenses, 5499.75);
+  await G.setAccountGroup(db, id, null);
+  const next = await fresh();
+  await restoreBackup(next, await R.exportAll(db));
+  assert.equal((await get(next)).savings_paise, 400000);
+  await R.saveTxn(db, { type: 'expense', amount: 6000, account_id: id, date: now });
+  assert.deepEqual(G.allocation(await get()), { expenses: 0, savings: 3499.75, shortfall: 500.25 });
+  await G.reserveSavings(db, id, 0, 3499.75);
+  assert.equal(G.allocation(await get()).expenses, 3499.75);
+});
+
+test('Hiding a linked card retains its outstanding in the shared limit', async () => {
+  const db = await fresh();
+  const id = await R.saveAccount(db, { name: 'Main', type: 'card', bank: 'SBI', credit_limit: 100000, opening_balance: -1500 });
+  const linked = await R.saveAccount(db, { name: 'Gold', type: 'card', bank: 'SBI', shared_limit_id: id, opening_balance: -30000 });
+  await R.setAccountArchived(db, linked, true);
+  assert.deepEqual((await loadCards(db)).map(c => c.available), [68500]);
+  await R.setAccountArchived(db, linked, false);
+  assert.deepEqual((await loadCards(db)).map(c => c.available), [68500, 68500]);
+});
+
+test('Cash lending and repayments agree in the export and PF notes stay editable', async () => {
+  const db = await fresh();
+  const cash = (await R.listAccounts(db))[0].id;
+  const id = await R.saveLending(db, { amount: 750, person: 'Arun', account_id: cash, lent_on: now, remind_at: null });
+  await R.receiveLending(db, id, 750, cash);
+  assert.deepEqual((await C.transactionTable(db)).slice(1).map(row => row[9]), ['Cash', 'Cash']);
+  const X = await import('../src/db/extra.ts');
+  const date = new Date().setHours(0, 0, 0, 0);
+  await X.savePF(db, { kind: 'employee', amount: 2000, date, account_id: null });
+  const opening = await X.savePF(db, { kind: 'opening', amount: 25000, date: date + 1, account_id: null });
+  await X.updatePF(db, opening, { amount: 25000, date: date + 1, note: 'Updated' });
+  assert.equal((await X.listPF(db)).find(r => r.id === opening).note, 'Updated');
+});
+
+test('Salary split uses one deposit, rejects overbooking and cannot post or link twice', async () => {
+  const db = await fresh();
+  const P = await import('../src/db/salary.ts');
+  const account_id = await account(db);
+  const income = await R.saveTxn(db, {type:'income', amount:23000, account_id, date:now, merchant:'Salary'});
+  const requests = await Promise.allSettled([1,2].map(() => P.planSalary(db,income,'Bike loan',7000)));
+  assert.equal(requests.filter(x => x.status === 'fulfilled').length,1);
+  const loan = (await P.salaryParts(db,income))[0].id;
+  const rent = await P.planSalary(db,income,'Rent',8000);
+  const savings = await P.planSalary(db,income,'Savings',5000);
+  await P.planSalary(db,income,'Food',3000);
+  await assert.rejects(P.planSalary(db,income,'Extra',0.01));
+  await assert.rejects(P.planSalary(db,income,'Rent',8001,rent));
+  assert.equal((await R.listTxns(db)).length,1);
+  const payment = await R.saveTxn(db,{type:'expense',account_id,amount:7000,date:now,merchant:'Bike loan'});
+  await assert.rejects(P.changeSalaryPart(db,rent,'link',payment));
+  const links = await Promise.allSettled([1,2].map(() => P.changeSalaryPart(db,loan,'link',payment)));
+  assert.equal(links.filter(x=>x.status==='fulfilled').length,1);
+  await P.changeSalaryPart(db,savings,'reserve');
+  const row = (await P.salaries(db))[0];
+  assert.deepEqual([row.planned,row.completed],[2300000,1200000]);
+  assert.equal((await R.listTxns(db)).length,2);
+  assert.equal((await R.listAccounts(db)).find(a=>a.id===account_id).balance,16000);
+  const next = await fresh();
+  await restoreBackup(next,await R.exportAll(db));
+  assert.equal((await P.salaries(next))[0].completed,1200000);
+  await assert.rejects(R.saveTxn(next,{id:income,type:'income',amount:20000,account_id,date:now}));
+  await P.changeSalaryPart(next,loan,'undo');
+  assert.equal((await R.listTxns(next)).length,2);
+  await P.changeSalaryPart(next,loan,'link',payment);
+  await R.deleteTxn(next,payment);
+  assert.equal((await P.salaries(next))[0].completed,500000);
+  await R.deleteTxn(next,income);
+  assert.deepEqual(await P.salaryParts(next,income),[]);
+});
+
+test('A real loan repayment can complete only one salary plan, never a wrong account or future payment', async () => {
+  const db = await fresh();
+  const P = await import('../src/db/salary.ts');
+  const X = await import('../src/db/extra.ts');
+  const account_id = await account(db);
+  const cash = (await R.listAccounts(db)).find(a=>a.type==='cash').id;
+  const income = await R.saveTxn(db,{type:'income',amount:23000,account_id,date:now});
+  const id = await P.planSalary(db,income,'Loan',5000);
+  const second = await P.planSalary(db,income,'Rent',5000);
+  const borrow = await X.saveBorrow(db,{amount:5000,person:'Raj',account_id,date:now-86400000});
+  await X.repayBorrow(db,borrow,5000,account_id,now);
+  await R.saveTxn(db,{type:'expense',amount:5000,account_id:cash,date:now});
+  await R.saveTxn(db,{type:'expense',amount:5000,account_id,date:now+86400000});
+  const matches = await P.salaryPayments(db,id);
+  assert.equal(matches.length,1);
+  await P.changeSalaryPart(db,id,'link',matches[0].id);
+  await assert.rejects(P.changeSalaryPart(db,second,'link',matches[0].id));
+  assert.equal((await X.listBorrows(db))[0].returned,5000);
+});
+
+test('Explicit Me overrides the assigned owner and a repayable EMI retains one card debit', async () => {
+  const db = await fresh();
+  const M = await import('../src/db/move.ts');
+  const U = await import('../src/db/cardUsers.ts');
+  const E = await import('../src/lib/cardEmi.ts');
+  const account_id = await R.saveAccount(db,{name:'Gold',type:'card',used_by:'Anna',credit_limit:50000});
+  const card_user_id = await U.saveCardUser(db,{account_id,nickname:'Family',person:'Ravi',pays_back:1});
+  const base = {account_id,type:'expense',date:now,payment_mode:'card'};
+  const own = await R.saveTxn(db,{...base,amount:650,card_self:1});
+  assert.equal((await M.afterAdd(db,own)).kind,null);
+  const id = await R.saveTxn(db,{...base,amount:12000,card_user_id,tags:'office',note:'Laptop',coupon_discount:500,coupon_name:'Sale'});
+  const moved = await M.afterAdd(db,id);
+  const t = await R.getTxn(db,moved.id);
+  assert.deepEqual([moved.person,t.payment_mode,t.tags,t.note,t.card_user_id,t.coupon_discount],['Ravi','card','office','Laptop',card_user_id,500]);
+  await E.convertToEmi(db,{txnId:t.id,months:6,rate:0,fee:0,gst:false,firstDue:now+86400000});
+  assert.equal((await loadCards(db))[0].liability,12650);
+  assert.equal((await R.listLendings(db))[0].amount,12000);
+  await assert.rejects(R.deleteLending(db,t.lending_id),/Undo the card EMI/);
+  const next = await fresh();
+  await restoreBackup(next,await R.exportAll(db));
+  assert.equal((await loadCards(next))[0].liability,12650);
+});
+
+test('Record salary expense posts once, rejects stale edits and reuses an existing debit after reopen', async () => {
+  const db = await fresh();
+  const P = await import('../src/db/salary.ts');
+  const account_id = (await R.listAccounts(db))[0].id;
+  const category = (await R.listCategories(db, 'expense'))[0].id;
+  const income = await R.saveTxn(db,{type:'income',amount:23000,account_id,date:now});
+  const id = await P.planSalary(db,income,'Rent',8000);
+  const item = (await P.salaryParts(db,income))[0];
+  await assert.rejects(P.recordSalaryExpense(db,item,'unknown','cash'));
+  await assert.rejects(P.recordSalaryExpense(db,{...item,paise:400000},category,'cash'));
+  const results = await Promise.allSettled([1,2].map(()=>P.recordSalaryExpense(db,item,category,'upi')));
+  assert.equal(results.filter(r => r.status === 'fulfilled').length,1);
+  const [expense] = await R.listTxns(db,{type:'expense'});
+  assert.deepEqual([expense.amount,expense.payment_mode,expense.note],[8000,'cash','Rent']);
+  assert.equal((await P.salaries(db))[0].completed,800000);
+  await P.changeSalaryPart(db,id,'undo');
+  await assert.rejects(P.recordSalaryExpense(db,item,category,'cash'),/matching payment/);
+  await P.changeSalaryPart(db,id,'link',expense.id);
+  assert.equal((await R.listAccounts(db))[0].balance,15000);
+  assert.equal((await R.listTxns(db)).length,2);
 });

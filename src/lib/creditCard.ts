@@ -201,7 +201,7 @@ export function cardLedger(card: Account, rows: Row[], events: CardEvent[], now:
 export type CardLedger = ReturnType<typeof cardLedger>;
 
 export async function loadCards(db: SQLiteDatabase, now = Date.now()) {
-  const cards = await db.getAllAsync<Account>("SELECT * FROM accounts WHERE type='card' AND archived=0 ORDER BY sort, created_at");
+  const cards = await db.getAllAsync<Account>("SELECT * FROM accounts WHERE type='card' AND (archived=0 OR shared_limit_id IS NOT NULL) ORDER BY sort, created_at");
   const ledgers = await Promise.all(cards.map(async card => {
     const rows = await db.getAllAsync<Row>(
       `SELECT t.id,t.date,t.type,t.account_id,t.to_account_id,t.amount,t.merchant,t.note,b.name bank_destination,
@@ -227,11 +227,11 @@ export async function loadCards(db: SQLiteDatabase, now = Date.now()) {
     for (const m of members) {
       m.sharedLimit = limit;
       m.sharedUsed = money(used);
-      m.sharedNames = members.map(x => x.card.name);
+      m.sharedNames = members.map(x => x.card.name + (x.card.archived ? ' (hidden)' : ''));
       m.available = money(cents(limit) - used + cents(m.advance));
     }
   }
-  return ledgers;
+  return ledgers.filter(l => !l.card.archived);
 }
 
 /** The latest statement close on or before `now` (the end of that statement day). */

@@ -4,7 +4,8 @@ import { router } from 'expo-router';
 import { useSQLiteContext } from 'expo-sqlite';
 import { useTheme } from '@/theme';
 import { useDbQuery } from '@/hooks/useDbQuery';
-import { deleteGroup, groupTotals, listGroups, saveGroup, setAccountGroup, setGroupAccounts, type AccountGroup } from '@/db/groups';
+import { parseLimit } from '@/lib/creditCard';
+import { allocation, reserveSavings, deleteGroup, groupTotals, listGroups, saveGroup, setAccountGroup, setGroupAccounts, type AccountGroup } from '@/db/groups';
 import type { AccountWithBalance } from '@/db/types';
 import { Button, Card, Chip, ChipRow, Icon, Input, Sheet, T, toast } from '@/components/ui';
 import { ColorDots, useMoney } from '@/components/finance';
@@ -93,16 +94,80 @@ function MembersSheet({ group, groups, accounts, onClose }: { group: AccountGrou
   );
 }
 
-/**
- * Accounts screen: groups with their totals as chips (All / each group / + Group). Picking one shows only its accounts;
- * the selected group can be renamed or deleted (its accounts stay, without a group).
- */
-export function AccountGroups({ accounts, selected, onSelect }: { accounts: AccountWithBalance[]; selected: string | null; onSelect: (id: string | null) => void }) {
+export function AccountAllocation({ account }: { account: AccountWithBalance }) {
+  const db = useSQLiteContext();
+  const { fmt } = useMoney();
+  const t = useTheme();
+  const [draft, setDraft] = useState<{ balance: number; field: 'Savings' | 'Expenses'; value: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const { savings, expenses, shortfall } = allocation(account);
+  const balance = Math.max(0, draft?.balance ?? account.balance);
+  const value = draft ? parseLimit(draft.value) : null;
+  const valid = value != null && value <= balance;
+  const rest = valid ? Math.round((balance - value) * 100) / 100 : 0;
+  const amount = (field: 'Savings' | 'Expenses') => draft?.field === field ? draft.value : valid ? String(rest) : '';
+  const save = async () => {
+    if (!draft || !valid || busy) return;
+    setBusy(true);
+    try {
+      await reserveSavings(db, account.id, draft.field === 'Savings' ? value : rest, draft.balance);
+      setDraft(null);
+      toast('Allocation saved');
+    } catch (e) {
+      toast((e as Error).message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return <View style={{ gap: 8 }}>
+    <View style={{ flexDirection: 'row', gap: 12 }}>
+      <View style={{ flex: 1 }}><T v="tiny">For expenses</T><T v="label" fit>{fmt(expenses)}</T></View>
+      <View style={{ flex: 1 }}><T v="tiny">Savings</T><T v="label" fit color={t.primary}>{fmt(savings)}</T></View>
+    </View>
+    {shortfall > 0 && <T v="small" color={t.danger}>Below savings target by {fmt(shortfall)}</T>}
+    <Button small variant="secondary" title="Allocate balance" onPress={() => setDraft({ balance: account.balance, field: 'Savings', value: String((account.savings_paise ?? 0) / 100) })} />
+    <Sheet title="Allocate balance" visible={!!draft} onClose={() => setDraft(null)}>
+      {draft && <>
+        <T v="h2">{account.name} · {fmt(balance)}</T>
+        <T v="small">Enter either amount. The rest goes to the other side.</T>
+        {(['Expenses', 'Savings'] as const).map(field =>
+          <Input key={field} label={field} placeholder={field + ' amount'} keyboardType="decimal-pad"
+            value={amount(field)} onChangeText={value => setDraft({ ...draft, field, value })} />)}
+        {shortfall > 0 && <T v="small">Current target {fmt((account.savings_paise ?? 0) / 100)}. Close to keep this target or enter a lower one.</T>}
+        {!valid && <T color={t.danger}>Enter an amount from zero to {fmt(balance)}.</T>}
+        <T v="small">Savings stays reserved as the balance changes. Spending can still use it. Set savings to zero to clear the target.</T>
+        <Button title="Save allocation" disabled={!valid} loading={busy} onPress={save} />
+      </>}
+    </Sheet>
+  </View>;
+}
+
+function GroupList({ totals }: { totals: ReturnType<typeof groupTotals> }) {
+  const { fmt } = useMoney();
+  return <View style={{ gap: 8 }}>
+    {totals.map(({ group, accounts, total }) => group && (
+      <Pressable key={group.id} accessibilityRole="button" accessibilityLabel={group.name}
+        onPress={() => router.push({ pathname: '/account-group', params: { group: group.id } })}>
+        <Card style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+          <View style={{ backgroundColor: group.color, width: 5, height: 34, borderRadius: 3 }} />
+          <View style={{ flex: 1 }}>
+            <T v="label" numberOfLines={1}>{group.name}</T>
+            <T v="tiny">{accounts.length} account{accounts.length === 1 ? '' : 's'}</T>
+          </View>
+          <T v="label" fit style={{ maxWidth: '44%' }}>{fmt(total)}</T>
+          <Icon name="chevron-right" size={18} color={group.color} />
+        </Card>
+      </Pressable>
+    ))}
+  </View>;
+}
+
+export function AccountGroups({ accounts, selected }: { accounts: AccountWithBalance[]; selected: string | null }) {
   const db = useSQLiteContext();
   const { fmt } = useMoney();
   const [draft, setDraft] = useState<Draft | null>(null);
   const [members, setMembers] = useState<string | null>(null);
-  const { data: groups } = useDbQuery((db) => listGroups(db), [], [] as AccountGroup[]);
+  const { data: groups, loading } = useDbQuery((db) => listGroups(db), [], [] as AccountGroup[]);
   const totals = groupTotals(accounts, groups);
   const current = totals.find((g) => g.group?.id === selected);
 
@@ -114,7 +179,7 @@ export function AccountGroups({ accounts, selected, onSelect }: { accounts: Acco
         style: 'destructive',
         onPress: async () => {
           await deleteGroup(db, g.id);
-          onSelect(null);
+          router.back();
           toast('Group deleted');
         },
       },
@@ -122,29 +187,32 @@ export function AccountGroups({ accounts, selected, onSelect }: { accounts: Acco
 
   return (
     <View style={{ gap: 8 }}>
-      <ChipRow>
-        <Chip label="All" icon="view-list-outline" selected={!selected} onPress={() => onSelect(null)} />
-        {totals
-          .filter((g) => g.group)
-          .map((g) => (
-            <Chip key={g.group!.id} label={`${g.group!.name} · ${fmt(g.total)}`} color={g.group!.color} selected={selected === g.group!.id} onPress={() => onSelect(g.group!.id)} />
-          ))}
-        <Chip label="Group" icon="plus" onPress={() => setDraft({ name: '', color: '#2563EB' })} />
-      </ChipRow>
+      {!selected && <>
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+          <T v="h2">Account groups</T>
+          <Button title="New group" small icon="plus" variant="secondary" onPress={() => setDraft({ name: '', color: '#2563EB' })} />
+        </View>
+        <GroupList totals={totals} />
+      </>}
+      {selected && !current && <T v="small">{loading ? 'Loading group…' : 'Group no longer available.'}</T>}
       {current?.group ? (
-        <Card style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-          <View style={{ width: 10, height: 40, borderRadius: 5, backgroundColor: current.group.color }} />
-          <View style={{ flex: 1, minWidth: 0 }}>
-            <T v="label" numberOfLines={1}>
-              {current.group.name}
-            </T>
-            <T v="small">
-              {current.accounts.length} account{current.accounts.length === 1 ? '' : 's'} · {fmt(current.total)}
-            </T>
+        <Card style={{ gap: 10 }}>
+          <View style={{ flexDirection: 'row', gap: 10 }}>
+            <View style={{ width: 10, height: 40, borderRadius: 5, backgroundColor: current.group.color }} />
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <T v="label" numberOfLines={1}>
+                {current.group.name}
+              </T>
+              <T v="small">
+                {current.accounts.length} account{current.accounts.length === 1 ? '' : 's'} · {fmt(current.total)}
+              </T>
+            </View>
           </View>
-          <Button title="Accounts" icon="playlist-check" small variant="secondary" onPress={() => setMembers(current.group!.id)} />
-          <Button title="" icon="pencil-outline" small variant="secondary" onPress={() => setDraft({ id: current.group!.id, name: current.group!.name, color: current.group!.color })} />
-          <Button title="" icon="delete-outline" small variant="danger" onPress={() => remove(current.group!)} />
+          <View style={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
+            <Button title="Accounts" icon="playlist-check" small variant="secondary" onPress={() => setMembers(current.group!.id)} />
+            <Button title="Edit" icon="pencil-outline" small variant="secondary" onPress={() => setDraft({ id: current.group!.id, name: current.group!.name, color: current.group!.color })} />
+            <Button title="Delete" icon="delete-outline" small variant="danger" onPress={() => remove(current.group!)} />
+          </View>
         </Card>
       ) : null}
       {selected && current && !current.accounts.length ? (
@@ -154,9 +222,7 @@ export function AccountGroups({ accounts, selected, onSelect }: { accounts: Acco
         draft={draft}
         setDraft={setDraft}
         onSaved={(id) => {
-          onSelect(id);
-          // a new group: pick its accounts straight away
-          if (!draft?.id) setMembers(id);
+          if (!draft?.id) router.push({ pathname: '/account-group', params: { group: id } });
         }}
       />
       <MembersSheet group={groups.find((g) => g.id === members) ?? null} groups={groups} accounts={accounts} onClose={() => setMembers(null)} />
@@ -187,20 +253,8 @@ export function GroupPicker({ account }: { account: AccountWithBalance }) {
 
 /** Home: each group's total (only when groups exist); tap opens Accounts on that group. */
 export function GroupTotalsRow({ accounts }: { accounts: AccountWithBalance[] }) {
-  const { fmt } = useMoney();
   const { data: groups } = useDbQuery((db) => listGroups(db), [], [] as AccountGroup[]);
   const totals = groupTotals(accounts, groups).filter((g) => g.group);
   if (!totals.length) return null;
-  return (
-    <ChipRow>
-      {totals.map((g) => (
-        <Chip
-          key={g.group!.id}
-          label={`${g.group!.name} · ${fmt(g.total)}`}
-          color={g.group!.color}
-          onPress={() => router.push({ pathname: '/accounts', params: { group: g.group!.id } })}
-        />
-      ))}
-    </ChipRow>
-  );
+  return <GroupList totals={totals} />;
 }

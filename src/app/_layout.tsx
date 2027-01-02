@@ -182,6 +182,8 @@ function Bootstrap() {
           <Stack.Screen name="sms-senders" options={{ title: 'Sender IDs' }} />
           <Stack.Screen name="budgets" options={{ title: 'Budgets' }} />
           <Stack.Screen name="credit-cards" options={{ title: 'Credit cards' }} />
+          <Stack.Screen name="account-group" options={{ title: 'Account group' }} />
+          <Stack.Screen name="salary" options={{ title: 'Salary split' }} />
           <Stack.Screen name="accounts" options={{ title: 'Accounts' }} />
           <Stack.Screen name="categories" options={{ title: 'Categories' }} />
           <Stack.Screen name="bills" options={({ route }) => {

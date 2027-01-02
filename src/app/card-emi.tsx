@@ -6,9 +6,8 @@ import dayjs from 'dayjs';
 import { useTheme } from '@/theme';
 import { useDbQuery, useNow } from '@/hooks/useDbQuery';
 import { getTxn, listAccounts } from '@/db/repo';
-import { closingAt } from '@/lib/creditCard';
+import { closingAt, parseLimit } from '@/lib/creditCard';
 import { convertToEmi, GST_RATE, planRows } from '@/lib/cardEmi';
-import { evalAmount } from '@/lib/calc';
 import { Button, Card, Chip, ChipRow, EmptyState, Input, Screen, SectionTitle, SwitchRow, T, toast } from '@/components/ui';
 import { DateTimeField, useMoney } from '@/components/finance';
 
@@ -43,7 +42,8 @@ export default function CardEmi() {
 
   if (!data) return <Screen>{null}</Screen>;
   const { buy, card } = data;
-  if (!buy || buy.type !== 'expense' || card?.type !== 'card') {
+  const lent = buy?.type === 'transfer' && buy.lending_id && buy.id === 'lend-' + buy.lending_id && !buy.to_account_id;
+  if (!buy || (buy.type !== 'expense' && !lent) || card?.type !== 'card') {
     return (
       <Screen>
         <EmptyState icon="credit-card-off-outline" title="Not a card purchase" subtitle="Open a purchase made on a credit card and tap Convert to EMI." />
@@ -52,14 +52,19 @@ export default function CardEmi() {
   }
   // normally the first instalment is on the next bill after the purchase / today
   const due = firstDue ?? closingAt(Math.max(now, buy.date), card.statement_day || 7);
-  const r = Math.max(0, Number(rate.replace(/,/g, '')) || 0);
-  const feeAmount = Math.max(0, evalAmount(fee) ?? 0);
+  const parsedRate = /^\d+(?:\.\d+)?$/.test(rate.trim()) ? Number(rate) : NaN;
+  const parsedFee = fee.trim() ? parseLimit(fee) : 0;
+  const invalidRate = !(parsedRate >= 0 && parsedRate <= 60);
+  const invalidFee = parsedFee == null || parsedFee >= buy.amount;
+  const r = invalidRate ? 0 : parsedRate;
+  const feeAmount = invalidFee ? 0 : parsedFee;
   const rows = planRows({ principal: buy.amount, rate: r, months, first_due: due, gst: gst ? 1 : 0 });
   const interest = round2(rows.reduce((n, x) => n + x.interest, 0));
   const tax = round2(rows.reduce((n, x) => n + x.gst, 0) + (gst ? feeAmount * GST_RATE : 0));
   const extra = round2(interest + tax + feeAmount);
 
   const save = async () => {
+    if (invalidRate || invalidFee) return toast('Check interest and fee', 'error');
     setBusy(true);
     try {
       await convertToEmi(db, { txnId: buy.id, months, rate: r, fee: feeAmount, gst, firstDue: due });
@@ -78,7 +83,7 @@ export default function CardEmi() {
         <T v="small">{[card.name, dayjs(buy.date).format('D MMM YYYY')].join(' · ')}</T>
         <T v="label">{buy.merchant || buy.note || 'Card purchase'}</T>
         <T v="h2">{fmt(buy.amount)}</T>
-        <T v="tiny">Stays one expense on its date. The card bills it month by month instead of all at once.</T>
+        <T v="tiny">{lent ? 'The principal stays in Money reminders. Interest, tax and fees are your expenses.' : 'Stays one expense on its date. The card bills it month by month instead of all at once.'}</T>
       </Card>
 
       <Card style={{ gap: 10 }}>
@@ -89,7 +94,7 @@ export default function CardEmi() {
           ))}
         </ChipRow>
         <ChipRow>
-          <Chip label="No-cost EMI" icon="tag-outline" selected={r === 0} onPress={() => setRate('0')} />
+          <Chip label="No-cost EMI" icon="tag-outline" selected={!invalidRate && r === 0} onPress={() => setRate('0')} />
           <Chip label="With interest" selected={r > 0} onPress={() => setRate(r > 0 ? rate : '15')} />
         </ChipRow>
         <Input label="Interest % a year" value={rate} onChangeText={setRate} keyboardType="decimal-pad" placeholder="e.g. 15" />
@@ -98,41 +103,45 @@ export default function CardEmi() {
         <DateTimeField label="First EMI on the bill of" value={due} onChange={(v) => setFirstDue(dayjs(v).endOf('day').valueOf())} showTime={false} />
       </Card>
 
-      <Card style={{ gap: 6 }}>
-        <SectionTitle title="Cost of the EMI" />
-        {[
-          ['EMI per month', fmt(rows[0]?.emi ?? 0)],
-          ['Interest', fmt(interest)],
-          ['GST', fmt(tax)],
-          ['Processing fee', fmt(feeAmount)],
-          ['Extra you pay', fmt(extra)],
-          ['Total', fmt(round2(buy.amount + extra))],
-        ].map(([label, value]) => (
-          <View key={label} style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
-            <T v="small">{label}</T>
-            <T v="label" color={label === 'Extra you pay' && extra > 0 ? t.expense : undefined}>
-              {value}
-            </T>
-          </View>
-        ))}
-      </Card>
+      {invalidRate || invalidFee ? (
+        <T color={t.expense}>{invalidRate ? 'Enter interest from 0 to 60%. Use 0 for no-cost EMI.' : 'Enter a valid fee below the purchase amount or leave it blank.'}</T>
+      ) : <>
+        <Card style={{ gap: 6 }}>
+          <SectionTitle title="Cost of the EMI" />
+          {[
+            ['EMI per month', fmt(rows[0]?.emi ?? 0)],
+            ['Interest', fmt(interest)],
+            ['GST', fmt(tax)],
+            ['Processing fee', fmt(feeAmount)],
+            ['Extra you pay', fmt(extra)],
+            ['Total', fmt(round2(buy.amount + extra))],
+          ].map(([label, value]) => (
+            <View key={label} style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+              <T v="small">{label}</T>
+              <T v="label" color={label === 'Extra you pay' && extra > 0 ? t.expense : undefined}>
+                {value}
+              </T>
+            </View>
+          ))}
+        </Card>
 
-      <Card style={{ gap: 4 }}>
-        <SectionTitle title="Bills" />
-        {rows.map((x) => (
-          <View key={x.n} style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
-            <T v="small">
-              {x.n}. {dayjs(x.due).format('D MMM YYYY')}
-            </T>
-            <T v="small">
-              {fmt(x.principal)}
-              {x.interest ? ` + ${fmt(round2(x.interest + x.gst))} interest` : ''}
-            </T>
-          </View>
-        ))}
-      </Card>
+        <Card style={{ gap: 4 }}>
+          <SectionTitle title="Bills" />
+          {rows.map((x) => (
+            <View key={x.n} style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+              <T v="small">
+                {x.n}. {dayjs(x.due).format('D MMM YYYY')}
+              </T>
+              <T v="small">
+                {fmt(x.principal)}
+                {x.interest ? ` + ${fmt(round2(x.interest + x.gst))} interest` : ''}
+              </T>
+            </View>
+          ))}
+        </Card>
 
-      <Button title="Convert to EMI" icon="check" variant="gradient" loading={busy} onPress={save} />
+      </>}
+      <Button disabled={invalidRate || invalidFee} title="Convert to EMI" icon="check" variant="gradient" loading={busy} onPress={save} />
     </Screen>
   );
 }

@@ -14,6 +14,7 @@ export default function More() {
   const { data } = useDbQuery((db) => smsCounts(db), [], null);
   const money: Tile[] = [
     { icon: 'bank', label: 'Accounts', sub: 'Banks, cash, cards', href: '/accounts', color: '#2563EB' },
+    { icon: 'wallet-outline', label: 'Salary split', sub: 'Plan income & track payments', href: '/salary', color: '#087F8C' },
     { icon: 'target', label: 'Budgets', sub: 'Limits & alerts', href: '/budgets', color: '#E11D48' },
     { icon: 'shape', label: 'Categories', sub: 'Icons & colours', href: '/categories', color: '#7C3AED' },
     { icon: 'flag-checkered', label: 'Goals', sub: 'Save for things', href: '/goals', color: '#CA8A04' },

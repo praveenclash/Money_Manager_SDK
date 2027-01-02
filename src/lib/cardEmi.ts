@@ -76,7 +76,8 @@ export type ConvertInput = { txnId: string; months: number; rate: number; fee: n
 export async function convertToEmi(db: SQLiteDatabase, c: ConvertInput, now = Date.now()) {
   const t = await db.getFirstAsync<Transaction & { account_type: string | null }>(
     'SELECT t.*, a.type account_type FROM transactions t LEFT JOIN accounts a ON a.id = t.account_id WHERE t.id = ?', [c.txnId]);
-  if (!t || t.type !== 'expense' || t.account_type !== 'card' || !t.account_id) throw new Error('Choose a purchase made on a credit card.');
+  const lent = t?.type === 'transfer' && t.lending_id && t.id === 'lend-' + t.lending_id && !t.to_account_id;
+  if (!t || (t.type !== 'expense' && !lent) || t.account_type !== 'card' || !t.account_id) throw new Error('Choose a purchase made on a credit card.');
   if (t.split_id) throw new Error('A purchase split with friends cannot be converted.');
   if (t.recurring_id || t.id.startsWith('cemi-')) throw new Error('This entry is already an EMI.');
   if (await db.getFirstAsync('SELECT 1 FROM card_emis WHERE txn_id = ?', [t.id])) throw new Error('This purchase is already on EMI.');

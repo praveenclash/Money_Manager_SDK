@@ -1,3 +1,5 @@
+import { listAccounts } from './repo';
+import { write } from './write';
 import type { SQLiteDatabase } from 'expo-sqlite';
 import { randomUUID } from 'expo-crypto';
 import { bumpData } from '@/store/dataVersion';
@@ -64,4 +66,28 @@ export function groupTotals(accounts: AccountWithBalance[], groups: AccountGroup
   const rest = shown.filter((a) => !a.group_id || !known.has(a.group_id));
   if (rest.length) out.push({ group: null, total: Math.round(rest.reduce((n, a) => n + a.balance, 0) * 100) / 100, accounts: rest });
   return out;
+}
+
+/** Reserve money inside the account without posting any transfer or changing its balance. */
+export function allocation(a: Pick<AccountWithBalance, 'balance' | 'savings_paise'>) {
+  const balance = Math.max(0, Math.round(a.balance * 100));
+  const target = a.savings_paise ?? 0;
+  return {
+    savings: Math.min(target, balance) / 100,
+    expenses: Math.max(0, balance - target) / 100,
+    shortfall: Math.max(0, target - balance) / 100,
+  };
+}
+
+export async function reserveSavings(db: SQLiteDatabase, id: string, amount: number, expectedBalance: number) {
+  const paise = Math.round(amount * 100);
+  if (!Number.isSafeInteger(paise) || paise < 0 || paise / 100 !== amount) throw new Error('Enter a valid savings amount.');
+  await write(db, async () => {
+    const a = (await listAccounts(db)).find(row => row.id === id);
+    if (!a || a.type === 'card') throw new Error('Choose a bank account, wallet or cash.');
+    if (Math.round(a.balance * 100) !== Math.round(expectedBalance * 100)) throw new Error('Balance changed. Reopen the allocation.');
+    if (paise > Math.max(0, Math.round(a.balance * 100))) throw new Error('Savings cannot exceed the balance.');
+    await db.runAsync('UPDATE accounts SET savings_paise=? WHERE id=?', [paise, id]);
+  });
+  bumpData();
 }

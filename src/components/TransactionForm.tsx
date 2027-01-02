@@ -89,7 +89,6 @@ export function TransactionForm({ id, initialType, pendingId, fromCard, fromAcco
   // set synchronously: a fast double tap on Save must not add the entry twice
   const busy = useRef(false);
   // the EMI chip: after this purchase is saved, open "Convert to EMI" for it
-  const emiAfter = useRef(false);
   // Leave the form. Opened from a link / after a reload there is nothing to go back to: go Home
   // instead of staying on a filled form (where Save again would add a duplicate).
   const close = () => (router.canGoBack() ? router.back() : router.replace('/'));
@@ -197,7 +196,7 @@ export function TransactionForm({ id, initialType, pendingId, fromCard, fromAcco
       setAmountText(String(Math.round((x.amount + (x.coupon_discount ?? 0)) * 100) / 100));
       setCoupon(x.coupon_discount ? String(x.coupon_discount) : null);
       setCouponName(x.coupon_name ?? '');
-      setCardUser(x.card_user_id ?? null);
+      setCardUser(x.card_self ? 'self' : x.card_user_id ?? null);
       setCategoryId(x.category_id);
       setAccountId(x.account_id);
       setToAccountId(x.to_account_id);
@@ -318,8 +317,8 @@ export function TransactionForm({ id, initialType, pendingId, fromCard, fromAcco
   // the bank turned this swipe into EMI: save the purchase, then set up its EMI (spending stays this one entry)
   const startEmi = () => {
     if (!from) return;
-    emiAfter.current = true;
-    void save(false);
+    if (friends) return;
+    void save(false, false, undefined, true);
   };
 
   // Take the lock synchronously, before the first SMS lookup. Alert actions re-enter it.
@@ -389,7 +388,7 @@ export function TransactionForm({ id, initialType, pendingId, fromCard, fromAcco
     });
 
   // checked = the user already answered "is it that bank SMS entry?"; fromTxnId = they chose that entry
-  const save = (another = false, checked = false, fromTxnId?: string): Promise<void> => {
+  const save = (another = false, checked = false, fromTxnId?: string, emiAfter = false): Promise<void> => {
     if (loanMode && type === 'expense') return saveLend(another);
     return withSaveLock(async () => {
       if (isPurchase && coupon !== null && (!discount || discount <= 0 || discount >= (gross ?? 0))) {
@@ -414,7 +413,7 @@ export function TransactionForm({ id, initialType, pendingId, fromCard, fromAcco
               { text: 'Cancel', style: 'cancel' },
               // money borrowed: that bank credit is the loan (not a second entry)
               ...(loanMode || pfMode ? [{ text: 'Use that entry', onPress: () => save(another, true, twin.id) }] : [{ text: 'Open entry', onPress: () => router.replace({ pathname: '/transaction/[id]', params: { id: twin.id } }) }]),
-              { text: 'Add separately', onPress: () => save(another, true) },
+              { text: 'Add separately', onPress: () => save(another, true, undefined, emiAfter) },
             ]);
             return;
           }
@@ -462,7 +461,7 @@ export function TransactionForm({ id, initialType, pendingId, fromCard, fromAcco
           const parts = [tw.out ? `${fmt(amount)} out of ${accName(accountId) ?? 'the account'}` : null, tw.in ? `${fmt(amount)} into ${accName(toAccountId) ?? 'the account'}` : null].filter(Boolean);
           Alert.alert('Already added from SMS?', `Bank SMS already added ${parts.join(' and ')}. Make ${tw.out && tw.in ? 'them' : 'it'} this transfer?`, [
             { text: 'Cancel', style: 'cancel' },
-            { text: 'Add new', onPress: () => save(another, true) },
+            { text: 'Add new', onPress: () => save(another, true, undefined, emiAfter) },
             {
               text: tw.out && tw.in ? 'Use those entries' : 'Use that entry',
               onPress: () => withSaveLock(async () => {
@@ -495,7 +494,7 @@ export function TransactionForm({ id, initialType, pendingId, fromCard, fromAcco
               friends && twin.account_id === accountId
                 ? { text: 'Split that entry', onPress: () => save(another, true, twin.id) }
                 : { text: 'Open that entry', onPress: () => router.replace({ pathname: '/transaction/[id]', params: { id: twin.id } }) },
-              { text: 'Add anyway', onPress: () => save(another, true) },
+              { text: 'Add anyway', onPress: () => save(another, true, undefined, emiAfter) },
             ],
           );
           return;
@@ -513,12 +512,16 @@ export function TransactionForm({ id, initialType, pendingId, fromCard, fromAcco
         note,
         tags,
         payment_mode: type === 'transfer' ? transferMode(from?.type) : mode,
-        card_user_id: isPurchase ? cardUser : null,
+        card_user_id: isPurchase && cardUser !== 'self' ? cardUser : null,
+        card_self: isPurchase && cardUser === 'self' ? 1 : 0,
         coupon_discount: isPurchase && discount ? discount : null,
         coupon_name: isPurchase && discount ? couponName.trim() || null : null,
         source: original?.source ?? 'manual',
         sms_hash: original?.sms_hash ?? null,
       };
+      const changedHolder = !!id && isPurchase && (original?.card_user_id !== values.card_user_id ||
+        (original?.card_self ?? 0) !== values.card_self || original?.account_id !== accountId);
+      if (changedHolder && onEmi) return toast('Undo the EMI before changing the cardholder.', 'error');
       const txnId = pending
         ? (await acceptPendingSms(db, pending, values, { addNew: true })).id
         : shares ? await saveFriendSplit(db, values, shares, fromTxnId ? { fromTxnId } : checked ? { separate: true } : {}) : await saveTxn(db, values);
@@ -528,7 +531,7 @@ export function TransactionForm({ id, initialType, pendingId, fromCard, fromAcco
         toast(`Saved, but a bill could not be kept: ${(e as Error).message}`, 'error');
       }
       // a card given to someone (or an add-on cardholder who pays you back): their spend is money they owe you
-      const routed = !id && !pending && !shares && !emiAfter.current && type === 'expense' ? await afterAdd(db, txnId) : null;
+      const routed = (!id || changedHolder) && !pending && !shares && type === 'expense' ? await afterAdd(db, txnId) : null;
       if (type !== 'transfer' && merchant.trim() && categoryId && (remember || categoryChangedForMerchant)) {
         if (remember) {
           await upsertRule(db, merchant, categoryId);
@@ -548,9 +551,8 @@ export function TransactionForm({ id, initialType, pendingId, fromCard, fromAcco
         setNote('');
         setTags('');
         resetCard();
-      } else if (emiAfter.current && !shares && type === 'expense') {
-        emiAfter.current = false;
-        router.replace({ pathname: '/card-emi', params: { txn: txnId } });
+      } else if (emiAfter && isPurchase && !shares && type === 'expense') {
+        router.replace({ pathname: '/card-emi', params: { txn: routed?.id ?? txnId } });
       } else close();
     });
   };
@@ -756,13 +758,23 @@ export function TransactionForm({ id, initialType, pendingId, fromCard, fromAcco
               color={a.color}
               selected={lendAccount === a.id}
               onPress={() => {
-                if (accountId !== a.id) {
-                  setMode(null);
-                  resetCard();
-                  if (a.id === toAccountId || a.id === fromCard) setToAccountId(null);
-                }
-                setAccountId(a.id);
-                setNoteOnly(false);
+                const select = (keepNet: boolean) => {
+                  if (accountId !== a.id) {
+                    if (keepNet && amount != null) setAmountText(String(amount));
+                    setMode(null);
+                    resetCard();
+                    if (a.id === toAccountId || a.id === fromCard) setToAccountId(null);
+                  }
+                  setAccountId(a.id);
+                  setNoteOnly(false);
+                };
+                if (accountId !== a.id && isPurchase && discount && amount && amount > 0 && gross) {
+                  Alert.alert('Change payment account?', 'The card offer will be removed. Choose the amount to record.', [
+                    { text: 'Cancel', style: 'cancel' },
+                    { text: 'Keep ' + fmt(amount, { decimals: true }), onPress: () => select(true) },
+                    { text: 'Use full ' + fmt(gross, { decimals: true }), onPress: () => select(false) },
+                  ]);
+                } else select(false);
               }}
             />
           ))}
@@ -795,13 +807,13 @@ export function TransactionForm({ id, initialType, pendingId, fromCard, fromAcco
       </Card>}
 
       {isPurchase && from && <CardPurchaseFields
-        card={from.id} holder={cardUser} setHolder={setCardUser}
+        card={from.id} owner={from.used_by} holder={cardUser} setHolder={setCardUser}
         coupon={coupon} setCoupon={setCoupon} couponName={couponName} setCouponName={setCouponName}
         net={amount ?? 0} split={friends} setSplit={setSplit}
         startEmi={startEmi} canSplit={!id}
       />}
       {/* a card purchase already saved (typed or from the bank SMS): convert it to EMI */}
-      {id && original?.type === 'expense' && from?.type === 'card' && !original.split_id && !original.recurring_id && !id.startsWith('cemi-') ? (
+      {id && original?.type === 'expense' && from?.type === 'card' && !original.split_id && !original.recurring_id && (original.card_self ? 'self' : original.card_user_id ?? null) === cardUser && !id.startsWith('cemi-') ? (
         onEmi ? <T v="small">This purchase is on EMI · see it on the credit card screen.</T>
           : <Button title="Convert to EMI" icon="calendar-clock" variant="secondary" onPress={() => router.push({ pathname: '/card-emi', params: { txn: id } })} />
       ) : null}
@@ -858,6 +870,10 @@ export function TransactionForm({ id, initialType, pendingId, fromCard, fromAcco
         </Card>
       ) : null}
 
+      {id && original?.type === 'income' && type === 'income' && from?.type !== 'card' && (
+        <Button title="Split saved income" icon="wallet-outline" variant="secondary"
+          onPress={() => router.push({ pathname: '/salary', params: { income: id } })} />
+      )}
       <Button title={id ? (loanMode ? 'Move to Money reminders' : 'Save changes') : loanMode ? 'Save loan' : pocketMode ? 'Save pocket entry' : pfMode ? 'Save PF entry' : friends ? 'Save split' : 'Save'} icon="check" variant="gradient" loading={saving} onPress={() => save(false)} />
       {!id && !pendingId ? <Button title="Save & add another" disabled={saving} variant="secondary" onPress={() => save(true)} /> : null}
       {id ? <Button title="Delete" icon="trash-can-outline" variant="danger" onPress={remove} /> : null}

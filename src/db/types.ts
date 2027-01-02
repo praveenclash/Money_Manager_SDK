@@ -27,6 +27,7 @@ export type Account = {
   /** a card given to someone else: its spends are money they owe you (Money reminders), not your spending */
   used_by?: string | null;
   /** account group it is shown under (null = none) */
+  savings_paise?: number;
   group_id?: string | null;
   share_bank_limit?: number;
   debit_last4?: string | null;
@@ -101,6 +102,7 @@ export type Category = {
 };
 
 export type Transaction = {
+  card_self?: number;
   card_user_id?: string | null;
   coupon_discount?: number | null;
   coupon_name?: string | null;

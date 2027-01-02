@@ -15,7 +15,7 @@ import { Button, Card, Chip, ChipRow, EmptyState, HeroCard, Icon, Input, Row, Sc
 import { ColorDots, DateTimeField, IconGrid, managedTxnRoute, TxnRow, useMoney } from '@/components/finance';
 import { PaymentCardFace } from '@/components/PaymentCardFace';
 import { CyclePreview } from '@/components/CyclePreview';
-import { AccountGroups, GroupPicker } from '@/components/AccountGroups';
+import { AccountAllocation, AccountGroups, GroupPicker } from '@/components/AccountGroups';
 
 const TYPES: { key: AccountType; label: string; icon: string }[] = [
   { key: 'bank', label: 'Bank', icon: 'bank' },
@@ -53,8 +53,6 @@ export default function Accounts() {
   const db = useSQLiteContext();
   const { fmt } = useMoney();
   const { newCard, editCard, group } = useLocalSearchParams<{ newCard?: string; editCard?: string; group?: string }>();
-  // account group shown (from the chips, or a Home group total); null = all accounts
-  const [groupFilter, setGroupFilter] = useState<string | null>(group ?? null);
   const [changes, setDraft] = useState<Draft | null | undefined>(() => newCard === '1' ? newAccount('card') : undefined);
   const [saving, setSaving] = useState(false);
   const [chooser, setChooser] = useState<'type' | 'debit' | null>(null);
@@ -224,37 +222,40 @@ export default function Accounts() {
 
   return (
     <Screen>
-      <HeroCard style={{ gap: 4 }}>
-        <Text style={{ color: 'rgba(255,255,255,0.8)' }}>Net worth</Text>
-        <Text style={{ color: '#fff', fontSize: 30, fontWeight: '800' }} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.5}>
-          {fmt(total)}
-        </Text>
-        <Text style={{ color: 'rgba(255,255,255,0.8)', fontSize: 12 }}>
-          {active.length} accounts{archived.length ? ` · ${archived.length} hidden` : ''}
-        </Text>
-        {active.some(a => a.type === 'card') && <View style={{ flexDirection: 'row', gap: 12, paddingTop: 12, marginTop: 8, borderTopWidth: 1, borderColor: '#FFFFFF40' }}>
-          <View style={{ flex: 1, gap: 3 }}>
-            <T v="tiny" color="#FFFFFF">Bank, cash & wallets</T>
-            <T v="label" color="#FFFFFF" fit>{fmt(total - cardBalance)}</T>
-          </View>
-          <View style={{ flex: 1, gap: 3 }}>
-            <T v="tiny" color="#FFFFFF">Credit card balance</T>
-            <T v="label" color="#FFFFFF" fit>{fmt(cardBalance)}</T>
-          </View>
-        </View>}
-      </HeroCard>
+      {!group && <>
+        <HeroCard style={{ gap: 4 }}>
+          <Text style={{ color: 'rgba(255,255,255,0.8)' }}>Net worth</Text>
+          <Text style={{ color: '#fff', fontSize: 30, fontWeight: '800' }} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.5}>
+            {fmt(total)}
+          </Text>
+          <Text style={{ color: 'rgba(255,255,255,0.8)', fontSize: 12 }}>
+            {active.length} account{active.length === 1 ? '' : 's'}{archived.length ? ` · ${archived.length} hidden` : ''}
+          </Text>
+          {active.some(a => a.type === 'card') && <View style={{ flexDirection: 'row', gap: 12, paddingTop: 12, marginTop: 8, borderTopWidth: 1, borderColor: '#FFFFFF40' }}>
+            <View style={{ flex: 1, gap: 3 }}>
+              <T v="tiny" color="#FFFFFF">Bank, cash & wallets</T>
+              <T v="label" color="#FFFFFF" fit>{fmt(total - cardBalance)}</T>
+            </View>
+            <View style={{ flex: 1, gap: 3 }}>
+              <T v="tiny" color="#FFFFFF">Credit card balance</T>
+              <T v="label" color="#FFFFFF" fit>{fmt(cardBalance)}</T>
+            </View>
+          </View>}
+        </HeroCard>
 
-      <View style={{ flexDirection: 'row', gap: 8 }}>
-        <Button title="Add account" icon="plus" variant="gradient" small style={{ flex: 1 }} onPress={() => setChooser('type')} />
-        <Button title={arrange ? 'Done' : 'Reorder'} icon={arrange ? 'check' : 'swap-vertical'} variant="secondary" small style={{ flex: 1 }} onPress={() => setArrange(!arrange)} />
-      </View>
+        <View style={{ flexDirection: 'row', gap: 8 }}>
+          <Button title="Add account" icon="plus" variant="gradient" small style={{ flex: 1 }} onPress={() => setChooser('type')} />
+          <Button title={arrange ? 'Done' : 'Reorder'} icon={arrange ? 'check' : 'swap-vertical'} variant="secondary" small style={{ flex: 1 }} onPress={() => setArrange(!arrange)} />
+        </View>
 
+      </>}
       {data.failed ? <Button title="Retry loading accounts" onPress={reload} /> : loading && !data.all.length ? <T v="small">Loading accounts…</T>
         : active.length === 0 ? <EmptyState icon="bank-outline" title="No accounts" subtitle="Add your bank, card, wallet or cash." /> : null}
-      {active.length && !arrange ? <AccountGroups accounts={active} selected={groupFilter} onSelect={setGroupFilter} /> : null}
-      {active.map((a, i) => (arrange || !groupFilter || a.group_id === groupFilter ? renderAccount(a, i) : null))}
+      {group ? <AccountGroups accounts={active} selected={group} /> : null}
+      {active.map((a, i) => (!group || a.group_id === group ? renderAccount(a, i) : null))}
+      {!group && !arrange && <AccountGroups accounts={active} selected={null} />}
 
-      {archived.length ? (
+      {!group && archived.length ? (
         <Card style={{ gap: 4 }}>
           <T v="h2">Hidden accounts</T>
           <T v="tiny">Not counted in net worth and not shown in pickers.</T>
@@ -278,9 +279,9 @@ export default function Accounts() {
         </Card>
       ) : null}
 
-      <T v="small" style={{ textAlign: 'center' }}>
+      {!group && <T v="small" style={{ textAlign: 'center' }}>
         Add the last digits to match bank SMS to the right account.
-      </T>
+      </T>}
 
       <Sheet title={chooser === 'debit' ? 'Link a debit card' : 'Add account'} visible={!!chooser} onClose={() => setChooser(null)}>
         {chooser === 'type' ? <>
@@ -509,7 +510,7 @@ export default function Accounts() {
               {a.name}
             </T>
             <T v="small" numberOfLines={1}>
-              {[a.type === 'card' ? 'Credit card' : a.type === 'bank' ? 'Bank' : a.type, a.last4 ? `••${a.last4}` : null, a.bank, used(a.id) ? `${used(a.id)} txns` : null].filter(Boolean).join(' · ')}
+              {[a.type === 'card' ? 'Credit card' : a.type === 'bank' ? 'Bank' : a.type, a.last4 ? `••${a.last4}` : null, a.bank, used(a.id) ? `${used(a.id)} txn${used(a.id) === 1 ? '' : 's'}` : null].filter(Boolean).join(' · ')}
             </T>
           </View>
           {arrange ? (
@@ -533,6 +534,7 @@ export default function Accounts() {
           )}
         </View>
         </Pressable>
+        {!arrange && a.type !== 'card' && (group || !!a.savings_paise) && <AccountAllocation account={a} />}
         {a.debit_last4 && a.type === 'bank' && !arrange ? <T v="tiny">Debit card · ••{a.debit_last4}</T> : null}
         {a.type === 'card' && !arrange && (a.shared_limit_id || a.share_bank_limit) ? <T v="tiny">Shared limit · {a.shared_limit_id ? data.all.find(other => other.id === a.shared_limit_id)?.name : 'Primary card'}</T> : null}
         {a.sms_balance != null && !arrange ? (

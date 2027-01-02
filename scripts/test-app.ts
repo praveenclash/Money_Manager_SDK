@@ -136,7 +136,7 @@ async function main() {
   {
     const db = await freshDb();
     const subTotal = Object.values(DEFAULT_SUBCATEGORIES).reduce((n, l) => n + l.length, 0);
-    eq('fresh db is v25', (await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 25);
+    eq('fresh db is v27', (await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 27);
     ok('notifications.deleted_at exists', (await db.getAllAsync<{ name: string }>('PRAGMA table_info(notifications)')).some((c) => c.name === 'deleted_at'));
     ok('notifications table exists', !!(await db.getFirstAsync("SELECT 1 FROM sqlite_master WHERE name='notifications'")));
     eq('accounts get SMS-balance columns', (await db.getAllAsync<{ name: string }>('PRAGMA table_info(accounts)')).filter((c) => ['sms_balance_hash', 'balance_from_sms'].includes(c.name)).length, 2);
@@ -151,7 +151,7 @@ async function main() {
     await seedDefaults(old);
     await old.execAsync('PRAGMA user_version = 1');
     await migrateDb(old);
-    eq('v1 → v25 upgrade', (await old.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 25);
+    eq('v1 → v27 upgrade', (await old.getFirstAsync<{ user_version: number }>('PRAGMA user_version'))?.user_version, 27);
     ok('upgrade adds transactions.recurring_id', (await old.getAllAsync<{ name: string }>('PRAGMA table_info(transactions)')).some((c) => c.name === 'recurring_id'));
     ok('upgrade adds the pocket savings table', (await old.getAllAsync<{ name: string }>('PRAGMA table_info(pocket)')).some((c) => c.name === 'person'));
     const rcols = (await old.getAllAsync<{ name: string }>('PRAGMA table_info(recurring)')).map((c) => c.name);

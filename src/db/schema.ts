@@ -3,7 +3,7 @@ import { randomUUID } from 'expo-crypto';
 
 import { emiDueDate } from '../lib/emi';
 
-const DB_VERSION = 25;
+const DB_VERSION = 27;
 
 /** v2: savings goals, account order, and ids of sheet rows the user deleted (so a refresh does not bring them back). */
 const SCHEMA_V2 = `
@@ -566,6 +566,35 @@ export async function migrateDb(db: SQLiteDatabase) {
       const recCols = await db.getAllAsync<{ name: string }>('PRAGMA table_info(recurring)');
       if (!recCols.some((c) => c.name === 'sms_sender')) await db.execAsync('ALTER TABLE recurring ADD COLUMN sms_sender TEXT');
       if (!recCols.some((c) => c.name === 'sms_ref')) await db.execAsync('ALTER TABLE recurring ADD COLUMN sms_ref TEXT');
+    }
+    if (current < 26) {
+      const columns = await db.getAllAsync<{ name: string }>('PRAGMA table_info(accounts)');
+      if (!columns.some(c => c.name === 'savings_paise')) {
+        await db.execAsync('ALTER TABLE accounts ADD COLUMN savings_paise INTEGER NOT NULL DEFAULT 0');
+      }
+    }
+    if (current < 27) {
+      const columns = await db.getAllAsync<{ name: string }>('PRAGMA table_info(transactions)');
+      if (!columns.some(c => c.name === 'card_self')) await db.execAsync('ALTER TABLE transactions ADD COLUMN card_self INTEGER NOT NULL DEFAULT 0');
+      await db.execAsync(`
+        CREATE TABLE IF NOT EXISTS salary_parts (
+          id TEXT PRIMARY KEY, income_id TEXT NOT NULL, label TEXT NOT NULL COLLATE NOCASE,
+          paise INTEGER NOT NULL CHECK(paise>0), payment_id TEXT UNIQUE, reserved INTEGER NOT NULL DEFAULT 0,
+          UNIQUE(income_id,label), CHECK(payment_id IS NULL OR reserved=0)
+        );
+        CREATE TRIGGER IF NOT EXISTS salary_remove AFTER DELETE ON transactions BEGIN
+          DELETE FROM salary_parts WHERE income_id=OLD.id;
+          UPDATE salary_parts SET payment_id=NULL WHERE payment_id=OLD.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS salary_edit BEFORE UPDATE OF type,amount,account_id,date ON transactions
+        WHEN NEW.type IS NOT OLD.type OR NEW.account_id IS NOT OLD.account_id OR NEW.amount IS NOT OLD.amount OR NEW.date IS NOT OLD.date
+        BEGIN
+          SELECT RAISE(ABORT,'Remove the salary split before changing this income.')
+            WHERE EXISTS(SELECT 1 FROM salary_parts WHERE income_id=OLD.id);
+          SELECT RAISE(ABORT,'Unlink this payment in Salary split first.')
+            WHERE EXISTS(SELECT 1 FROM salary_parts WHERE payment_id=OLD.id);
+        END;
+      `);
     }
     await db.execAsync(`PRAGMA user_version = ${DB_VERSION}`);
   });

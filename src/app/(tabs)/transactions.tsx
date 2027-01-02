@@ -218,7 +218,7 @@ export default function Transactions() {
       <Backdrop />
       <GradientHeader
         title="Activity"
-        subtitle={`${data.rows.length} transactions`}
+        subtitle={`${data.rows.length} transaction${data.rows.length === 1 ? '' : 's'}`}
         right={
           <View style={{ flexDirection: 'row', gap: 8 }}>
             <HeaderIconButton icon="file-delimited-outline" onPress={onExport} />

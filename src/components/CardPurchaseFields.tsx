@@ -13,7 +13,7 @@ export type SplitDraft = {
   friends: { person: string; amount: string }[];
 };
 
-function CardHolder({ card, selected, change }: { card: string; selected: string | null; change: (id: string | null) => void }) {
+function CardHolder({ card, selected, change, owner }: { owner?: string | null; card: string; selected: string | null; change: (id: string | null) => void }) {
   const t = useTheme();
   const { data, loading } = useDbQuery(async db => ({ card, users: await listCardUsers(db, card) }), [card], null);
   const users = data?.card === card ? data.users : [];
@@ -31,10 +31,11 @@ function CardHolder({ card, selected, change }: { card: string; selected: string
       </Pressable>
     </View>
     <ChipRow>
-      <Chip label="Me" icon="account-outline" selected={!selected} onPress={() => change(null)} />
+      {owner && <Chip label={owner} selected={!selected} onPress={() => change(null)} />}
+      <Chip label="Me" icon="account-outline" selected={selected === 'self' || (!selected && !owner)} onPress={() => change('self')} />
       {users.map(u => <Chip key={u.id} label={u.nickname || u.person} selected={selected === u.id} onPress={() => change(u.id)} />)}
     </ChipRow>
-    {selected && !loading && data?.card === card && !users.some(u => u.id === selected) ? (
+    {selected && selected !== 'self' && !loading && data?.card === card && !users.some(u => u.id === selected) ? (
       <T v="small" color={t.warning}>This user is no longer active. Pick a name to change it.</T>
     ) : null}
   </>;
@@ -91,12 +92,12 @@ function FriendFields({ split, onChange, total }: { split: SplitDraft; onChange:
   </>;
 }
 
-export function CardPurchaseFields({ card, holder, setHolder, coupon, setCoupon, couponName, setCouponName, net, split, setSplit, startEmi, canSplit }: {
+export function CardPurchaseFields({ card, owner, holder, setHolder, coupon, setCoupon, couponName, setCouponName, net, split, setSplit, startEmi, canSplit }: {
   card: string; holder: string | null; setHolder: (id: string | null) => void;
   coupon: string | null; setCoupon: (v: string | null) => void; net: number;
   couponName: string; setCouponName: (v: string) => void;
   split: SplitDraft | null; setSplit: (v: SplitDraft | null) => void;
-  startEmi: () => void; canSplit: boolean;
+  owner?: string | null; startEmi: () => void; canSplit: boolean;
 }) {
   const { fmt } = useMoney();
   const t = useTheme();
@@ -105,17 +106,18 @@ export function CardPurchaseFields({ card, holder, setHolder, coupon, setCoupon,
     <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
       <Chip label="Normal" selected={coupon === null} onPress={() => setCoupon(null)} />
       <Chip label="Coupon" selected={coupon !== null} onPress={() => setCoupon(coupon ?? '')} />
-      {canSplit && <Chip label="EMI" icon="calendar-month-outline" onPress={startEmi} />}
+      {canSplit && !split && <Chip label="EMI" icon="calendar-month-outline" onPress={startEmi} />}
     </View>
     {coupon !== null && <>
       <Input label="Offer name" icon="ticket-percent-outline" placeholder="Optional, e.g. Weekend offer" value={couponName} onChangeText={setCouponName} />
       <Input label="Coupon discount" placeholder="Discount amount" keyboardType="decimal-pad" value={coupon} onChangeText={setCoupon} />
       <T v="label" color={net > 0 ? t.primary : t.warning}>{net > 0 ? `Card charge · ${fmt(net, { decimals: true })}` : 'Discount must be less than the price.'}</T>
     </>}
-    <CardHolder card={card} selected={holder} change={setHolder} />
+    <CardHolder card={card} owner={owner} selected={holder} change={setHolder} />
     {canSplit && <>
       <SwitchRow icon="account-group-outline" title="Split with friends" value={!!split}
         onChange={enabled => setSplit(enabled ? { mode: 'equal', friends: [{ person: '', amount: '' }] } : null)} />
+      {split && <T v="tiny">Turn off splitting to convert this purchase to EMI.</T>}
       {split && <FriendFields split={split} onChange={setSplit} total={Math.max(0, net)} />}
     </>}
   </Card>;

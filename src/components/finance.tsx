@@ -56,7 +56,7 @@ export function TxnRow({ t, onPress, onLongPress, onTag }: {
   const iconColor = lend ? color : t.type === 'transfer' ? th.transfer : (t.category_color ?? '#94A3B8');
   const title = borrowed ? `Borrowed from ${t.merchant || 'someone'}`
     : repaid ? `Repaid ${t.merchant || 'someone'}`
-    : pf ? t.merchant || 'PF'
+    : pf ? (t.to_account_id ? 'PF withdrawal' : 'PF contribution')
     : lend
     ? `${lend === 'out' ? 'Lent to' : 'Got back from'} ${t.merchant ?? 'someone'}`
     : t.type === 'transfer'
@@ -82,7 +82,7 @@ export function TxnRow({ t, onPress, onLongPress, onTag }: {
         </T>
       </View>
       <View style={{ alignItems: 'flex-end', gap: 2, flexShrink: 0, maxWidth: '45%' }}>
-        <Text style={{ color, fontWeight: '700', fontSize: 15 }} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.7}>{fmt(t.type === 'expense' || lend === 'out' || repaid ? -t.amount : t.amount, { sign: t.type === 'income' || lend === 'back' || borrowed })}</Text>
+        <Text style={{ color, fontWeight: '700', fontSize: 15 }} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.7}>{fmt(t.type === 'expense' || lend === 'out' || repaid || (pf && !t.to_account_id) ? -t.amount : t.amount, { sign: t.type === 'income' || lend === 'back' || borrowed || (pf && !!t.to_account_id) })}</Text>
         <View style={{ flexDirection: 'row', gap: 4, alignItems: 'center' }}>
           {t.source === 'sms' ? <Icon name="message-processing-outline" size={12} color={th.textFaint} /> : null}
           {t.source === 'recurring' ? <Icon name="repeat" size={12} color={th.textFaint} /> : null}
